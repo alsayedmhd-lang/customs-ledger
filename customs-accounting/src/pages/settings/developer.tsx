@@ -1,3 +1,4 @@
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import { settingsAccessGroups, parseSettingsAccess, defaultSettingsAccess } from "@/lib/settings-access-policy";
 import CompactSettingsStyle from "@/components/layout/CompactSettingsStyle";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
@@ -2841,6 +2842,7 @@ export default function DeveloperSettingsPage() {
                     <table className="w-full min-w-[760px] text-left text-xs">
                       <thead className="bg-muted/50 text-muted-foreground">
                         <tr>
+                          <RowNumberHead />
                           <th className="px-3 py-2 font-semibold">{tr("الكيان", "Entity")}</th>
                           <th className="px-3 py-2 font-semibold">{tr("العملية", "Operation")}</th>
                           <th className="px-3 py-2 font-semibold">{tr("الحالة", "Status")}</th>
@@ -2850,8 +2852,9 @@ export default function DeveloperSettingsPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {syncQueueStatus.recent.map((item) => (
+                        {syncQueueStatus.recent.map((item, rowIndex) => (
                           <tr key={item.id} className="border-t border-border">
+                            <RowNumberCell value={rowIndex + 1} />
                             <td className="px-3 py-2">
                               <div className="font-medium">{item.entityType || "-"}</div>
                               <div className="text-muted-foreground">{item.entityId || "-"}</div>
@@ -3010,12 +3013,14 @@ export default function DeveloperSettingsPage() {
                   <div className="overflow-x-auto rounded-xl border border-border">
                     <table className="w-full text-[13px]">
                       <thead className="bg-muted/50"><tr>
+                        <RowNumberHead />
                         <th className="p-2 text-start">{tr("الجدول", "Table")}</th>
                         <th className="p-2 text-start">{tr("المحلي", "Local")}</th>
                         <th className="p-2 text-start">{tr("الخادم الداخلي", "Internal server")}</th>
                       </tr></thead>
-                      <tbody>{internalReadiness.tables.map((row) => (
+                      <tbody>{internalReadiness.tables.map((row, rowIndex) => (
                         <tr key={row.name} className="border-t border-border">
+                          <RowNumberCell value={rowIndex + 1} />
                           <td className="p-2" dir="ltr">{row.name}</td>
                           <td className="p-2">{row.localCount ?? tr("مفقود", "Missing")}</td>
                           <td className="p-2">{row.internalCount ?? tr("مفقود", "Missing")}</td>
@@ -3123,6 +3128,7 @@ export default function DeveloperSettingsPage() {
                     <table className="w-full min-w-[760px] text-left text-xs">
                       <thead className="bg-muted/50 text-muted-foreground">
                         <tr>
+                          <RowNumberHead />
                           <th className="px-3 py-2 font-semibold">{tr("الحالة", "Status")}</th>
                           <th className="px-3 py-2 font-semibold">{tr("المكان", "Location")}</th>
                           <th className="px-3 py-2 font-semibold">{tr("السبب", "Cause")}</th>
@@ -3130,8 +3136,9 @@ export default function DeveloperSettingsPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {systemDiagnostics.checks.map((check) => (
+                        {systemDiagnostics.checks.map((check, rowIndex) => (
                           <tr key={check.id} className="border-t border-border align-top">
+                            <RowNumberCell value={rowIndex + 1} />
                             <td className="px-3 py-2">
                               <span className={cn("inline-flex rounded-full border px-2 py-0.5 text-[13px] font-semibold", diagnosticStatusBadgeClass(check.status))}>
                                 {getDiagnosticStatusLabel(check.status, isAR)}
@@ -3241,14 +3248,16 @@ export default function DeveloperSettingsPage() {
                         <table className="w-full min-w-[520px] text-left text-xs">
                           <thead className="bg-muted/50 text-muted-foreground">
                             <tr>
+                              <RowNumberHead />
                               <th className="px-3 py-2 font-semibold">{isAR ? "الاسم" : "name"}</th>
                               <th className="px-3 py-2 font-semibold">{isAR ? "النوع" : "type"}</th>
                               <th className="px-3 py-2 font-semibold">{isAR ? "موجود" : "exists"}</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {dataStorageReport.items.map((item) => (
+                            {dataStorageReport.items.map((item, rowIndex) => (
                               <tr key={item.name} className="border-t border-border">
+                                <RowNumberCell value={rowIndex + 1} />
                                 <td className="px-3 py-2 font-medium">{item.name}</td>
                                 <td className="px-3 py-2">{item.type}</td>
                                 <td className="px-3 py-2">{item.exists ? "true" : "false"}</td>

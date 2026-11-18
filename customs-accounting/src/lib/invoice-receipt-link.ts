@@ -13,11 +13,14 @@ export function invoiceReceiptAmount(invoice: { subtotal?: unknown; taxAmount?: 
 
 export async function lookupReceiptPath(invoiceId: number, baseUrl: string, token: string | null, request: typeof fetch = fetch): Promise<string> {
   if (!Number.isSafeInteger(invoiceId) || invoiceId <= 0) throw new Error("Invalid invoice id");
-  const response = await request(`${baseUrl}/api/receipts/by-invoice/${invoiceId}`, {
+  const response = await request(`${baseUrl}/api/receipts/by-invoice/${invoiceId}?forCollection=1`, {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
   if (!response.ok) throw new Error(`Receipt lookup failed with status ${response.status}`);
   const receipt = await response.json();
+  if (typeof receipt?.remainingAmount === "number" && receipt.remainingAmount > 0) {
+    return `/receipts/new?invoice=${invoiceId}&remaining=${receipt.remainingAmount}`;
+  }
   if (receipt === null) return `/receipts/new?invoice=${invoiceId}`;
   const id = Number(receipt?.id);
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Invalid receipt response");

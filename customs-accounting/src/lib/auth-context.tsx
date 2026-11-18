@@ -12,6 +12,7 @@ export interface UserPermissions {
   canViewStatements: boolean;
   canViewAccounting: boolean;
   canCustomizePrintContact: boolean;
+  canTogglePrintBranding?: boolean;
   canRunOnlineSync?: boolean;
   canRunInternalSync?: boolean;
 }

@@ -13,6 +13,7 @@ async function start() {
   const { default: app } = await import("./app");
   const { seedAdminUser } = await import("./seed-admin");
 
+  let cancelledTrashTimer: ReturnType<typeof setInterval> | undefined;
   const port = Number(process.env["PORT"] || 3000);
 
   if (Number.isNaN(port) || port <= 0) {
@@ -43,6 +44,15 @@ async function start() {
         });
     }
 
+    if (process.env.DB_PROVIDER === "sqlite") {
+      try {
+        const { startCancelledDocumentTrash } = await import("./utils/cancelled-document-trash");
+        cancelledTrashTimer = startCancelledDocumentTrash();
+      } catch (error) {
+        console.error("[CANCELLED_TRASH] Startup failed", error);
+      }
+    }
+
     try {
       console.log("⏳ Starting admin seeding...");
       await seedAdminUser();
@@ -53,6 +63,7 @@ async function start() {
   });
 
   server.on("close", () => {
+    if (cancelledTrashTimer) clearInterval(cancelledTrashTimer);
     console.error("❌ Server closed unexpectedly");
   });
 

@@ -28,6 +28,7 @@ window.addEventListener(
   "wheel",
   (event) => {
     if (!event.ctrlKey || event.deltaY === 0) return;
+    if (event.target instanceof Element && event.target.closest("[data-resizable-print-logo], [data-resizable-print-stamp]")) return;
 
     event.preventDefault();
     ipcRenderer.send(
@@ -111,6 +112,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   },
 
   selectAttachmentFile: () => ipcRenderer.invoke("attachments:select-file"),
+  openSelectedAttachmentFile: (filePath) => ipcRenderer.invoke("attachments:open-selected-file", filePath),
   saveAttachmentFile: ({ sourcePath, declarationBaseNumber, storedName }) =>
     ipcRenderer.invoke("attachment:save-file", {
       sourcePath,
@@ -124,6 +126,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   openExternalPrintWindow: (url) =>
     ipcRenderer.invoke("print-preview:open-external-window", url),
   printDiagnosticsReport: () => ipcRenderer.invoke("diagnostics-report:print"),
+  runPrintPreviewCommand: (command) => {
+    if (isExternalPrintWindow) ipcRenderer.send("print-preview:command", command);
+  },
   printExternalPreview: () =>
     isExternalPrintWindow ? ipcRenderer.invoke("print-preview:print") : Promise.resolve(false),
   checkForUpdates: () => ipcRenderer.invoke("check-for-updates"),

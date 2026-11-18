@@ -1,3 +1,4 @@
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useState } from "react";
 import { motion } from "framer-motion";
@@ -171,7 +172,8 @@ export default function TemplatesList() {
               <table className="w-full text-sm">
                 <thead className="sticky top-0 z-10">
                   <tr className="border-b border-border bg-muted/40">
-                    <th className="text-start px-4 py-3 font-semibold text-muted-foreground">#</th>
+                    <RowNumberHead />
+                    <th className="text-start px-4 py-3 font-semibold text-muted-foreground">{isAR ? "الكود" : "Code"}</th>
                     <th className="text-start px-4 py-3 font-semibold text-muted-foreground">
                       {isAR ? "وصف الخدمة" : "Description"}
                     </th>
@@ -192,6 +194,7 @@ export default function TemplatesList() {
                         i % 2 === 0 ? "" : "bg-muted/10"
                       )}
                     >
+                      <RowNumberCell value={i + 1} />
                       <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
                         {(tmpl as InvoiceItemTemplate & { itemCode?: string | null }).itemCode?.trim() || (isAR ? "قيد الترقيم" : "Pending number")}
                       </td>
@@ -227,7 +230,7 @@ export default function TemplatesList() {
                 </tbody>
                 <tfoot>
                   <tr className="border-t border-border bg-muted/20">
-                    <td colSpan={4} className="px-4 py-2 text-xs text-muted-foreground text-center">
+                    <td colSpan={5} className="px-4 py-2 text-xs text-muted-foreground text-center">
                       {isAR ? `${templates?.length ?? 0} نموذج` : `${templates?.length ?? 0} templates`}
                     </td>
                   </tr>

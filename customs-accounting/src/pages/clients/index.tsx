@@ -1,3 +1,4 @@
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useState } from "react";
 import { Link } from "wouter";
@@ -74,6 +75,7 @@ export default function ClientsList() {
           <table className="w-full text-sm">
             <thead className="bg-muted/30 text-muted-foreground font-medium border-b border-border/50 sticky top-0 z-10">
               <tr>
+                <RowNumberHead />
                 <th className="px-6 py-4 text-start">{t("clientName")}</th>
                 <th className="px-6 py-4 text-start">{t("contactInfo")}</th>
                 <th className="px-6 py-4 text-start">{t("taxId")}</th>
@@ -82,12 +84,13 @@ export default function ClientsList() {
             </thead>
             <tbody>
               {isLoading ? (
-                <tr><td colSpan={4} className="text-center py-10 text-muted-foreground">{t("loading")}</td></tr>
+                <tr><td colSpan={5} className="text-center py-10 text-muted-foreground">{t("loading")}</td></tr>
               ) : filteredClients.length === 0 ? (
-                <tr><td colSpan={4} className="text-center py-10 text-muted-foreground">{t("noClients")}</td></tr>
+                <tr><td colSpan={5} className="text-center py-10 text-muted-foreground">{t("noClients")}</td></tr>
               ) : (
-              filteredClients.map((client) => (
+              filteredClients.map((client, rowIndex) => (
                 <tr key={client.id} className="border-b border-border/50 last:border-0 hover:bg-muted/20 transition-colors group">
+                  <RowNumberCell value={rowIndex + 1} />
                   <td className="px-6 py-4">
                     <Link href={`/clients/${client.id}`}>
                         <p className="font-semibold text-foreground hover:text-primary cursor-pointer transition-colors">

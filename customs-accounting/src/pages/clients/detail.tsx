@@ -1,3 +1,8 @@
+import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
+import { getClientInvoiceReference, getInvoiceReferenceValue, invoiceReferenceLabels, readInvoiceReference, saveClientInvoiceReference } from "@/lib/client-invoice-reference";
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import { useParams, Link } from "wouter";
 import { motion } from "framer-motion";
@@ -10,7 +15,7 @@ import { Modal } from "@/components/ui/modal";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { useLanguage } from "@/lib/language-context";
 
@@ -53,7 +58,25 @@ export default function ClientDetail() {
   const { data: invoices, isLoading: loadingInvoices } = useListInvoices({ clientId });
   const { data: receipts } = useListReceipts({ clientId });
   
+  const [walletOpen, setWalletOpen] = useState(false);
+  const wallet = useQuery({
+    queryKey: ["client-wallet", clientId],
+    enabled: Number.isSafeInteger(clientId) && clientId > 0,
+    queryFn: async ({ signal }): Promise<{ totalCents: number; receipts: {
+      id: number; number: string; date: string; amountCents: number; appliedCents: number;
+    }[] }> => {
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/clients/${clientId}/wallet`, {
+        signal, headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("Could not read customer wallet");
+      return response.json();
+    },
+  });
+
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [invoiceStatus, setInvoiceStatus] = useState("");
+  const [invoiceReference, setInvoiceReference] = useState(getClientInvoiceReference);
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState(() => { const params = new URLSearchParams(window.location.search); return params.get("from") || getDefaultDateRange().from; });
   const [toDate, setToDate] = useState(() => { const params = new URLSearchParams(window.location.search); return params.get("to") || getDefaultDateRange().to; });
@@ -66,37 +89,58 @@ export default function ClientDetail() {
       const matchesSearch =
         !q ||
         String(inv.invoiceNumber || "").toLowerCase().includes(q) ||
+        String(inv.importerExporterName ?? "").toLowerCase().includes(q) ||
         String(inv.shipmentRef || "").toLowerCase().includes(q) ||
         String(inv.billOfLading || "").toLowerCase().includes(q);
 
-      return matchesDate && matchesSearch;
+      return matchesDate && matchesSearch && (!invoiceStatus || inv.status === invoiceStatus);
     });
-  }, [invoices, search, fromDate, toDate]);
+  }, [invoices, search, fromDate, toDate, invoiceStatus]);
 
   if (loadingClient) return <div className="p-8 text-center animate-pulse">{t("loadingClient")}</div>;
   if (!client) return <div className="p-8 text-center text-destructive">{t("clientNotFound")}</div>;
 
-  const totalInvoiced = filteredInvoices.reduce((sum, inv) => sum + inv.total, 0) || 0;
-  const filteredInvoiceIds = new Set(filteredInvoices.map((inv: any) => Number(inv.id)));
-  const issuedReceiptTotal = (receipts ?? [])
-    .filter((receipt: any) => {
-      const receiptDate = String(receipt.receiptDate || "").slice(0, 10);
-      return (
-        receipt.status === "issued" &&
-        (!receipt.invoiceId || filteredInvoiceIds.has(Number(receipt.invoiceId))) &&
-        (!fromDate || receiptDate >= fromDate) &&
-        (!toDate || receiptDate <= toDate)
-      );
-    })
-    .reduce((sum: number, receipt: any) => sum + Number(receipt.amount ?? 0), 0);
-  const totalPaid =
-    filteredInvoices.reduce((sum, inv: any) => sum + Number(inv.advancePayment ?? 0), 0) +
-    issuedReceiptTotal;
-  const balance = totalInvoiced - totalPaid;
+  const { totalInvoiced, totalPaid, balance } = statementReceiptTotals(filteredInvoices, receipts ?? [], fromDate, toDate, invoiceStatus);
 
   return (
     <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="space-y-6">
       <div className="flex items-center gap-2 text-sm text-muted-foreground">
+      <Dialog open={walletOpen} onOpenChange={setWalletOpen}>
+        <DialogContent dir={isAR ? "rtl" : "ltr"} className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{isAR ? "تفاصيل رصيد المحفظة" : "Wallet credit details"}</DialogTitle>
+            <DialogDescription>
+              {isAR ? "السندات التي يتبقى منها رصيد متاح للاستخدام." : "Receipts with credit available to apply."}
+            </DialogDescription>
+          </DialogHeader>
+          {wallet.isFetching && <p role="status">{isAR ? "جارٍ تحميل الرصيد…" : "Loading wallet credit…"}</p>}
+          {wallet.isError && <p role="alert">{isAR ? "تعذّر تحميل رصيد المحفظة." : "Could not load wallet credit."}</p>}
+          {wallet.isSuccess && wallet.data.receipts.length === 0 && (
+            <p>{isAR ? "لا يوجد رصيد متاح في المحفظة." : "No wallet credit is available."}</p>
+          )}
+          {wallet.isSuccess && wallet.data.receipts.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead><tr className="border-b">
+                  <th className="p-2 text-start">{isAR ? "السند" : "Receipt"}</th>
+                  <th className="p-2 text-start">{isAR ? "قيمة السند" : "Receipt amount"}</th>
+                  <th className="p-2 text-start">{isAR ? "المخصّص" : "Allocated"}</th>
+                  <th className="p-2 text-start">{isAR ? "المتاح" : "Available"}</th>
+                </tr></thead>
+                <tbody>{wallet.data.receipts.map((receipt) => (
+                  <tr key={receipt.id} className="border-b">
+                    <td className="p-2"><bdi>{receipt.number}</bdi><div className="text-xs text-muted-foreground">{formatDate(receipt.date, lang)}</div></td>
+                    <td className="p-2"><bdi>{formatCurrency(receipt.amountCents / 100, currencySymbol, lang)}</bdi></td>
+                    <td className="p-2"><bdi>{formatCurrency(receipt.appliedCents / 100, currencySymbol, lang)}</bdi></td>
+                    <td className="p-2"><bdi>{formatCurrency((receipt.amountCents - receipt.appliedCents) / 100, currencySymbol, lang)}</bdi></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
         <Link href="/clients">
           <a className="hover:text-foreground transition-colors flex items-center gap-1">
             {isAR ? <ArrowRight className="w-4 h-4"/> : <ArrowLeft className="w-4 h-4"/>}
@@ -130,10 +174,11 @@ export default function ClientDetail() {
           <button
             type="button"
             onClick={() => {
-              const params = new URLSearchParams();
-               params.set("from", fromDate);
-               params.set("to", toDate);
-               
+              const params = new URLSearchParams({ invoiceReference });
+              params.set("from", fromDate);
+              params.set("to", toDate);
+              if (invoiceStatus) params.set("invoiceStatus", invoiceStatus);
+
                (window as any).electronAPI?.openExternalPrintWindow?.(
                  `#/clients/${client.id}/statement?${params.toString()}`
               );
@@ -141,7 +186,7 @@ export default function ClientDetail() {
 
             className="flex-1 md:flex-none px-4 py-2 bg-primary text-primary-foreground font-medium rounded-xl shadow-lg shadow-primary/25 hover:shadow-xl transition-all flex items-center justify-center gap-2"
           >
-            <Printer className="w-4 h-4" /> {t("statement")}
+            <Printer className="w-4 h-4" /> {lang === "ar" ? "طباعة الكشف" : "Print statement"}
           </button>
         </div>
       </div>
@@ -181,6 +226,13 @@ export default function ClientDetail() {
                 <span className="text-muted-foreground text-sm">{t("collectedCol")}</span>
                 <span className="font-mono font-medium text-success">{formatCurrency(totalPaid, currencySymbol, lang)}</span>
               </div>
+              <div className="flex justify-between items-center">
+                <span className="text-muted-foreground text-sm">{isAR ? "رصيد المحفظة المتاح" : "Available wallet credit"}</span>
+                <button type="button" onClick={() => { setWalletOpen(true); void wallet.refetch(); }}
+                  className="font-mono font-medium text-primary underline">
+                  {wallet.data ? formatCurrency(wallet.data.totalCents / 100, currencySymbol, lang) : (isAR ? "عرض الرصيد" : "View credit")}
+                </button>
+              </div>
               <div className="pt-4 border-t border-border/50 flex justify-between items-center">
                 <span className="font-semibold">{t("outstandingBalance")}</span>
                 <span className={`font-mono font-bold ${balance > 0 ? 'text-destructive' : ''}`}>{formatCurrency(balance, currencySymbol, lang)}</span>
@@ -200,11 +252,12 @@ export default function ClientDetail() {
               </button>
             </Link>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 border-b border-border/50 bg-muted/10">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 p-4 border-b border-border/50 bg-muted/10">
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={t("searchInvoiceDeclarationBl")}
+              aria-label={isAR ? "البحث بالفاتورة أو البيان أو البوليصة أو المستورد/المصدر" : "Search invoice, declaration, B/L or importer/exporter"}
+              placeholder={isAR ? "الفاتورة / البيان / البوليصة / المستورد أو المصدر" : "Invoice / declaration / B/L / importer or exporter"}
               className="w-full px-3 py-2 bg-card border border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
             />
             <input
@@ -219,13 +272,37 @@ export default function ClientDetail() {
               onChange={(e) => setToDate(e.target.value)}
               className="w-full px-3 py-2 bg-card border border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
             />
+            <InvoiceStatusFilter
+              value={invoiceStatus}
+              onChange={setInvoiceStatus}
+              className="w-full min-w-0 px-3 py-2 bg-card border border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/20 text-sm"
+            />
           </div>
 
           <div className="flex-1 overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-muted/30 text-muted-foreground font-medium border-b border-border/50">
                 <tr>
-                  <th className="px-6 py-4 text-start">{t("invoiceNumber")}</th>
+                  <RowNumberHead />
+                  <th className="px-6 py-4 text-start">
+                    <select
+                      aria-label={isAR ? "نوع الرقم المعروض" : "Invoice reference to display"}
+                      value={invoiceReference}
+                      onChange={(event) => {
+                        const reference = readInvoiceReference(event.target.value);
+                        setInvoiceReference(reference);
+                        saveClientInvoiceReference(reference);
+                      }}
+                      className="max-w-full cursor-pointer rounded-md bg-transparent text-start font-medium focus-visible:outline-primary"
+                    >
+                      {Object.entries(invoiceReferenceLabels).map(([value, label]) => (
+                        <option className="bg-background text-foreground" key={value} value={value}>
+                          {isAR ? label.ar : label.en}
+                        </option>
+                      ))}
+                    </select>
+                  </th>
+                  <th className="px-6 py-4 text-start">{isAR ? "المستورد/المصدر" : "Importer / Exporter"}</th>
                   <th className="px-6 py-4 text-start">{t("date")}</th>
                   <th className="px-6 py-4 text-start">{t("status")}</th>
                   <th className="px-6 py-4 text-end">{t("total")}</th>
@@ -233,15 +310,23 @@ export default function ClientDetail() {
               </thead>
               <tbody>
                 {loadingInvoices ? (
-                  <tr><td colSpan={4} className="text-center py-8 text-muted-foreground">{t("loading")}</td></tr>
+                  <tr><td colSpan={6} className="text-center py-8 text-muted-foreground">{t("loading")}</td></tr>
                 ) : filteredInvoices.length === 0 ? (
-                  <tr><td colSpan={4} className="text-center py-8 text-muted-foreground">{t("noInvoices")}</td></tr>
+                  <tr><td colSpan={6} className="text-center py-8 text-muted-foreground">{t("noInvoices")}</td></tr>
                 ) : (
-                  filteredInvoices.map(inv => (
+                  filteredInvoices.map((inv, rowIndex) => (
                     <tr key={inv.id} className="border-b border-border/50 last:border-0 hover:bg-muted/20 transition-colors">
+                      <RowNumberCell value={rowIndex + 1} />
                       <td className="px-6 py-4 font-medium text-primary hover:underline">
-                        <Link href={`/invoices/${inv.id}/edit`}>{inv.invoiceNumber}</Link>
+                        <Link
+                          href={`/invoices/${inv.id}/edit`}
+                          aria-label={`${t("edit")} ${inv.invoiceNumber}`}
+                          title={inv.invoiceNumber}
+                        >
+                          {getInvoiceReferenceValue(inv, invoiceReference) || "—"}
+                        </Link>
                       </td>
+                      <td className="px-6 py-4 break-words">{(inv as typeof inv & { importerExporterName?: string | null }).importerExporterName || "—"}</td>
                       <td className="px-6 py-4">{formatDate(inv.issueDate, lang)}</td>
                       <td className="px-6 py-4"><StatusBadge status={inv.status} /></td>
                       <td className="px-6 py-4 text-end font-mono font-medium">{formatCurrency(inv.total, currencySymbol, lang)}</td>

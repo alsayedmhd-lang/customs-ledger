@@ -1,12 +1,22 @@
+import { randomUUID } from "node:crypto";
+import { refreshAndQueueInvoicePaymentStatus } from "../utils/invoice-payment-state";
 import { getLocalDb } from "../utils/local-db";
 import { Router, type IRouter } from "express";
 
 import { invoicesTable, invoiceItemsTable, clientsTable, usersTable, sqlite, receiptsTable, customerLedgerTableSqlite } from "@workspace/db";
 import { invoiceAuditLogsTableSqlite } from "../../../lib/db/src/schema/invoices-sqlite";
-import { eq, desc, isNull, and, like, isNotNull, sql } from "drizzle-orm";
+import { eq, desc, isNull, and, like, isNotNull, sql, ne } from "drizzle-orm";
+import { ensureSyncQueueTable } from "../utils/ensure-sync-queue-table";
+import { hasManagedAdvanceAllocation,
+  commitAdvancePayment, ensureAdvanceAllocationTables, previewAdvancePayment,
+  listAdvanceImporters, readAllocatedReceiptCents, readReceiptAllocations, type AdvancePreview,
+} from "../utils/advance-payment-sqlite";
+import { internalConnectionEnabled } from "../utils/connection-state";
+import { nextLocalReceiptNumber } from "../utils/receipt-sync-identity";
+import type { Request, Response } from "express";
 import { requireAuth } from "../middleware/auth";
-import { enqueueSyncChange } from "../utils/sync-queue";
-import { changeDocumentDeletion } from "../utils/document-deletion-sync";
+import { enqueueSyncChange, enqueueSyncChangeInTransaction } from "../utils/sync-queue";
+import { changeDocumentDeletion, ensureDocumentDeletionState } from "../utils/document-deletion-sync";
 
 const router: IRouter = Router();
 
@@ -39,44 +49,49 @@ try {
   sqlite?.exec("DROP INDEX IF EXISTS receipts_invoice_id_unique_active;");
 } catch {}
 
-async function getActiveReceiptTotal(invoiceId: number): Promise<number> {
-  const receipts = await getLocalDb()
-    .select({ amount: receiptsTable.amount })
-    .from(receiptsTable)
-    .where(
-      and(
-        eq(receiptsTable.invoiceId, invoiceId),
-        eq(receiptsTable.status, "issued"),
-        isNull(receiptsTable.deletedAt),
-      ),
-    );
-
-  return receipts.reduce((sum, receipt) => sum + Number(receipt.amount ?? 0), 0);
+function activeInvoiceReceiptCondition(invoiceId: number) {
+  return and(
+    eq(receiptsTable.invoiceId, invoiceId),
+    eq(receiptsTable.status, "issued"),
+    isNull(receiptsTable.deletedAt),
+  );
 }
 
-async function getExistingAutoClosingReceipt(invoiceId: number) {
-  const receipts = await getLocalDb()
+function getActiveInvoiceReceipts(invoiceId: number) {
+  return getLocalDb()
     .select({
       id: receiptsTable.id,
+      number: receiptsTable.receiptNumber,
       amount: receiptsTable.amount,
-      notes: receiptsTable.notes,
+      date: receiptsTable.receiptDate,
     })
     .from(receiptsTable)
-    .where(
-      and(
-        eq(receiptsTable.invoiceId, invoiceId),
-        eq(receiptsTable.status, "issued"),
-        isNull(receiptsTable.deletedAt),
-      ),
-    );
+    .where(activeInvoiceReceiptCondition(invoiceId))
+    .orderBy(receiptsTable.id)
+    .all();
+}
 
-  return receipts.find((receipt) => {
-    const notes = String(receipt.notes ?? "");
-    return (
-      notes.includes(directClosingPaymentDescriptionEn) ||
-      notes.includes(directClosingPaymentDescriptionAr)
-    );
-  });
+function invoiceReceiptTotal(receipts: ReturnType<typeof getActiveInvoiceReceipts>) {
+  return Number(receipts.reduce((sum, receipt) => sum + Number(receipt.amount ?? 0), 0).toFixed(2));
+}
+
+function invoiceReceiptBalanceConflict(
+  receipts: ReturnType<typeof getActiveInvoiceReceipts>,
+  invoiceTotal: number,
+  advancePayment: number,
+  availableForReceipts: number,
+) {
+  const receivedAmount = invoiceReceiptTotal(receipts);
+  return {
+    code: "INVOICE_TOTAL_BELOW_RECEIPTS",
+    error: "إجمالي الفاتورة المتاح للسندات أقل من المبلغ المقبوض.",
+    errorEn: "The invoice amount available for receipts is below the amount received.",
+    invoiceTotal,
+    advancePayment,
+    availableForReceipts,
+    receivedAmount,
+    receipts: receipts.map(({ id, number, amount, date }) => ({ id, number, amount: Number(amount), date })),
+  };
 }
 
 function resolveInvoiceStatus(
@@ -84,7 +99,7 @@ function resolveInvoiceStatus(
   paidAmount: number,
   invoiceTotal: number
 ) {
-  if (requestedStatus === "cancelled") return "cancelled";
+  if (requestedStatus === "cancelled" || requestedStatus === "draft") return requestedStatus;
   if (paidAmount >= invoiceTotal) return "paid";
   return requestedStatus === "paid" ? "issued" : requestedStatus ?? "draft";
 }
@@ -101,10 +116,6 @@ function getOriginalInvoiceTotal(input: {
 
   if (grossTotal > 0) return grossTotal;
   return Number(input.total ?? 0) + Number(input.advancePayment ?? 0);
-}
-
-function floorCurrency(value: number) {
-  return Math.floor((value + 0.000001) * 100) / 100;
 }
 
 async function generateInvoiceNumber(): Promise<string> {
@@ -129,21 +140,14 @@ async function generateInvoiceNumber(): Promise<string> {
   return `${prefix}${String(nextSeq).padStart(4, "0")}`;
 }
 
-async function generateReceiptNumber(): Promise<string> {
-  const year = new Date().getFullYear();
-  const count = await getLocalDb().$count(receiptsTable);
-  const seq = String(count + 1).padStart(4, "0");
-  return `RCP-${year}-${seq}`;
-}
-
-async function createDirectClosingReceipt(input: {
+function createDirectClosingReceipt(input: {
   clientId: number;
   invoiceId: number;
   amount: number;
   receiptDate: string;
   createdBy: number | null;
 }) {
-  const drafts = await getLocalDb()
+  const drafts = getLocalDb()
     .select()
     .from(receiptsTable)
     .where(and(
@@ -151,7 +155,7 @@ async function createDirectClosingReceipt(input: {
       eq(receiptsTable.clientId, input.clientId),
       eq(receiptsTable.status, "draft"),
       isNull(receiptsTable.deletedAt),
-    ));
+    )).all();
 
   if (drafts.length > 1) {
     throw new Error("DRAFT_RECEIPT_CONFLICT: Multiple draft receipts for this invoice");
@@ -162,7 +166,7 @@ async function createDirectClosingReceipt(input: {
 
   let receipt: typeof receiptsTable.$inferSelect;
   if (drafts.length === 1) {
-    [receipt] = await getLocalDb()
+    receipt = getLocalDb()
       .update(receiptsTable)
       .set({ status: "issued" })
       .where(and(
@@ -170,13 +174,13 @@ async function createDirectClosingReceipt(input: {
         eq(receiptsTable.status, "draft"),
         isNull(receiptsTable.deletedAt),
       ))
-      .returning();
+      .returning().get()!;
     if (!receipt) throw new Error("DRAFT_RECEIPT_CONFLICT: Draft receipt changed during issue");
-    await getLocalDb().delete(customerLedgerTableSqlite)
-      .where(eq(customerLedgerTableSqlite.receiptId, receipt.id));
+    getLocalDb().delete(customerLedgerTableSqlite)
+      .where(eq(customerLedgerTableSqlite.receiptId, receipt.id)).run();
   } else {
-    const receiptNumber = await generateReceiptNumber();
-    [receipt] = await getLocalDb()
+    const receiptNumber = nextLocalReceiptNumber(sqlite!, Number(input.receiptDate.slice(0, 4)));
+    receipt = getLocalDb()
       .insert(receiptsTable)
       .values({
         receiptNumber,
@@ -189,10 +193,11 @@ async function createDirectClosingReceipt(input: {
         receiptDate: input.receiptDate,
         createdBy: input.createdBy,
       })
-      .returning();
+      .returning().get()!;
   }
 
-  await getLocalDb().insert(customerLedgerTableSqlite).values({
+  if (!receipt) throw new Error("Closing receipt could not be saved");
+  getLocalDb().insert(customerLedgerTableSqlite).values({
     clientId: receipt.clientId,
     invoiceId: receipt.invoiceId ?? null,
     receiptId: receipt.id,
@@ -212,9 +217,9 @@ async function createDirectClosingReceipt(input: {
     balanceImpact: -Number(receipt.amount ?? 0),
 
     createdBy: input.createdBy,
-  });
+  }).run();
 
-  await enqueueSyncChange({
+  enqueueSyncChangeInTransaction({
     entityType: "receipt",
     entityId: receipt.id,
     action: drafts.length === 1 ? "update" : "create",
@@ -459,6 +464,67 @@ router.get("/invoices", requireAuth, async (req, res) => {
       .orderBy(desc(invoicesTable.id));
     }
 
+    if (req.query.paymentFilterIds === "1" && !sqlite) return res.sendStatus(503);
+    const overdue = req.query.overdue === "1";
+    const todayInQatar = overdue ? new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Qatar", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()) : "";
+    if (sqlite && (req.query.partiallyPaid === "1" || req.query.hasCredit === "1" || overdue)) {
+      const db = sqlite;
+      ensureAdvanceAllocationTables(db);
+      const invoicePayments = db.prepare(`
+        SELECT COALESCE(SUM(amount), 0) AS amount FROM receipts
+        WHERE invoice_id = ? AND status = 'issued' AND deleted_at IS NULL
+      `);
+      const customersWithCredit = req.query.hasCredit === "1" ? new Set((db.prepare(`
+        SELECT DISTINCT r.client_id AS id FROM receipts r
+        WHERE r.invoice_id IS NULL AND r.status = 'issued' AND r.deleted_at IS NULL
+          AND ROUND(r.amount * 100) > COALESCE((
+            SELECT SUM(a.amount_cents) FROM advance_receipt_allocations a WHERE a.receipt_id = r.id
+          ), 0)
+      `).all() as { id: number }[]).map(({ id }) => id)) : null;
+      rows = rows.filter(({ invoices: invoice }) => {
+        if (customersWithCredit && !customersWithCredit.has(invoice.clientId)) return false;
+        if (req.query.partiallyPaid !== "1" && !overdue) return true;
+        if (overdue && (!invoice.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(invoice.dueDate.slice(0, 10)) ||
+            invoice.dueDate.slice(0, 10) >= todayInQatar)) return false;
+        if (invoice.status !== "issued") return false;
+        const direct = invoicePayments.get(invoice.id) as { amount: number };
+        const paid = Math.round((Number(invoice.advancePayment ?? 0) + direct.amount) * 100)
+          + readAllocatedReceiptCents(db, invoice.id);
+        return (req.query.partiallyPaid !== "1" || paid > 0) && paid < Math.round(getOriginalInvoiceTotal(invoice) * 100);
+      });
+      if (req.query.paymentFilterIds === "1") return res.json(rows.map(({ invoices }) => invoices.id));
+    }
+
+    if (req.query.paymentSummaries === "1") {
+      if (!sqlite) return res.sendStatus(503);
+      const db = sqlite;
+      ensureAdvanceAllocationTables(db);
+      const payments = db.prepare(`
+        SELECT SUM(amount) AS paid, MAX(date) AS lastPaymentDate FROM (
+          SELECT r.amount, r.receipt_date AS date FROM receipts r
+          WHERE r.invoice_id = @id AND r.client_id = @clientId AND r.status = 'issued' AND r.deleted_at IS NULL
+          UNION ALL
+          SELECT a.amount_cents / 100.0, r.receipt_date
+          FROM advance_receipt_allocations a JOIN receipts r ON r.id = a.receipt_id
+          WHERE a.invoice_id = @id AND r.invoice_id IS NULL AND r.client_id = @clientId
+            AND r.status = 'issued' AND r.deleted_at IS NULL
+          UNION ALL
+          SELECT @advance, (SELECT MAX(entry_date) FROM customer_ledger
+            WHERE invoice_id = @id AND client_id = @clientId AND entry_type = 'advance_payment'
+              AND ROUND(credit * 100) = ROUND(@advance * 100))
+          WHERE @advance > 0
+        )
+      `);
+      return res.json(rows.map(({ invoices: invoice }) => {
+        const payment = payments.get({ id: invoice.id, clientId: invoice.clientId, advance: Number(invoice.advancePayment ?? 0) }) as { paid: number | null; lastPaymentDate: string | null };
+        const totalCents = Math.round(getOriginalInvoiceTotal(invoice) * 100);
+        const paidCents = Math.round(Number(payment.paid ?? 0) * 100);
+        return { id: invoice.id, lastPaymentDate: payment.lastPaymentDate,
+          remaining: Math.max(0, totalCents - paidCents) / 100,
+          partiallyPaid: invoice.status === "issued" && paidCents > 0 && paidCents < totalCents };
+      }));
+    }
+
     const invoicesWithItems = await Promise.all(
       rows.map(async (row) => {
         const items = await getLocalDb()
@@ -491,6 +557,165 @@ router.get("/invoices", requireAuth, async (req, res) => {
 
   return undefined;
 });
+
+async function processExcessAdvance(
+  req: Request,
+  res: Response,
+  invoiceId: number,
+  amounts: { subtotal: number; taxAmount: number; taxRate: number; total: number; advance: number },
+  shipmentRef: string | null,
+  clientName: string,
+) {
+  const { user, body } = req;
+  const account = user && getLocalDb().select().from(usersTable).where(eq(usersTable.id, user.userId)).get();
+  if (!user || !account || (account.role !== "admin" &&
+    (!account.permissions?.canEditReceipts || !account.permissions?.canEditInvoices))) {
+    return res.status(403).json({ error: "لا توجد صلاحية لحفظ الفاتورة وإصدار سند قبض.", errorEn: "Invoice and receipt edit permissions are required." });
+  }
+
+  if (internalConnectionEnabled()) {
+    return res.status(409).json({
+      code: "ADVANCE_INTERNAL_SYNC_UNAVAILABLE",
+      error: "توزيع الدفعات غير متاح أثناء الاتصال بالخادم الداخلي. مزامنة التوزيع مدعومة عبر Online.",
+      errorEn: "Advance allocation is unavailable while connected to the internal server. Allocation sync is supported through Online.",
+    });
+  }
+
+  const selection = body.advanceAllocation;
+  if (
+    !selection || !["preview", "commit"].includes(selection.phase) ||
+    !["current-first", "oldest-first"].includes(selection.priority) ||
+    !["cash", "transfer", "check"].includes(selection.paymentMethod) ||
+    typeof selection.requestId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selection.requestId) ||
+    !["issued", "paid"].includes(body.status) ||
+    !Array.isArray(body.items) || !body.issueDate ||
+    !Number.isFinite(amounts.total) || amounts.total < 0 || !Number.isFinite(amounts.advance)
+  ) {
+    return res.status(409).json({
+      code: "ADVANCE_ALLOCATION_REQUIRED",
+      error: "اختر أولوية توزيع الدفعة المقدّمة من فاتورة صادرة.",
+      errorEn: "Choose how to allocate the excess advance on an issued invoice.",
+    });
+  }
+
+  const clientId = Number(body.clientId);
+  if (!sqlite) throw new Error("SQLite unavailable");
+  const importers = listAdvanceImporters(sqlite, clientId, typeof body.importerExporterName === "string" ? body.importerExporterName : "");
+  const requestedImporter = typeof selection.importerExporterName === "string" ? selection.importerExporterName.trim().toLowerCase() : "";
+  const importerExporterName = importers.length === 1 ? importers[0] :
+    importers.find((name) => name.toLowerCase() === requestedImporter) ?? null;
+  if (importers.length > 1 && !importerExporterName) {
+    return res.status(409).json({
+      error: "اختر المستورد/المصدر للسند.", errorEn: "Select the importer/exporter for the receipt.",
+    });
+  }
+
+  const date = new Date().toISOString().slice(0, 10);
+  const request = {
+    requestId: selection.requestId, invoiceId, clientId, amountCents: Math.round(amounts.advance * 100),
+    priority: selection.priority, receiptDate: date, paymentMethod: selection.paymentMethod, userId: user.userId, importerExporterName,
+  };
+  const newNumber = invoiceId ? null : await generateInvoiceNumber();
+  const db = getLocalDb();
+  let auditBefore: Record<string, unknown> | undefined;
+  const saveInvoice = () => {
+    const previous = invoiceId ? db.select().from(invoicesTable)
+      .where(and(eq(invoicesTable.id, invoiceId), isNull(invoicesTable.deletedAt))).get() : undefined;
+    if (invoiceId && (!previous || previous.clientId !== clientId || previous.status === "cancelled")) {
+      throw new Error("ADVANCE_SOURCE_INVOICE_CHANGED");
+    }
+    auditBefore = previous;
+    const values = {
+      clientId, issueDate: body.issueDate, dueDate: body.dueDate || null,
+      status: "issued" as const, subtotal: Number(amounts.subtotal.toFixed(2)),
+      taxRate: Number(amounts.taxRate.toFixed(2)), taxAmount: Number(amounts.taxAmount.toFixed(2)),
+      advancePayment: 0, total: amounts.total, notes: body.notes ?? null, shipmentRef,
+      billOfLading: body.billOfLading ?? null, packageCount: body.packageCount ? parseInt(body.packageCount, 10) : null,
+      shipmentWeight: body.shipmentWeight ? Number(Number(body.shipmentWeight).toFixed(3)) : null,
+      portOfEntry: body.portOfEntry ?? null, importerExporterName: body.importerExporterName ?? null,
+      createdBy: Number(body.createdBy) || previous?.createdBy || user.userId, updatedAt: new Date(),
+    };
+    const invoice = previous
+      ? db.update(invoicesTable).set(values).where(eq(invoicesTable.id, invoiceId)).returning().get()
+      : db.insert(invoicesTable).values({ ...values, invoiceNumber: newNumber! }).returning().get();
+    if (!invoice) throw new Error("ADVANCE_INVOICE_WRITE_FAILED");
+
+    db.delete(invoiceItemsTable).where(eq(invoiceItemsTable.invoiceId, invoice.id)).run();
+    for (const item of body.items) {
+      const quantity = Number(item.quantity);
+      const unitPrice = Number(item.unitPrice);
+      if (!Number.isFinite(quantity) || !Number.isFinite(unitPrice)) throw new Error("ADVANCE_INVALID_ITEMS");
+      db.insert(invoiceItemsTable).values({
+        invoiceId: invoice.id, description: item.description,
+        quantity: Number(quantity.toFixed(3)), unitPrice: Number(unitPrice.toFixed(2)),
+        total: Number((quantity * unitPrice).toFixed(2)),
+      }).run();
+    }
+
+    const ledgerFilter = and(
+      eq(customerLedgerTableSqlite.invoiceId, invoice.id), eq(customerLedgerTableSqlite.entryType, "invoice"),
+      isNull(customerLedgerTableSqlite.receiptId),
+    );
+    const prior = db.select({ id: customerLedgerTableSqlite.id }).from(customerLedgerTableSqlite).where(ledgerFilter).all();
+    if (prior.length > 1) throw new Error("ADVANCE_AMBIGUOUS_INVOICE_DEBIT");
+    if (prior.length === 1) {
+      db.update(customerLedgerTableSqlite).set({ debit: amounts.total, balanceImpact: amounts.total })
+        .where(eq(customerLedgerTableSqlite.id, prior[0].id)).run();
+    } else {
+      db.insert(customerLedgerTableSqlite).values({
+        clientId, invoiceId: invoice.id, receiptId: null, entryDate: body.issueDate, entryType: "invoice",
+        descriptionAr: invoiceDescriptionAr(invoice.invoiceNumber), descriptionEn: `Invoice ${invoice.invoiceNumber}`,
+        referenceType: "invoice", referenceNumber: invoice.invoiceNumber,
+        debit: amounts.total, credit: 0, balanceImpact: amounts.total, createdBy: user.userId,
+      }).run();
+    }
+    return invoice.id;
+  };
+
+  try {
+    if (!sqlite) throw new Error("SQLite unavailable");
+    if (selection.phase === "commit" && !selection.confirmed) throw new Error("INVALID_ADVANCE_REQUEST");
+    if (selection.phase === "preview") return res.json({ advancePreview: previewAdvancePayment(sqlite, request, saveInvoice) });
+
+    ensureSyncQueueTable();
+    const result = commitAdvancePayment(sqlite, request, selection.confirmed as AdvancePreview, {
+      saveInvoice,
+      nextReceiptNumber: (year) => nextLocalReceiptNumber(sqlite, year),
+      onCommitWrites: ({ receiptId, invoiceIds }) => {
+        for (const id of invoiceIds) {
+          const creating = !invoiceId && id === invoiceIds[0];
+          enqueueSyncChangeInTransaction({ entityType: "invoice", entityId: id, action: creating ? "create" : "update", userId: user.userId });
+        }
+        enqueueSyncChangeInTransaction({ entityType: "receipt", entityId: receiptId, action: "create", userId: user.userId });
+        db.insert(invoiceAuditLogsTableSqlite).values({
+          invoiceId: invoiceIds[0], action: invoiceId ? "updated" : "created",
+          userId: user.userId, username: user.username ?? null,
+          changesJson: JSON.stringify({ before: auditBefore, advanceAllocation: { receiptId, amount: amounts.advance, priority: selection.priority } }),
+          createdAt: new Date(),
+        }).run();
+      },
+    });
+    const invoice = db.select().from(invoicesTable).where(eq(invoicesTable.id, result.invoiceId)).get();
+    if (!invoice) throw new Error("ADVANCE_INVOICE_NOT_FOUND_AFTER_SAVE");
+    const items = db.select().from(invoiceItemsTable).where(eq(invoiceItemsTable.invoiceId, result.invoiceId)).all();
+    return res.status(invoiceId ? 200 : 201).json({
+      ...formatInvoice(invoice, clientName), items: items.map(formatItem), advanceReceiptId: result.receiptId,
+    });
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    if (code === "ADVANCE_PREVIEW_CHANGED") {
+      return res.status(409).json({ code, error: "تغيّرت الأرصدة. أعد معاينة التوزيع.", errorEn: "Balances changed. Preview the allocation again." });
+    }
+    if (code === "HISTORICAL_ADVANCE_NEEDS_REVIEW") {
+      return res.status(409).json({ code, error: "تعذّرت مطابقة الدفعة القديمة بقيد واحد. راجع كشف الحساب أولًا.", errorEn: "The historical advance did not match a single ledger credit." });
+    }
+    if (/^(ADVANCE_|INVALID_|CURRENT_|NOT_AN_)[A-Z_]+$/.test(code)) {
+      return res.status(409).json({ code, error: "تعذّر توزيع الدفعة على هذه الفاتورة. راجع بياناتها والأرصدة.", errorEn: "Review the invoice and customer balances before allocating this advance." });
+    }
+    throw error;
+  }
+}
 
 router.post("/invoices", requireAuth, async (req, res) => {
   try {
@@ -534,7 +759,16 @@ router.post("/invoices", requireAuth, async (req, res) => {
     }, 0);
     const taxAmount = subtotal * (parsedTaxRate / 100);
     const total = Number((subtotal + taxAmount).toFixed(2));
-    const resolvedStatus = resolveInvoiceStatus(status, parsedAdvancePayment, total);
+    if (Number(parsedAdvancePayment.toFixed(2)) > total || req.body.advanceAllocation) {
+      return await processExcessAdvance(req, res, 0, {
+        subtotal, taxAmount, taxRate: parsedTaxRate, total, advance: Number(parsedAdvancePayment.toFixed(2)),
+      }, resolvedShipmentRef, client.name);
+    }
+    const initialClosingCents = status === "paid"
+      ? Math.max(0, Math.round(total * 100) - Math.round(parsedAdvancePayment * 100))
+      : 0;
+    const resolvedStatus = resolveInvoiceStatus(status,
+      Math.round(parsedAdvancePayment * 100) + initialClosingCents, Math.round(total * 100));
 
     const deletedInvoiceWithSameShipment = resolvedShipmentRef
       ? await getLocalDb()
@@ -550,146 +784,150 @@ router.post("/invoices", requireAuth, async (req, res) => {
       : [];
 
     // Retry up to 5 times if invoice number collides (race condition)
-    let invoice: typeof invoicesTable.$inferSelect | null = null;
+    ensureSyncQueueTable();
+    let result;
     for (let attempt = 0; attempt < 5; attempt++) {
       const invoiceNumber = await generateInvoiceNumber();
       try {
-        const [inserted] = await getLocalDb()
-          .insert(invoicesTable)
-          .values({
-            invoiceNumber,
-            clientId,
-            issueDate,
-            dueDate: dueDate ?? null,
-            status: resolvedStatus,
-            subtotal: Number(subtotal.toFixed(2)),
-            taxRate: Number(parsedTaxRate.toFixed(2)),
-            taxAmount: Number(taxAmount.toFixed(2)),
-            advancePayment: Number(parsedAdvancePayment.toFixed(2)),
-            total: Number(total.toFixed(2)),
-            notes: notes ?? null,
-            shipmentRef: resolvedShipmentRef,
-            billOfLading: billOfLading ?? null,
-            packageCount: packageCount ? parseInt(packageCount) : null,
-            shipmentWeight: shipmentWeight ? Number(parseFloat(shipmentWeight).toFixed(3)) : null,
-            portOfEntry: portOfEntry ?? null,
-            importerExporterName: importerExporterName ?? null,
-            createdBy: createdBy ? Number(createdBy) : req.user!.userId,
-          })
-          .returning();
-        invoice = inserted;
-        const invoiceLedgerDebit = getOriginalInvoiceTotal(inserted);
-
-        await getLocalDb().insert(customerLedgerTableSqlite).values({
-          clientId: inserted.clientId,
-          invoiceId: inserted.id,
-          receiptId: null,
-
-          entryDate: new Date().toISOString().split("T")[0],
-          entryType: "invoice",
-
-          descriptionAr: invoiceDescriptionAr(inserted.invoiceNumber),
-          descriptionEn: `Invoice ${inserted.invoiceNumber}`,
-
-          referenceType: "invoice",
-          referenceNumber: inserted.invoiceNumber,
-
-          debit: invoiceLedgerDebit,
-          credit: 0,
-
-          balanceImpact: invoiceLedgerDebit,
-
-          createdBy: req.user?.userId ?? null,
-        });
-
-        if (Number(inserted.advancePayment ?? 0) > 0) {
-          await getLocalDb().insert(customerLedgerTableSqlite).values({
+        result = sqlite!.transaction(() => {
+          const inserted = getLocalDb()
+            .insert(invoicesTable)
+            .values({
+              invoiceNumber,
+              clientId,
+              issueDate,
+              dueDate: dueDate ?? null,
+              status: resolvedStatus,
+              subtotal: Number(subtotal.toFixed(2)),
+              taxRate: Number(parsedTaxRate.toFixed(2)),
+              taxAmount: Number(taxAmount.toFixed(2)),
+              advancePayment: Number(parsedAdvancePayment.toFixed(2)),
+              total: Number(total.toFixed(2)),
+              notes: notes ?? null,
+              shipmentRef: resolvedShipmentRef,
+              billOfLading: billOfLading ?? null,
+              packageCount: packageCount ? parseInt(packageCount) : null,
+              shipmentWeight: shipmentWeight ? Number(parseFloat(shipmentWeight).toFixed(3)) : null,
+              portOfEntry: portOfEntry ?? null,
+              importerExporterName: importerExporterName ?? null,
+              createdBy: createdBy ? Number(createdBy) : req.user!.userId,
+            })
+            .returning().get();
+          if (!inserted) throw new Error("Invoice could not be saved.");
+          const invoiceLedgerDebit = getOriginalInvoiceTotal(inserted);
+  
+          getLocalDb().insert(customerLedgerTableSqlite).values({
             clientId: inserted.clientId,
             invoiceId: inserted.id,
             receiptId: null,
-
+  
             entryDate: new Date().toISOString().split("T")[0],
-            entryType: "advance_payment",
-
-            descriptionAr: advancePaymentDescriptionAr(inserted.invoiceNumber),
-            descriptionEn: `Advance payment for invoice ${inserted.invoiceNumber}`,
-
+            entryType: "invoice",
+  
+            descriptionAr: invoiceDescriptionAr(inserted.invoiceNumber),
+            descriptionEn: `Invoice ${inserted.invoiceNumber}`,
+  
             referenceType: "invoice",
             referenceNumber: inserted.invoiceNumber,
-
-            debit: 0,
-            credit: Number(inserted.advancePayment ?? 0),
-
-            balanceImpact: -Number(inserted.advancePayment ?? 0),
-
+  
+            debit: invoiceLedgerDebit,
+            credit: 0,
+  
+            balanceImpact: invoiceLedgerDebit,
+  
             createdBy: req.user?.userId ?? null,
+          }).run();
+  
+          if (Number(inserted.advancePayment ?? 0) > 0) {
+            getLocalDb().insert(customerLedgerTableSqlite).values({
+              clientId: inserted.clientId,
+              invoiceId: inserted.id,
+              receiptId: null,
+  
+              entryDate: new Date().toISOString().split("T")[0],
+              entryType: "advance_payment",
+  
+              descriptionAr: advancePaymentDescriptionAr(inserted.invoiceNumber),
+              descriptionEn: `Advance payment for invoice ${inserted.invoiceNumber}`,
+  
+              referenceType: "invoice",
+              referenceNumber: inserted.invoiceNumber,
+  
+              debit: 0,
+              credit: Number(inserted.advancePayment ?? 0),
+  
+              balanceImpact: -Number(inserted.advancePayment ?? 0),
+  
+              createdBy: req.user?.userId ?? null,
+            }).run();
+          }
+  
+        getLocalDb().insert(invoiceAuditLogsTableSqlite).values({
+          invoiceId: inserted.id,
+          action:
+            Array.isArray(deletedInvoiceWithSameShipment) &&
+            deletedInvoiceWithSameShipment.length > 0
+              ? "recreated"
+              : "created",
+          userId: req.user?.userId ?? null,
+          username: req.user?.username ?? null,
+          userEmail: req.user?.email ?? null,
+          userPhone: req.user?.phone ?? null,
+          changesJson: JSON.stringify({ created: true }),
+          createdAt: new Date(),
+        }).run();
+          const insertedItems = items.map((item: { description: string; quantity: number; unitPrice: number }) => {
+              const qty = parseFloat(String(item.quantity));
+              const price = parseFloat(String(item.unitPrice));
+              const itemTotal = qty * price;
+              const line = getLocalDb()
+                .insert(invoiceItemsTable)
+                .values({
+                  invoiceId: inserted.id,
+                  description: item.description,
+                  quantity: Number(qty.toFixed(3)),
+                  unitPrice: Number(price.toFixed(2)),
+                  total: Number(itemTotal.toFixed(2)),
+                })
+                .returning().get();
+              if (!line) throw new Error("Invoice item could not be saved.");
+              return formatItem(line);
+            });
+          enqueueSyncChangeInTransaction({
+            entityType: "invoice",
+            entityId: inserted.id,
+            action: "create",
+            payload: {
+              invoiceId: inserted.id,
+              invoiceNumber: inserted.invoiceNumber,
+              shipmentRef: inserted.shipmentRef,
+              clientId: inserted.clientId,
+              total: inserted.total,
+              status: inserted.status,
+            },
+            userId: req.user?.userId,
           });
-        }
-
-      await getLocalDb().insert(invoiceAuditLogsTableSqlite).values({
-        invoiceId: inserted.id,
-        action:
-          Array.isArray(deletedInvoiceWithSameShipment) &&
-          deletedInvoiceWithSameShipment.length > 0
-            ? "recreated"
-            : "created",
-        userId: req.user?.userId ?? null,
-        username: req.user?.username ?? null,
-        userEmail: req.user?.email ?? null,
-        userPhone: req.user?.phone ?? null,
-        changesJson: JSON.stringify({ created: true }),
-        createdAt: new Date(),
-      });
-
-      break;
-      } catch (insertErr: any) {
-        // 23505 = unique_violation in PostgreSQL
-        if (insertErr?.cause?.code === "23505" || insertErr?.code === "23505") {
-          continue;
-        }
-        throw insertErr;
+          if (initialClosingCents > 0) {
+            createDirectClosingReceipt({
+              clientId, invoiceId: inserted.id, amount: initialClosingCents / 100,
+              receiptDate: new Date().toISOString().split("T")[0],
+              createdBy: inserted.createdBy ?? null,
+            });
+          }
+          return { invoice: inserted, insertedItems };
+        }).immediate();
+        break;
+      } catch (error: any) {
+        const details = error?.cause ?? error;
+        if (details?.code === "23505" ||
+            (details?.code === "SQLITE_CONSTRAINT_UNIQUE" && /invoices\.invoice_number/.test(details.message))) continue;
+        throw error;
       }
     }
-
-    if (!invoice) {
-      res.status(500).json({ error: "تعذر إنشاء رقم فاتورة فريد. حاول مرة أخرى." });
-      return;
+    if (!result) {
+      return res.status(500).json({ error: "تعذر إنشاء رقم فاتورة فريد. حاول مرة أخرى." });
     }
-
-    const insertedItems = await Promise.all(
-      items.map(async (item: { description: string; quantity: number; unitPrice: number }) => {
-        const qty = parseFloat(String(item.quantity));
-        const price = parseFloat(String(item.unitPrice));
-        const itemTotal = qty * price;
-        const [inserted] = await getLocalDb()
-          .insert(invoiceItemsTable)
-          .values({
-            invoiceId: invoice!.id,
-            description: item.description,
-            quantity: Number(qty.toFixed(3)),
-            unitPrice: Number(price.toFixed(2)),
-            total: Number(itemTotal.toFixed(2)),
-          })
-          .returning();
-        return formatItem(inserted);
-      })
-    );
-
-    await enqueueSyncChange({
-      entityType: "invoice",
-      entityId: invoice.id,
-      action: "create",
-      payload: {
-        invoiceId: invoice.id,
-        invoiceNumber: invoice.invoiceNumber,
-        shipmentRef: invoice.shipmentRef,
-        clientId: invoice.clientId,
-        total: invoice.total,
-        status: invoice.status,
-      },
-      userId: req.user?.userId,
-    });
-
+    const { invoice, insertedItems } = result;
 
     res.status(201).json({
       ...formatInvoice(invoice, client.name),
@@ -699,6 +937,7 @@ router.post("/invoices", requireAuth, async (req, res) => {
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
   }
+  return undefined;
 });
 
 // Legacy invoices may place the repeat counter before the declaration.
@@ -707,6 +946,16 @@ function getDuplicateShipmentBase(value: unknown) {
 }
 
 // Advisory checks only: creation and update remain unchanged.
+router.get("/invoices/advance-importers", requireAuth, (req, res) => {
+  if (rejectClientWrite(req, res)) return;
+  const clientId = Number(req.query.clientId);
+  if (!sqlite || !Number.isSafeInteger(clientId) || clientId <= 0) {
+    res.status(400).json({ error: "Invalid client" });
+    return;
+  }
+  res.json(listAdvanceImporters(sqlite, clientId));
+});
+
 router.get("/invoices/duplicate-check", requireAuth, async (req, res) => {
   try {
     const clientScope = await getClientScope(req);
@@ -830,6 +1079,284 @@ router.get("/invoices/:id", async (req, res) => {
   return undefined;
 });
 
+router.get("/invoices/:id/print-advance-payments", requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid invoice ID" });
+    if (!sqlite) return res.json({ direct: null, receipts: [] });
+
+    const invoice = sqlite.prepare(`
+      SELECT client_id AS clientId, advance_payment AS advancePayment, total, subtotal, tax_amount AS taxAmount
+      FROM invoices WHERE id = ? AND deleted_at IS NULL
+    `).get(id) as { clientId: number; advancePayment: number; total: number; subtotal: number; taxAmount: number } | undefined;
+    if (!invoice) return res.status(404).json({ error: "Invoice not found" });
+
+    const scope = await getClientScope(req);
+    if (scope && (scope.clientId !== invoice.clientId || scope.permissions?.canViewInvoices === false)) {
+      return res.status(403).json({ error: "Invoice is not allowed for this client user" });
+    }
+
+    let direct: { amount: number; date: string | null; receiptNumber: string | null; receiptId: number | null } | null = null;
+    if (invoice.advancePayment > 0) {
+      const entry = sqlite.prepare(`
+        SELECT l.entry_date AS date, r.receipt_number AS receiptNumber, r.id AS receiptId
+        FROM customer_ledger l
+        LEFT JOIN receipts r ON r.id = l.receipt_id AND r.client_id = l.client_id
+          AND r.deleted_at IS NULL AND r.status = 'issued'
+        WHERE l.invoice_id = ? AND l.client_id = ? AND l.entry_type = 'advance_payment'
+          AND ROUND(l.credit * 100) = ROUND(? * 100)
+        ORDER BY l.id DESC LIMIT 1
+      `).get(id, invoice.clientId, invoice.advancePayment) as { date: string; receiptNumber: string | null; receiptId: number | null } | undefined;
+      direct = { amount: invoice.advancePayment, date: entry?.date ?? null, receiptNumber: entry?.receiptNumber ?? null, receiptId: entry?.receiptId ?? null };
+    }
+
+    const hasDistributionTables = sqlite.prepare(`
+      SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table'
+        AND name IN ('advance_receipt_conversions', 'advance_receipt_allocations')
+    `).get() as { count: number };
+    const hasDistributions = hasDistributionTables.count === 2;
+    const receiptSource = hasDistributions ? `
+      SELECT r.id, r.receipt_number AS receiptNumber, r.receipt_date AS date,
+        CASE WHEN r.invoice_id IS NOT NULL OR (c.source_invoice_id = @id AND (c.plan_json <> '{}' OR c.request_id NOT LIKE 'wallet:%'))
+          THEN r.amount ELSE incoming.amount_cents / 100.0 END AS amount,
+        CASE WHEN r.invoice_id IS NOT NULL THEN r.amount ELSE COALESCE(incoming.amount_cents, 0) / 100.0 END AS appliedAmount,
+        CASE WHEN c.source_invoice_id = @id AND (c.plan_json <> '{}' OR c.request_id NOT LIKE 'wallet:%') THEN c.customer_credit_cents / 100.0 ELSE 0 END AS customerCredit,
+        CASE WHEN c.source_invoice_id = @id AND (c.plan_json <> '{}' OR c.request_id NOT LIKE 'wallet:%') THEN 1 ELSE 0 END AS isSource,
+        CASE WHEN r.invoice_id IS NOT NULL THEN 1 ELSE 0 END AS isLinked
+      FROM receipts r
+      LEFT JOIN advance_receipt_conversions c ON c.receipt_id = r.id AND r.invoice_id IS NULL
+      LEFT JOIN advance_receipt_allocations incoming
+        ON incoming.receipt_id = r.id AND incoming.invoice_id = @id AND r.invoice_id IS NULL
+      WHERE r.status = 'issued' AND r.deleted_at IS NULL AND r.client_id = @clientId
+        AND (r.invoice_id = @id OR (c.source_invoice_id = @id AND (c.plan_json <> '{}' OR c.request_id NOT LIKE 'wallet:%') AND EXISTS (
+          SELECT 1 FROM advance_receipt_allocations a WHERE a.receipt_id = r.id
+        )) OR incoming.invoice_id IS NOT NULL)
+      ORDER BY r.receipt_date, r.id
+    ` : `
+      SELECT r.id, r.receipt_number AS receiptNumber, r.receipt_date AS date,
+        r.amount, r.amount AS appliedAmount, 0 AS customerCredit, 0 AS isSource, 1 AS isLinked
+      FROM receipts r
+      WHERE r.status = 'issued' AND r.deleted_at IS NULL AND r.client_id = @clientId AND r.invoice_id = @id
+      ORDER BY r.receipt_date, r.id
+    `;
+    const receipts = sqlite.prepare(receiptSource).all({ id, clientId: invoice.clientId }) as {
+      id: number; receiptNumber: string; date: string; amount: number; customerCredit: number;
+      isSource: number; isLinked: number; appliedAmount: number;
+    }[];
+
+    const readAllocations = hasDistributions ? sqlite.prepare(`
+      SELECT i.invoice_number AS invoiceNumber, a.amount_cents / 100.0 AS amount
+      FROM advance_receipt_allocations a
+      JOIN invoices i ON i.id = a.invoice_id AND i.client_id = @clientId
+      WHERE a.receipt_id = @receiptId AND (@isSource = 1 OR a.invoice_id = @id)
+      ORDER BY i.issue_date, i.id
+    `) : null;
+    const grossCents = Math.round(getOriginalInvoiceTotal(invoice) * 100);
+    const paidCents = receipts.reduce((sum, receipt) => sum + Math.round(receipt.appliedAmount * 100),
+      Math.round(Number(invoice.advancePayment ?? 0) * 100));
+    return res.json({
+      direct,
+      receiptPaid: (paidCents - Math.round(Number(invoice.advancePayment ?? 0) * 100)) / 100,
+      wallet: hasDistributions && req.user?.role !== "client" ? sqlite.prepare(`
+        SELECT r.id, r.receipt_number AS receiptNumber,
+          ROUND(r.amount * 100) / 100.0 - COALESCE(SUM(a.amount_cents), 0) / 100.0 AS amount
+        FROM receipts r LEFT JOIN advance_receipt_allocations a ON a.receipt_id = r.id
+        WHERE r.invoice_id IS NULL AND r.client_id = ? AND r.status = 'issued' AND r.deleted_at IS NULL
+        GROUP BY r.id HAVING ROUND(r.amount * 100) > COALESCE(SUM(a.amount_cents), 0)
+        ORDER BY r.receipt_date, r.id
+      `).all(invoice.clientId) : [],
+      remaining: Math.max(0, grossCents - paidCents) / 100,
+      receipts: receipts.filter((receipt) => receipt.id !== direct?.receiptId)
+        .map(({ id: receiptId, isSource, isLinked, receiptNumber, date, amount, customerCredit, appliedAmount }) => ({
+          id: receiptId, receiptNumber, date, amount, customerCredit, appliedAmount,
+          isLinked: Boolean(isLinked),
+          allocations: isLinked ? [] : readAllocations?.all({ receiptId, isSource, id, clientId: invoice.clientId }) ?? [],
+        })),
+    });
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ error: "Could not read invoice advance payments" });
+  }
+});
+
+router.post("/invoices/:id/receipt-allocation", requireAuth, (req, res) => {
+  const invoiceId = Number(req.params.id);
+  const { receiptId, action, expectedAmount, expectedOutstanding, expectedWallet } = req.body ?? {};
+  if (!Number.isSafeInteger(invoiceId) || !Number.isSafeInteger(receiptId) ||
+      invoiceId <= 0 || receiptId <= 0 || !Number.isFinite(expectedAmount) || expectedAmount <= 0 ||
+      !["preview", "apply"].includes(action)) {
+    return res.status(400).json({ error: "Invalid receipt allocation request" });
+  }
+  if (!sqlite || internalConnectionEnabled()) {
+    return res.status(409).json({ error: "تخصيص المحفظة متاح في قاعدة ليدجر المحلية ومزامنة Online.", errorEn: "Wallet allocation is available in the local Ledger database and Online sync." });
+  }
+
+  const db = sqlite;
+  try {
+    const account = req.user && getLocalDb().select().from(usersTable).where(eq(usersTable.id, req.user.userId)).get();
+    if (!account || account.role === "client" ||
+        (account.role !== "admin" && (!account.permissions?.canEditReceipts || !account.permissions?.canEditInvoices))) {
+      return res.status(403).json({ error: "لا توجد صلاحية لتعديل تخصيص الدفعة.", errorEn: "Invoice and receipt edit permissions are required." });
+    }
+    ensureAdvanceAllocationTables(db);
+    ensureSyncQueueTable();
+    const result = db.transaction(() => {
+      const invoice = getLocalDb().select().from(invoicesTable)
+        .where(and(eq(invoicesTable.id, invoiceId), isNull(invoicesTable.deletedAt))).get();
+      const receipt = getLocalDb().select().from(receiptsTable)
+        .where(and(eq(receiptsTable.id, receiptId), isNull(receiptsTable.deletedAt))).get();
+      if (!invoice || invoice.status !== "issued" || !receipt || receipt.status !== "issued" ||
+          receipt.clientId !== invoice.clientId) return null;
+
+      const allocations = readReceiptAllocations(db, receiptId);
+      const cents = (amount: number) => Math.round(amount * 100);
+      const receiptCents = cents(receipt.amount);
+      const freeCents = receiptCents - allocations.reduce((sum, line) => sum + cents(line.amount), 0);
+      const conversion = db.prepare("SELECT 1 FROM advance_receipt_conversions WHERE receipt_id = ?").get(receiptId);
+      if (receiptCents <= 0 || freeCents < 0) return null;
+
+      if (receipt.invoiceId != null || freeCents <= 0 || freeCents !== cents(expectedAmount)) return null;
+      const outstanding = cents(getOriginalInvoiceTotal(invoice)) - cents(Number(invoice.advancePayment ?? 0))
+        - cents(invoiceReceiptTotal(getActiveInvoiceReceipts(invoiceId))) - readAllocatedReceiptCents(db, invoiceId);
+      const changeCents = Math.min(freeCents, outstanding);
+      if (changeCents <= 0) return null;
+      const credits = db.prepare(`
+        SELECT COALESCE(SUM(MAX(0, ROUND(r.amount * 100) - COALESCE((
+          SELECT SUM(a.amount_cents) FROM advance_receipt_allocations a WHERE a.receipt_id = r.id
+        ), 0))), 0) AS cents
+        FROM receipts r WHERE r.client_id = ? AND r.invoice_id IS NULL
+          AND r.status = 'issued' AND r.deleted_at IS NULL
+      `).get(invoice.clientId) as { cents: number };
+      const preview = { amount: changeCents / 100, remaining: (outstanding - changeCents) / 100,
+        walletRemaining: (credits.cents - changeCents) / 100, outstanding, wallet: credits.cents };
+      if (action === "preview") return preview;
+      if ((expectedOutstanding !== undefined && expectedOutstanding !== outstanding) ||
+          (expectedWallet !== undefined && expectedWallet !== credits.cents)) return null;
+      db.prepare(`
+        INSERT INTO advance_receipt_allocations (receipt_id, invoice_id, amount_cents) VALUES (?, ?, ?)
+        ON CONFLICT(receipt_id, invoice_id) DO UPDATE SET amount_cents = amount_cents + excluded.amount_cents
+      `).run(receiptId, invoiceId, changeCents);
+      const creditCents = freeCents - changeCents;
+      if (conversion) {
+        db.prepare("UPDATE advance_receipt_conversions SET customer_credit_cents = ? WHERE receipt_id = ?").run(creditCents, receiptId);
+      } else {
+        db.prepare(`
+          INSERT INTO advance_receipt_conversions
+            (request_id, source_invoice_id, receipt_id, amount_cents, customer_credit_cents, payment_method, plan_json)
+          VALUES (?, ?, ?, ?, ?, ?, '{}')
+        `).run(`wallet:${randomUUID()}`, invoiceId, receiptId, receiptCents, creditCents, receipt.paymentMethod);
+      }
+
+      refreshAndQueueInvoicePaymentStatus(invoiceId);
+      enqueueSyncChangeInTransaction({
+        entityType: "receipt", entityId: receiptId, action: "update",
+        payload: { receiptId, invoiceId, allocationAction: action, amount: changeCents / 100 },
+        userId: account.id,
+      });
+      recordPaymentMovement(invoiceId, receiptId, receipt.receiptNumber, "apply", changeCents, req.user);
+      return preview;
+    }).immediate();
+
+    if (result === null) return res.status(409).json({
+      error: "تعذّر تخصيص الدفعة. حدّث الصفحة وتحقق من حالة الفاتورة والرصيد المتاح.",
+      errorEn: "Allocation unavailable. Refresh and check the invoice status and available credit.",
+    });
+    return res.json(result);
+  } catch (err) {
+    console.error(err);
+    return res.status(500).json({ error: "تعذّر حفظ تخصيص الدفعة.", errorEn: "Could not save the receipt allocation." });
+  }
+});
+
+function recordPaymentMovement(invoiceId: number, receiptId: number, receiptNumber: string,
+  kind: "apply" | "release" | "cancel", cents: number, user: Request["user"]) {
+  getLocalDb().insert(invoiceAuditLogsTableSqlite).values({
+    invoiceId, action: "updated", userId: user?.userId ?? null, username: user?.username ?? null,
+    changesJson: JSON.stringify({
+      paymentMovement: { receiptId, receiptNumber, kind, cents },
+      changes: [{
+        field: "paymentMovement",
+        messageAr: `${kind === "cancel" ? "إلغاء سند القبض" : kind === "apply" ? "تخصيص دفعة" : "إعادة إلى رصيد العميل"} — ${receiptNumber} — ${(cents / 100).toFixed(2)}`,
+        messageEn: `${kind === "cancel" ? "Receipt cancelled" : kind === "apply" ? "Payment allocated" : "Returned to customer credit"} — ${receiptNumber} — ${(cents / 100).toFixed(2)}`,
+      }],
+    }),
+    createdAt: new Date(),
+  }).run();
+}
+
+router.get("/invoices/:id/payment-history", requireAuth, (req, res) => {
+  const invoiceId = Number(req.params.id);
+  if (!sqlite || !Number.isSafeInteger(invoiceId) || invoiceId <= 0) {
+    return res.status(400).json({ error: "Invalid invoice" });
+  }
+  try {
+    const invoice = getLocalDb().select().from(invoicesTable)
+      .where(and(eq(invoicesTable.id, invoiceId), isNull(invoicesTable.deletedAt))).get();
+    const user = req.user!;
+    if (!invoice || user.role === "client" ||
+        (user.role !== "admin" && user.role !== "supervisor" && invoice.createdBy !== user.userId)) {
+      return res.sendStatus(404);
+    }
+    const logs = getLocalDb().select().from(invoiceAuditLogsTableSqlite)
+      .where(eq(invoiceAuditLogsTableSqlite.invoiceId, invoiceId)).all();
+    const movements = logs.flatMap((log) => {
+      let data;
+      try { data = JSON.parse(log.changesJson ?? "{}"); } catch { return []; }
+      return data?.paymentMovement
+        ? [{ ...data.paymentMovement, date: log.createdAt, actor: log.username, historical: false }]
+        : [];
+    });
+    ensureAdvanceAllocationTables(sqlite);
+    const historical = sqlite.prepare(`
+      SELECT r.id AS receiptId, r.receipt_number AS receiptNumber,
+        json_extract(line.value, '$.allocatedCents') AS cents, r.receipt_date AS date,
+        u.username AS actor
+      FROM advance_receipt_conversions c
+      JOIN receipts r ON r.id = c.receipt_id
+      LEFT JOIN users u ON u.id = r.created_by
+      JOIN json_each(CASE WHEN json_valid(c.plan_json) THEN c.plan_json ELSE '{}' END, '$.allocations') line
+      WHERE json_extract(line.value, '$.invoiceId') = ? AND r.client_id = ?
+    `).all(invoiceId, invoice.clientId) as { receiptId: number; receiptNumber: string; cents: number; date: string; actor: string | null }[];
+    const availableReceipt = sqlite.prepare(`
+      SELECT receipt_number AS number FROM receipts WHERE id = ? AND client_id = ? AND deleted_at IS NULL
+    `);
+    const receiptNumber = String(req.query.receiptNumber ?? "");
+    // Linked receipts predate allocation audit entries in some databases.
+    const activePaymentRows = sqlite.prepare(`
+      SELECT r.id AS receiptId, r.receipt_number AS receiptNumber,
+        CASE WHEN r.invoice_id = ? THEN CAST(ROUND(r.amount * 100) AS INTEGER)
+             ELSE a.amount_cents END AS cents,
+        r.receipt_date AS date, u.username AS actor
+      FROM receipts r
+      LEFT JOIN advance_receipt_allocations a ON a.receipt_id = r.id AND a.invoice_id = ?
+      LEFT JOIN users u ON u.id = r.created_by
+      WHERE r.client_id = ? AND r.status = 'issued' AND r.deleted_at IS NULL
+        AND (r.invoice_id = ? OR a.amount_cents > 0)
+    `).all(invoiceId, invoiceId, invoice.clientId, invoiceId) as typeof historical;
+    const recordedReceiptIds = new Set([
+      ...historical.map((row) => row.receiptId),
+      ...movements.filter((row) => row.kind === "apply").map((row) => row.receiptId),
+    ]);
+    // Show current confirmed receipts only when no recorded application exists.
+    const linkedHistory = activePaymentRows.filter((row) =>
+      row.cents > 0 && !recordedReceiptIds.has(row.receiptId)
+    );
+    return res.json([
+      ...movements,
+      ...[...historical, ...linkedHistory].map((row) => ({ ...row, kind: "apply", historical: true })),
+    ]
+      .map((row) => {
+        const receipt = availableReceipt.get(row.receiptId, invoice.clientId) as { number: string } | undefined;
+        return { ...row, viewableReceiptId: receipt ? row.receiptId : null, currentReceiptNumber: receipt?.number };
+      })
+      .filter((row) => !receiptNumber || row.receiptNumber === receiptNumber || row.currentReceiptNumber === receiptNumber)
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()));
+  } catch (error) {
+    console.error(error);
+    return res.sendStatus(500);
+  }
+});
+
 router.get("/invoices/:id/audit-logs", requireAuth, async (req, res) => {
   try {
     const id = parseInt(String(req.params.id), 10);
@@ -856,6 +1383,41 @@ router.put("/invoices/:id", async (req, res) => {
   try {
     if (rejectClientWrite(req, res)) return;
     const id = parseInt(String(req.params.id), 10);
+
+    const correction = req.body.receiptCorrection;
+    if (correction != null) {
+      const account = req.user && getLocalDb().select().from(usersTable)
+        .where(eq(usersTable.id, req.user.userId)).get();
+      if (!account || account.role === "client" ||
+          (account.role !== "admin" && account.permissions?.canEditReceipts !== true)) {
+        return res.status(403).json({ error: "لا توجد صلاحية لتعديل سندات القبض.", errorEn: "Receipt editing permission is required." });
+      }
+      if (!Number.isSafeInteger(correction.id) || correction.id <= 0 ||
+          !Number.isFinite(correction.expectedAmount) ||
+          !["edit", "trash"].includes(correction.action) ||
+          (correction.action === "edit" && (!Number.isFinite(correction.amount) || correction.amount <= 0 ||
+            Number(correction.amount.toFixed(2)) !== correction.amount))) {
+        return res.status(400).json({ error: "بيانات تصحيح السند غير صالحة.", errorEn: "Invalid receipt correction." });
+      }
+    }
+
+    let reductions = req.body.receiptReductions as Array<{ id: number; before: number; after: number }> | undefined;
+    if (reductions !== undefined) {
+      const account = req.user && getLocalDb().select().from(usersTable)
+        .where(eq(usersTable.id, req.user.userId)).get();
+      if (!account || account.role === "client" ||
+          (account.role !== "admin" && (!account.permissions?.canEditReceipts || !account.permissions?.canEditInvoices))) {
+        return res.status(403).json({ error: "لا توجد صلاحية لتعديل تخصيص الدفعة." });
+      }
+      if (internalConnectionEnabled() || correction || req.body.advanceAllocation || !Array.isArray(reductions) ||
+          reductions.length === 0 || reductions.some((row) => !row ||
+            !Number.isSafeInteger(row.id) || row.id <= 0 ||
+            !Number.isSafeInteger(row.before) || !Number.isSafeInteger(row.after) ||
+            row.after < 0 || row.before <= row.after) ||
+          new Set(reductions.map((row) => row.id)).size !== reductions.length) {
+        return res.status(409).json({ error: "تعذّر تعديل تخصيص الدفعة في عملية الحفظ الحالية." });
+      }
+    }
 
     const [beforeInvoice] = await getLocalDb()
       .select()
@@ -910,7 +1472,29 @@ router.put("/invoices/:id", async (req, res) => {
         : String(shipmentRef ?? "").trim() || null;
 
     const parsedTaxRate = parseFloat(taxRate ?? "0") || 0;
-    const effectiveAdvancePayment = parseFloat(advancePayment ?? "0") || 0;
+    const reopeningPaidInvoice = beforeInvoice.status === "paid" && status === "issued";
+    const cancellingInvoice = status === "cancelled" && beforeInvoice.status !== "cancelled";
+    const reversesInvoicePayments = reopeningPaidInvoice || cancellingInvoice;
+    if (reversesInvoicePayments) {
+      const account = req.user && getLocalDb().select().from(usersTable)
+        .where(eq(usersTable.id, req.user.userId)).get();
+      const changesReceipts = reopeningPaidInvoice || getActiveInvoiceReceipts(id).length > 0 ||
+        Boolean(sqlite && hasManagedAdvanceAllocation(sqlite, "invoice", id)) ||
+        Boolean(getLocalDb().select({ id: receiptsTable.id }).from(receiptsTable)
+          .where(and(eq(receiptsTable.invoiceId, id), eq(receiptsTable.status, "draft"), isNull(receiptsTable.deletedAt))).get());
+      if (!account || (account.role !== "admin" && (!account.permissions?.canEditInvoices ||
+          (changesReceipts && !account.permissions?.canEditReceipts)))) {
+        return res.status(403).json({ error: "يلزم إذن تعديل الفواتير وسندات القبض لإعادة الفاتورة إلى صادرة.",
+          errorEn: "Invoice and receipt editing permissions are required to reopen this invoice." });
+      }
+      if (clientId !== beforeInvoice.clientId || correction || reductions || req.body.advanceAllocation) {
+        return res.status(409).json({ error: "أعد الفاتورة إلى صادرة في عملية مستقلة عن تغيير العميل أو تصحيح الدفعات.",
+          errorEn: "Reopen the invoice separately from client changes and payment corrections." });
+      }
+    }
+    const effectiveAdvancePayment = Number((reversesInvoicePayments
+      ? Number(beforeInvoice.advancePayment ?? 0)
+      : (parseFloat(advancePayment ?? "0") || 0)).toFixed(2));
 
     const subtotal = (items ?? []).reduce(
       (sum: number, item: { quantity: number; unitPrice: number }) => {
@@ -925,44 +1509,78 @@ router.put("/invoices/:id", async (req, res) => {
 
     const taxAmount = subtotal * (parsedTaxRate / 100);
     const total = Number((subtotal + taxAmount).toFixed(2));
-    let receiptTotal = await getActiveReceiptTotal(id);
-    const requestedPaid = status === "paid";
-    const remaining = total - (effectiveAdvancePayment + receiptTotal);
-
-    if (requestedPaid && remaining > 0.000001) {
-      const existingAutoReceipt = await getExistingAutoClosingReceipt(id);
-
-      if (!existingAutoReceipt) {
-        const createdByUser =
-          typeof createdBy !== "undefined" &&
-          createdBy !== null &&
-          createdBy !== "" &&
-          !Number.isNaN(Number(createdBy))
-            ? Number(createdBy)
-            : req.user?.userId ?? null;
-        const safeRemaining = Math.max(
-          total - (effectiveAdvancePayment + receiptTotal),
-          0
-        );
-        const receiptAmount = floorCurrency(safeRemaining);
-
-        if (receiptAmount > 0) {
-          await createDirectClosingReceipt({
-            clientId,
-            invoiceId: id,
-            amount: receiptAmount,
-            receiptDate: new Date().toISOString().split("T")[0],
-            createdBy: createdByUser,
-          });
-
-          receiptTotal += receiptAmount;
+    if (reopeningPaidInvoice && effectiveAdvancePayment > 0 && effectiveAdvancePayment >= total) {
+      return res.status(409).json({
+        error: "توجد دفعة مقدمة مباشرة تغطي الفاتورة. راجع هذه الدفعة أولاً لأنها غير مرتبطة بسند قبض.",
+        errorEn: "An advance without a receipt covers this invoice. Review that advance before reopening.",
+      });
+    }
+    if (!cancellingInvoice && (effectiveAdvancePayment > total || req.body.advanceAllocation)) {
+      if (correction) return res.status(409).json({ error: "احفظ توزيع الدفعة وتصحيح السند في عمليتين منفصلتين." });
+      return await processExcessAdvance(req, res, id, {
+        subtotal, taxAmount, taxRate: parsedTaxRate, total, advance: effectiveAdvancePayment,
+      }, resolvedShipmentRef, client.name);
+    }
+    if (!sqlite) throw new Error("SQLite unavailable");
+    ensureAdvanceAllocationTables(sqlite);
+    const originalAllocated = readAllocatedReceiptCents(sqlite, id) / 100;
+    const activeReceipts = getActiveInvoiceReceipts(id);
+    if (!cancellingInvoice && (activeReceipts.length || originalAllocated > 0) && (clientId !== beforeInvoice.clientId ||
+        (status !== beforeInvoice.status && (status === "cancelled" || status === "draft")))) {
+      return res.status(409).json({
+        code: "UNLINK_DIRECT_RECEIPTS_FIRST",
+        error: "راجع سندات القبض المرتبطة قبل تغيير العميل أو جعل الفاتورة ملغاة أو مسودة.",
+        errorEn: "Review linked receipts before changing customer, cancelling the invoice, or making it a draft.",
+      });
+    }
+    const linkedIds = new Set(activeReceipts.map((receipt) => receipt.id));
+    const originalReceiptTotal = invoiceReceiptTotal(activeReceipts);
+    let allocated = originalAllocated;
+    let receiptTotal = originalReceiptTotal;
+    if (reversesInvoicePayments) {
+      const allocations = sqlite.prepare(`
+        SELECT a.receipt_id AS id, a.amount_cents AS before, 0 AS after
+        FROM advance_receipt_allocations a
+        JOIN receipts r ON r.id = a.receipt_id
+        WHERE a.invoice_id = ? AND r.status = 'issued' AND r.deleted_at IS NULL
+      `).all(id) as NonNullable<typeof reductions>;
+      if (allocations.length && internalConnectionEnabled()) {
+        return res.status(409).json({ error: "فك تخصيص السند المجمّع غير مدعوم أثناء الاتصال الداخلي.",
+          errorEn: "Releasing a shared receipt allocation is unavailable in internal connection mode." });
+      }
+      reductions = allocations.length ? allocations : undefined;
+      receiptTotal = 0;
+    }
+    if (reductions) {
+      if (!reversesInvoicePayments && (beforeInvoice.status !== "issued" || status !== "issued" || clientId !== beforeInvoice.clientId)) {
+        return res.status(409).json({ error: "تعديل تخصيص الدفعة متاح للفاتورة الصادرة مع العميل نفسه." });
+      }
+      for (const row of reductions) {
+        if (linkedIds.has(row.id)) {
+          receiptTotal -= row.before / 100;
+          allocated += row.after / 100;
+        } else {
+          allocated -= (row.before - row.after) / 100;
         }
       }
+      allocated = Number(allocated.toFixed(2));
+      receiptTotal = Number(receiptTotal.toFixed(2));
     }
-
+    if (allocated > 0 && (clientId !== beforeInvoice.clientId || status === "cancelled")) {
+      return res.status(409).json({ error: "توجد دفعات موزّعة على الفاتورة. راجع توزيعها قبل تغيير العميل أو الإلغاء." });
+    }
+    const availableForReceipts = Number((total - effectiveAdvancePayment - allocated).toFixed(2));
+    if (allocated > 0 && availableForReceipts < 0) {
+      return res.status(409).json({ error: "الإجمالي الجديد أقل من المبلغ الموزّع على الفاتورة." });
+    }
+    if (!cancellingInvoice && !correction && receiptTotal > availableForReceipts) {
+      return res.status(409).json(invoiceReceiptBalanceConflict(
+        activeReceipts, total, effectiveAdvancePayment, availableForReceipts,
+      ));
+    }
     const resolvedStatus = resolveInvoiceStatus(
       status,
-      effectiveAdvancePayment + receiptTotal,
+      effectiveAdvancePayment + allocated + receiptTotal,
       total
     );
 
@@ -997,89 +1615,268 @@ router.put("/invoices/:id", async (req, res) => {
       updateData.createdBy = Number(createdBy);
     }
 
-    const [invoice] = await getLocalDb()
-      .update(invoicesTable)
-      .set(updateData)
-      .where(and(eq(invoicesTable.id, id), isNull(invoicesTable.deletedAt)))
-      .returning();
+    ensureSyncQueueTable();
+    if (correction?.action === "trash") ensureDocumentDeletionState();
+    const result = sqlite!.transaction(() => {
+      const currentInvoice = getLocalDb().select().from(invoicesTable)
+        .where(and(eq(invoicesTable.id, id), isNull(invoicesTable.deletedAt))).get();
+      if (!currentInvoice) return { kind: "missing" } as const;
 
-    if (!invoice) {
-      res.status(404).json({ error: "Invoice not found" });
-      return;
-    }
-
-    await getLocalDb()
-      .delete(invoiceItemsTable)
-      .where(eq(invoiceItemsTable.invoiceId, id));
-
-    const insertedItems = await Promise.all(
-      (items ?? []).map(
-        async (item: {
-          description: string;
-          quantity: number;
-          unitPrice: number;
-        }) => {
-          const qty = parseFloat(String(item.quantity));
-          const price = parseFloat(String(item.unitPrice));
-          const itemTotal = qty * price;
-
-          const [inserted] = await getLocalDb()
-            .insert(invoiceItemsTable)
-            .values({
-              invoiceId: invoice.id,
-              description: item.description,
-              quantity: Number(qty.toFixed(3)),
-              unitPrice: Number(price.toFixed(2)),
-              total: Number(itemTotal.toFixed(2)),
-            })
-            .returning();
-
-          return formatItem(inserted);
+      const db = sqlite!;
+      if (!cancellingInvoice && (clientId !== currentInvoice.clientId ||
+          (status !== currentInvoice.status && (status === "cancelled" || status === "draft"))) &&
+          (getActiveInvoiceReceipts(id).length || readAllocatedReceiptCents(db, id) > 0)) {
+        throw new Error("ADVANCE_BALANCE_CHANGED");
+      }
+      if (readAllocatedReceiptCents(db, id) / 100 !== originalAllocated) throw new Error("ADVANCE_BALANCE_CHANGED");
+      if (reversesInvoicePayments) {
+        const currentReceipts = getActiveInvoiceReceipts(id);
+        if (currentInvoice.status !== beforeInvoice.status || currentInvoice.clientId !== clientId ||
+            Number(currentInvoice.advancePayment ?? 0) !== effectiveAdvancePayment ||
+            currentReceipts.length !== activeReceipts.length ||
+            currentReceipts.some((receipt, index) => receipt.id !== activeReceipts[index].id ||
+              receipt.amount !== activeReceipts[index].amount)) {
+          throw new Error("ADVANCE_BALANCE_CHANGED");
         }
-      )
-    );
+        const directReceipts = cancellingInvoice
+          ? getLocalDb().select({
+              id: receiptsTable.id, number: receiptsTable.receiptNumber, amount: receiptsTable.amount,
+            }).from(receiptsTable)
+              .where(and(eq(receiptsTable.invoiceId, id), isNull(receiptsTable.deletedAt),
+                ne(receiptsTable.status, "cancelled"))).all()
+          : currentReceipts;
+        if (cancellingInvoice && directReceipts.length && req.user?.role !== "admin") {
+          const account = req.user && getLocalDb().select().from(usersTable)
+            .where(eq(usersTable.id, req.user.userId)).get();
+          if (!account?.permissions?.canEditReceipts) throw new Error("CANCEL_LINKED_RECEIPTS_PERMISSION");
+        }
+        for (const receipt of directReceipts) {
+          if (readReceiptAllocations(db, receipt.id).length > 0) throw new Error("ADVANCE_BALANCE_CHANGED");
+          const paymentReversalWhere = cancellingInvoice
+            ? and(eq(receiptsTable.invoiceId, id), isNull(receiptsTable.deletedAt), ne(receiptsTable.status, "cancelled"))
+            : activeInvoiceReceiptCondition(id);
+          const cancelledReceipt = getLocalDb().update(receiptsTable).set({ status: "cancelled" })
+            .where(and(paymentReversalWhere, eq(receiptsTable.id, receipt.id),
+              eq(receiptsTable.clientId, clientId))).returning().get();
+          if (!cancelledReceipt) throw new Error("ADVANCE_BALANCE_CHANGED");
+          getLocalDb().delete(customerLedgerTableSqlite)
+            .where(and(eq(customerLedgerTableSqlite.receiptId, receipt.id),
+              eq(customerLedgerTableSqlite.entryType, "receipt"))).run();
+          recordPaymentMovement(id, receipt.id, receipt.number, "cancel",
+            Math.round(Number(receipt.amount) * 100), req.user);
+          enqueueSyncChangeInTransaction({ entityType: "receipt", entityId: receipt.id, action: "update",
+            payload: { receiptId: receipt.id, receiptNumber: receipt.number, invoiceId: id,
+              clientId, amount: receipt.amount, status: "cancelled",
+              receiptDate: cancelledReceipt.receiptDate, paymentMethod: cancelledReceipt.paymentMethod },
+            userId: req.user?.userId });
+        }
+      }
+      if (reductions) {
+        if (currentInvoice.status !== (reversesInvoicePayments ? beforeInvoice.status : "issued") || currentInvoice.clientId !== clientId ||
+            invoiceReceiptTotal(getActiveInvoiceReceipts(id)) !== (reversesInvoicePayments ? 0 : originalReceiptTotal)) {
+          throw new Error("ADVANCE_BALANCE_CHANGED");
+        }
+        for (const change of reductions) {
+          const receipt = getLocalDb().select().from(receiptsTable)
+            .where(and(eq(receiptsTable.id, change.id), isNull(receiptsTable.deletedAt))).get();
+          const lines = readReceiptAllocations(db, change.id);
+          const previous = lines.find((line) => line.invoiceId === id);
+          const linked = receipt?.invoiceId === id;
+          const before = Math.round(Number(linked ? receipt?.amount : previous?.amount ?? 0) * 100);
+          if (!receipt || receipt.status !== "issued" || receipt.clientId !== clientId ||
+              (receipt.invoiceId != null && !linked) || before !== change.before || linked !== linkedIds.has(change.id)) {
+            throw new Error("ADVANCE_BALANCE_CHANGED");
+          }
+          const receiptCents = Math.round(receipt.amount * 100);
+          const otherCents = lines.filter((line) => line.invoiceId !== id)
+            .reduce((sum, line) => sum + Math.round(line.amount * 100), 0);
+          if (receiptCents < otherCents + change.after || (linked && lines.length > 0)) {
+            throw new Error("ADVANCE_BALANCE_CHANGED");
+          }
+          if (linked) {
+            db.prepare("UPDATE receipts SET invoice_id = NULL WHERE id = ?").run(change.id);
+            db.prepare("UPDATE customer_ledger SET invoice_id = NULL WHERE receipt_id = ? AND entry_type = 'receipt'").run(change.id);
+          }
+          db.prepare("DELETE FROM advance_receipt_allocations WHERE receipt_id = ? AND invoice_id = ?").run(change.id, id);
+          if (change.after > 0) {
+            db.prepare("INSERT INTO advance_receipt_allocations (receipt_id, invoice_id, amount_cents) VALUES (?, ?, ?)")
+              .run(change.id, id, change.after);
+          }
+          db.prepare(`
+            INSERT INTO advance_receipt_conversions
+              (request_id, source_invoice_id, receipt_id, amount_cents, customer_credit_cents, payment_method, plan_json)
+            VALUES (?, ?, ?, ?, ?, ?, '{}')
+            ON CONFLICT(receipt_id) DO UPDATE SET customer_credit_cents = excluded.customer_credit_cents
+          `).run(`wallet:${randomUUID()}`, id, change.id, receiptCents, receiptCents - otherCents - change.after, receipt.paymentMethod);
+          recordPaymentMovement(id, change.id, receipt.receiptNumber, "release", change.before - change.after, req.user);
+          enqueueSyncChangeInTransaction({ entityType: "receipt", entityId: change.id, action: "update",
+            payload: { invoiceId: id, releasedAmount: (change.before - change.after) / 100 }, userId: req.user?.userId });
+        }
+      }
+      const latestAllocated = readAllocatedReceiptCents(db, id) / 100;
+      let receiptAudit: InvoiceAuditChange | undefined;
+      const latestReceipts = getActiveInvoiceReceipts(id);
+      if (!cancellingInvoice && reductions && Number((effectiveAdvancePayment + latestAllocated + invoiceReceiptTotal(latestReceipts)).toFixed(2)) > total) {
+        throw new Error("ADVANCE_BALANCE_CHANGED");
+      }
+      if (correction) {
+        const selected = latestReceipts.find((receipt) => receipt.id === correction.id);
+        const editing = correction.action === "edit";
+        const nextAmount = editing ? correction.amount : 0;
+        const afterTotal = Number((invoiceReceiptTotal(latestReceipts) - Number(selected?.amount ?? 0) + nextAmount).toFixed(2));
 
-    const auditChanges = buildInvoiceAuditChanges({
-      beforeInvoice,
-      afterInvoice: invoice,
-      beforeItems,
-      afterItems: insertedItems,
-    });
+        if (!selected || Number(selected.amount) !== correction.expectedAmount ||
+            currentInvoice.clientId !== clientId ||
+            (editing ? latestReceipts.length !== 1 || nextAmount >= Number(selected.amount) : latestReceipts.length < 2) ||
+            afterTotal > availableForReceipts) {
+          return { kind: "conflict", receipts: latestReceipts } as const;
+        }
 
-    if (auditChanges.changes.length > 0) {
-      await getLocalDb().insert(invoiceAuditLogsTableSqlite).values({
-        invoiceId: invoice.id,
-        action: "updated",
-        userId: req.user?.userId ?? null,
-        username: req.user?.username ?? null,
-        userEmail: req.user?.email ?? null,
-        userPhone: req.user?.phone ?? null,
-        changesJson: JSON.stringify(auditChanges),
-        createdAt: new Date(),
+        if (editing) {
+          const receipt = getLocalDb().update(receiptsTable).set({ amount: nextAmount })
+            .where(eq(receiptsTable.id, selected.id)).returning().get();
+          if (!receipt) throw new Error("Receipt changed during correction");
+          getLocalDb().delete(customerLedgerTableSqlite)
+            .where(eq(customerLedgerTableSqlite.receiptId, receipt.id)).run();
+          if (receipt.clientId !== null) {
+            getLocalDb().insert(customerLedgerTableSqlite).values({
+              clientId: receipt.clientId, invoiceId: id, receiptId: receipt.id,
+              entryDate: receipt.receiptDate, entryType: "receipt",
+              descriptionAr: `سند قبض رقم ${receipt.receiptNumber}`,
+              descriptionEn: `Receipt ${receipt.receiptNumber}`,
+              referenceType: "receipt", referenceNumber: receipt.receiptNumber,
+              debit: 0, credit: nextAmount, balanceImpact: -nextAmount,
+              createdBy: receipt.createdBy ?? null,
+            }).run();
+          }
+          enqueueSyncChangeInTransaction({
+            entityType: "receipt", entityId: receipt.id, action: "update",
+            payload: { receiptId: receipt.id, receiptNumber: receipt.receiptNumber, invoiceId: id,
+              clientId: receipt.clientId, amount: nextAmount, paymentMethod: receipt.paymentMethod,
+              receiptDate: receipt.receiptDate, status: receipt.status },
+            userId: req.user?.userId,
+          });
+        } else if (!changeDocumentDeletion("receipt", selected.id, false, req.user?.userId ?? null)) {
+          throw new Error("Receipt could not be moved to trash");
+        }
+
+        receiptAudit = {
+          field: "receiptCorrection", labelAr: "تصحيح سند القبض", labelEn: "Receipt correction",
+          before: Number(selected.amount), after: editing ? nextAmount : null,
+          messageAr: editing
+            ? `تم تصحيح مبلغ السند ${selected.number} من ${selected.amount} إلى ${nextAmount}`
+            : `تم نقل السند ${selected.number} بمبلغ ${selected.amount} إلى سلة المحذوفات`,
+          messageEn: editing
+            ? `Receipt ${selected.number} amount corrected from ${selected.amount} to ${nextAmount}`
+            : `Receipt ${selected.number} for ${selected.amount} moved to trash`,
+        };
+      } else if (!cancellingInvoice && !reductions && invoiceReceiptTotal(latestReceipts) > availableForReceipts) {
+        return { kind: "conflict", receipts: latestReceipts } as const;
+      }
+
+      const invoiceTotalCents = Math.round(total * 100);
+      let paidCents = Math.round(effectiveAdvancePayment * 100) +
+        Math.round(latestAllocated * 100) +
+        Math.round(invoiceReceiptTotal(getActiveInvoiceReceipts(id)) * 100);
+      const closingBalanceCents = invoiceTotalCents - paidCents;
+      if (status === "paid" && !correction && closingBalanceCents > 0) {
+        createDirectClosingReceipt({
+          clientId,
+          invoiceId: id,
+          amount: closingBalanceCents / 100,
+          receiptDate: new Date().toISOString().split("T")[0],
+          createdBy: updateData.createdBy ?? req.user?.userId ?? null,
+        });
+        paidCents += closingBalanceCents;
+      }
+      updateData.status = reopeningPaidInvoice ? "issued" : resolveInvoiceStatus(status, paidCents, invoiceTotalCents);
+      const invoice = getLocalDb().update(invoicesTable).set(updateData)
+        .where(eq(invoicesTable.id, id)).returning().get();
+      if (!invoice) throw new Error("Invoice changed during update");
+
+      getLocalDb()
+        .delete(invoiceItemsTable)
+        .where(eq(invoiceItemsTable.invoiceId, id)).run();
+
+      const insertedItems = (items ?? []).map((item: {
+        description: string;
+        quantity: number;
+        unitPrice: number;
+      }) => {
+        const qty = parseFloat(String(item.quantity));
+        const price = parseFloat(String(item.unitPrice));
+        const itemTotal = qty * price;
+        const inserted = getLocalDb().insert(invoiceItemsTable).values({
+          invoiceId: invoice.id,
+          description: item.description,
+          quantity: Number(qty.toFixed(3)),
+          unitPrice: Number(price.toFixed(2)),
+          total: Number(itemTotal.toFixed(2)),
+        }).returning().get();
+        if (!inserted) throw new Error("Invoice item insert failed");
+        return formatItem(inserted);
       });
+
+      const auditChanges = buildInvoiceAuditChanges({
+        beforeInvoice: currentInvoice,
+        afterInvoice: invoice,
+        beforeItems,
+        afterItems: insertedItems,
+      });
+
+      if (receiptAudit) auditChanges.changes.push(receiptAudit);
+      if (auditChanges.changes.length > 0) {
+        getLocalDb().insert(invoiceAuditLogsTableSqlite).values({
+          invoiceId: invoice.id,
+          action: "updated",
+          userId: req.user?.userId ?? null,
+          username: req.user?.username ?? null,
+          userEmail: req.user?.email ?? null,
+          userPhone: req.user?.phone ?? null,
+          changesJson: JSON.stringify(auditChanges),
+          createdAt: new Date(),
+        }).run();
+      }
+
+      enqueueSyncChangeInTransaction({
+        entityType: "invoice",
+        entityId: invoice.id,
+        action: "update",
+        payload: {
+          invoiceId: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          shipmentRef: invoice.shipmentRef,
+          clientId: invoice.clientId,
+          total: invoice.total,
+          status: invoice.status,
+          updatedAt: invoice.updatedAt,
+        },
+        userId: req.user?.userId,
+      });
+
+      return { kind: "saved", invoice, insertedItems } as const;
+    }).immediate();
+
+    if (result.kind === "missing") {
+      return res.status(404).json({ error: "Invoice not found" });
     }
-
-    await enqueueSyncChange({
-      entityType: "invoice",
-      entityId: invoice.id,
-      action: "update",
-      payload: {
-        invoiceId: invoice.id,
-        invoiceNumber: invoice.invoiceNumber,
-        shipmentRef: invoice.shipmentRef,
-        clientId: invoice.clientId,
-        total: invoice.total,
-        status: invoice.status,
-        updatedAt: invoice.updatedAt,
-      },
-      userId: req.user?.userId,
-    });
-
+    if (result.kind === "conflict") {
+      return res.status(409).json(invoiceReceiptBalanceConflict(
+        result.receipts, total, effectiveAdvancePayment, availableForReceipts,
+      ));
+    }
+    const { invoice, insertedItems } = result;
     res.json({
       ...formatInvoice(invoice, client.name),
       items: insertedItems,
     });
   } catch (err) {
+    if (err instanceof Error && err.message === "CANCEL_LINKED_RECEIPTS_PERMISSION") {
+      return res.status(403).json({ error: "يلزم إذن تعديل سندات القبض لإلغاء الفاتورة المرتبطة." });
+    }
+    if (err instanceof Error && err.message === "ADVANCE_BALANCE_CHANGED") {
+      return res.status(409).json({ error: "تغيّر مبلغ الدفعات الموزّعة. راجع الفاتورة ثم أعد الحفظ." });
+    }
     if (err instanceof Error && err.message.startsWith("DRAFT_RECEIPT_CONFLICT:")) {
       return res.status(409).json({ error: err.message });
     }
@@ -1126,6 +1923,7 @@ router.delete("/invoices/:id", async (req, res) => {
 });
 
 export function formatInvoice(inv: typeof invoicesTable.$inferSelect & { createdByName?: string | null; createdByNameEn?: string | null }, clientName: string) {
+  if (sqlite) ensureAdvanceAllocationTables(sqlite);
   return {
     id: inv.id,
     invoiceNumber: inv.invoiceNumber,
@@ -1139,6 +1937,7 @@ export function formatInvoice(inv: typeof invoicesTable.$inferSelect & { created
     taxAmount: Number(inv.taxAmount ?? 0),
     total: Number(inv.total ?? 0),
     advancePayment: Number(inv.advancePayment ?? 0),
+    allocatedReceiptAmount: sqlite ? readAllocatedReceiptCents(sqlite, inv.id) / 100 : 0,
     notes: inv.notes ?? null,
     shipmentRef: inv.shipmentRef ?? null,
     billOfLading: inv.billOfLading ?? null,

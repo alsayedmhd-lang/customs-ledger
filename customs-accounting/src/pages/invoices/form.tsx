@@ -1,5 +1,12 @@
+import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import InvoiceClientSelect from "@/components/InvoiceClientSelect";
 import { attachmentDeclarationBase, persistPendingInvoiceAttachments, type PendingInvoiceAttachment, type AttachmentSaveContext } from "@/lib/pending-invoice-attachments";
+import { addAttachmentRow, assignAttachmentFile, attachmentFileKey, attachmentFileRow, defaultAttachmentLayout, reconcileAttachmentLayout, removeAttachmentFile, removeAttachmentRows, setRowNature, type AttachmentLayout } from "@/lib/invoice-attachment-layout";
 import { lookupReceiptPath } from "@/lib/invoice-receipt-link";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
@@ -10,7 +17,7 @@ import { motion } from "framer-motion";
 import { useForm, useFieldArray } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   DndContext,
   closestCenter,
@@ -33,10 +40,13 @@ import {
   useGetInvoice,
   useUpdateInvoice,
   getListInvoicesQueryKey,
+  getListReceiptsQueryKey,
   getGetInvoiceQueryKey,
   CreateInvoiceRequestStatus,
 } from "@workspace/api-client-react";
 import { formatCurrency } from "@/lib/utils";
+import { fetchPrintAdvancePayments, getInvoicePaymentNoteGroups } from "@/lib/invoice-payment-notes";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 import { useLanguage } from "@/lib/language-context";
 import {
@@ -90,6 +100,37 @@ const STATUS_LABELS: Record<string, { ar: string; en: string }> = {
   cancelled: { ar: "ملغاة", en: "Cancelled" },
 };
 
+type ReceiptCorrection = {
+  id: number;
+  expectedAmount: number;
+} & ({ action: "edit"; amount: number } | { action: "trash" });
+
+type ReceiptCorrectionConflict = {
+  invoiceTotal: number;
+  advancePayment: number;
+  availableForReceipts: number;
+  receivedAmount: number;
+  receipts: { id: number; number: string; amount: number; date: string }[];
+};
+
+type AdvancePriority = "current-first" | "oldest-first";
+type AdvanceMethod = "cash" | "transfer" | "check";
+type AdvancePreview = {
+  requestId: string;
+  paymentMethod: AdvanceMethod;
+  plan: {
+    receipt: { amountCents: number; date: string };
+    allocations: { invoiceId: number; invoiceNumber: string; allocatedCents: number; remainingAfterCents: number }[];
+    customerCreditCents: number;
+  };
+};
+type AdvanceAllocation = {
+  requestId: string;
+  priority: AdvancePriority;
+  paymentMethod: AdvanceMethod;
+  importerExporterName: string | null;
+} & ({ phase: "preview" } | { phase: "commit"; confirmed: AdvancePreview });
+
 type InvoiceFormValues = {
   clientId?: string;
   issueDate?: string;
@@ -131,7 +172,11 @@ const PRESET_ATTACHMENT_CATEGORIES = [
   { key: "delivery_order", ar: "إذن التسليم", en: "Delivery Order" },
   { key: "arrival_notice", ar: "إشعار الوصول", en: "Arrival Notice" },
 ] as const;
-const PRESET_ATTACHMENT_CATEGORY_KEYS = new Set(PRESET_ATTACHMENT_CATEGORIES.map((category) => category.key));
+const ATTACHMENT_NATURE_SUGGESTIONS_KEY = "invoice_attachment_nature_suggestions";
+function attachmentNature(category: string | null | undefined, isAR: boolean) {
+  const preset = PRESET_ATTACHMENT_CATEGORIES.find((item) => item.key === category);
+  return preset ? (isAR ? preset.ar : preset.en) : category === "other" ? "" : String(category || "");
+}
 
 type InvoiceAttachment = {
   id: number;
@@ -168,6 +213,13 @@ type AttachmentSelectResult = {
   error?: string;
 };
 
+function isValidDeclarationNumber(value: string | null | undefined) {
+  const number = String(value ?? "").trim()
+    .replace(/^\(\d+\)\s*/, "")
+    .replace(/\s*\(\d+\)$/, "");
+  return /^[a-zA-Z0-9]{14}$/.test(number) && /[0-9]/.test(number);
+}
+
 function getDeclarationBaseNumber(value: string | null | undefined) {
   return attachmentDeclarationBase(String(value ?? ""));
 }
@@ -196,7 +248,7 @@ function readSuggestions(storageKey: string) {
   try {
     const parsed = JSON.parse(localStorage.getItem(storageKey) || "[]");
     return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 10)
+      ? parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       : [];
   } catch {
     return [];
@@ -204,7 +256,7 @@ function readSuggestions(storageKey: string) {
 }
 
 function writeSuggestions(storageKey: string, suggestions: string[]) {
-  localStorage.setItem(storageKey, JSON.stringify(suggestions.slice(0, 10)));
+  localStorage.setItem(storageKey, JSON.stringify([...new Set(suggestions)]));
 }
 
 function rememberSuggestion(storageKey: string, value: string | null | undefined) {
@@ -266,7 +318,7 @@ function SuggestionInput({
   }, [open, resizable]);
   const dragRef = useRef<{ y: number; height: number } | null>(null);
   const refreshSuggestions = () => setSuggestions(readSuggestions(storageKey));
-  const visibleSuggestions = resizable ? suggestions : suggestions.slice(0, 5);
+  const visibleSuggestions = suggestions;
 
   return (
     <div className="relative" ref={containerRef}
@@ -418,6 +470,7 @@ function SortableRow({
       style={style}
       className="hover:bg-muted/20 transition-colors bg-background"
     >
+      <RowNumberCell value={index + 1} />
       <td className="px-2 py-2 text-center">
         <button
           type="button"
@@ -552,12 +605,46 @@ export default function InvoiceForm() {
   const hasInvoiceId = Boolean(id);
   const isEdit = hasInvoiceId && !isCopyMode;
   const invoiceId = parseInt(id || "0");
-  const { lang, isRTL } = useLanguage();
+  const { lang, isRTL, currencySymbol } = useLanguage();
   const isAR = lang === "ar";
   const [users, setUsers] = useState<any[]>([]);
   const [focusCopiedShipment, setFocusCopiedShipment] = useState(false);
+  const [receiptConflict, setReceiptConflict] = useState<ReceiptCorrectionConflict | null>(null);
+  const [correctionReceiptId, setCorrectionReceiptId] = useState<number | null>(null);
+  const [correctionAmount, setCorrectionAmount] = useState("");
+  const [correctionError, setCorrectionError] = useState("");
+  const [advanceRequestId, setAdvanceRequestId] = useState<string | null>(null);
+  const [advancePriority, setAdvancePriority] = useState<AdvancePriority>("current-first");
+  const [advanceMethod, setAdvanceMethod] = useState<AdvanceMethod | "">("");
+  const [advanceClient, setAdvanceClient] = useState<{ id: number; currentName: string } | null>(null);
+  const [advanceImporter, setAdvanceImporter] = useState("");
+  const advanceImportersQuery = useQuery({
+    queryKey: ["advance-importers", advanceClient?.id],
+    enabled: advanceRequestId !== null && !!advanceClient?.id,
+    queryFn: async (): Promise<string[]> => {
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices/advance-importers?clientId=${advanceClient!.id}`, {
+        headers: { Authorization: `Bearer ${sessionStorage.getItem("auth_token")}` },
+      });
+      if (!response.ok) throw new Error("Could not load importer names");
+      return response.json();
+    },
+  });
+  const advanceImporters = [...(advanceImportersQuery.data ?? [])];
+  const currentAdvanceImporter = advanceClient?.currentName ?? "";
+  if (currentAdvanceImporter && !advanceImporters.some((name) => name.toLowerCase() === currentAdvanceImporter.toLowerCase())) {
+    advanceImporters.push(currentAdvanceImporter);
+  }
+  const selectedAdvanceImporter = advanceImporters.length === 1 ? advanceImporters[0] : advanceImporter;
+
+  const [advancePreview, setAdvancePreview] = useState<AdvancePreview | null>(null);
+  const [advanceError, setAdvanceError] = useState("");
   const [receiptLookupPending, setReceiptLookupPending] = useState(false);
   const [attachments, setAttachments] = useState<InvoiceAttachment[]>([]);
+  const attachmentsRef = useRef<InvoiceAttachment[]>([]);
+  const replaceAttachments = (next: InvoiceAttachment[]) => {
+    attachmentsRef.current = next;
+    setAttachments(next);
+  };
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentBusy, setAttachmentBusy] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingInvoiceAttachment[]>([]);
@@ -565,18 +652,97 @@ export default function InvoiceForm() {
   const [savedAttachmentContext, setSavedAttachmentContext] = useState<AttachmentSaveContext | null>(null);
   const savedAttachmentContextRef = useRef<AttachmentSaveContext | null>(null);
   const uploadLockRef = useRef(false);
+  const [attachmentSaveFailed, setAttachmentSaveFailed] = useState(false);
   const updatePendingAttachments = (next: PendingInvoiceAttachment[]) => {
     pendingAttachmentsRef.current = next;
     setPendingAttachments(next);
   };
   const openingAttachmentIdsRef = useRef(new Set<number>());
   const [openingAttachmentIds, setOpeningAttachmentIds] = useState<Set<number>>(new Set());
-  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<Record<string, number>>({});
+  const [attachmentLayout, setAttachmentLayoutState] = useState<AttachmentLayout>(defaultAttachmentLayout);
+  const attachmentLayoutRef = useRef(attachmentLayout);
+  const attachmentLayoutBaseRef = useRef<string | null>(null);
+  const attachmentFetchIdRef = useRef(0);
+  const [attachmentLayoutDirty, setAttachmentLayoutDirty] = useState(false);
+  const attachmentLayoutDirtyRef = useRef(false);
+  const [selectedAttachmentRows, setSelectedAttachmentRows] = useState<string[]>([]);
+  const setAttachmentLayout = (next: AttachmentLayout, dirty?: boolean) => {
+    attachmentLayoutRef.current = next;
+    setAttachmentLayoutState(next);
+    if (dirty !== undefined) {
+      attachmentLayoutDirtyRef.current = dirty;
+      setAttachmentLayoutDirty(dirty);
+    }
+  };
+  const pendingRowKey = (entry: PendingInvoiceAttachment) => entry.rowKey || entry.key;
+  const getRowNature = (key: string, layout = attachmentLayoutRef.current, files = attachmentsRef.current, pending = pendingAttachmentsRef.current) => {
+    const row = layout.rows.find(entry => entry.key === key);
+    if (row?.nature !== undefined) return row.nature;
+    const file = files.find(entry => attachmentFileRow(layout, entry) === key);
+    const selected = pending.find(entry => pendingRowKey(entry) === key);
+    if (file || selected) return attachmentNature(file?.category ?? selected?.category, isAR);
+    const defaultNatures = isAR
+      ? ["البيان الجمركي", "بوليصة الشحن", "الفاتورة", "شهادة المنشأ", "قائمة التعبئة", "إذن التسليم", "إشعار الوصول"]
+      : ["Customs Declaration", "Bill of Lading", "Invoice", "Certificate of Origin", "Packing List", "Delivery Order", "Arrival Notice"];
+    const defaultIndex = /^empty-[0-6]$/.test(key) ? Number(key.slice(6)) : -1;
+    return defaultNatures[defaultIndex] ?? "";
+  };
+  const updateAttachmentNature = (key: string, value: string) => {
+    const nature = value.slice(0, 200);
+    setAttachmentLayout(setRowNature(attachmentLayoutRef.current, key, nature), true);
+    updatePendingAttachments(pendingAttachmentsRef.current.map(entry =>
+      pendingRowKey(entry) === key ? { ...entry, category: nature.trim() || "other" } : entry));
+  };
+  const hasAttachmentNatureEdits = attachments.some(entry => {
+    const row = attachmentLayout.rows.find(r => r.key === attachmentFileRow(attachmentLayout, entry));
+    return row?.nature !== undefined && row.nature.trim() !== attachmentNature(entry.category, isAR);
+  });
   const { data: clients } = useListClients();
   const { data: templates } = useListInvoiceItemTemplates();
   const { data: existingInvoice } = useGetInvoice(invoiceId, {
     query: { queryKey: getGetInvoiceQueryKey(invoiceId), enabled: hasInvoiceId },
   });
+
+  const paymentNotesQuery = useQuery({
+    queryKey: ["invoice-print-advance-payments", invoiceId],
+    queryFn: ({ signal }) => fetchPrintAdvancePayments(invoiceId, signal),
+    enabled: isEdit && invoiceId > 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: "always",
+    retry: false,
+  });
+  const [historyReceipt, setHistoryReceipt] = useState<string | null>(null);
+  const historyQuery = useQuery({
+    queryKey: ["invoice-payment-history", invoiceId, historyReceipt],
+    enabled: isEdit && historyReceipt !== null,
+    refetchOnMount: "always",
+    queryFn: async ({ signal }): Promise<Array<{
+      receiptNumber: string; viewableReceiptId: number | null; kind: "apply" | "release" | "cancel"; cents: number;
+      date: string; actor: string | null; historical: boolean;
+    }>> => {
+      const params = new URLSearchParams();
+      if (historyReceipt) params.set("receiptNumber", historyReceipt);
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices/${invoiceId}/payment-history?${params}`, {
+        signal, headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("Could not load payment history");
+      return response.json();
+    },
+  });
+
+  function renderPaymentReceipt(line: string) {
+    const receiptNumber = line.split("\u2066")[1]?.split("\u2069")[0];
+    if (!receiptNumber || user?.role === "client") return line;
+    return <button type="button" className="text-primary underline" onClick={() => setHistoryReceipt(receiptNumber)}>{line}</button>;
+  }
+
+  const editPayments = paymentNotesQuery.data;
+  const paymentNotes = getInvoicePaymentNoteGroups(existingInvoice?.status === "paid" && editPayments
+    ? { ...editPayments, direct: null }
+    : editPayments, lang, currencySymbol);
+
+  const printRestriction = invoicePrintRestriction(existingInvoice?.status, isAR);
 
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const pendingShipmentRefRef = useRef("");
@@ -612,10 +778,148 @@ export default function InvoiceForm() {
 }, []);
 
   const queryClient = useQueryClient();
-  const { toast } = useToast();
+  const [allocationBusy, setAllocationBusy] = useState(false);
+  const [allocationError, setAllocationError] = useState("");
+  const [paymentEdit, setPaymentEdit] = useState<{ invoiceId: number; reductions: Record<number, number>; input?: string }>();
+  const reductions = paymentEdit?.invoiceId === invoiceId ? paymentEdit.reductions : {};
+  const appliedReceipts = (paymentNotesQuery.data?.receipts ?? []).flatMap((receipt) =>
+    receipt.id && receipt.appliedAmount ? [{ id: receipt.id, amount: Math.round(receipt.appliedAmount * 100), number: receipt.receiptNumber }] : []);
+  const releasedCents = appliedReceipts.reduce((sum, receipt) => sum + receipt.amount - (reductions[receipt.id] ?? receipt.amount), 0);
+  const walletCredit = (paymentNotesQuery.data?.wallet ?? []).reduce((sum, credit) => sum + credit.amount, 0);
+  const receiptPaid = paymentNotesQuery.data?.receiptPaid ?? 0;
+  const canChangeAllocation = isEdit && existingInvoice?.status === "issued" &&
+    (user?.role === "admin" || (can("canEditInvoices") && can("canEditReceipts")));
+
+  const [creditPreview, setCreditPreview] = useState<{
+    receiptId: number; expectedAmount: number; amount: number; remaining: number;
+    walletRemaining: number; outstanding: number; wallet: number;
+  } | null>(null);
+
+  async function changeReceiptAllocation(receiptId: number, expectedAmount: number, confirm = false) {
+    if (allocationBusy) return;
+    setAllocationBusy(true);
+    setAllocationError("");
+    try {
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices/${invoiceId}/receipt-allocation`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ receiptId, action: confirm ? "apply" : "preview", expectedAmount,
+          ...(confirm && creditPreview ? { expectedOutstanding: creditPreview.outstanding, expectedWallet: creditPreview.wallet } : {}) }),
+      });
+      if (!response.ok) {
+        const result = await response.json();
+        throw new Error(isAR ? result.error : result.errorEn ?? result.error);
+      }
+      if (!confirm) {
+        const result = await response.json();
+        setCreditPreview({ ...result, receiptId, expectedAmount });
+        return;
+      }
+      setCreditPreview(null);
+      await Promise.all([
+        paymentNotesQuery.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["invoice-payment-history", invoiceId] }),
+        queryClient.invalidateQueries({ queryKey: getGetInvoiceQueryKey(invoiceId) }),
+        queryClient.invalidateQueries({ queryKey: getListInvoicesQueryKey() }),
+        queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() }),
+      ]);
+    } catch (error) {
+      if (confirm) { setCreditPreview(null); void paymentNotesQuery.refetch(); }
+      setAllocationError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setAllocationBusy(false);
+    }
+  }
+
+  const { toast: showToast } = useToast();
+  const toast = (options: Parameters<typeof showToast>[0]) =>
+    showToast({ ...options, duration: options.duration === Infinity ? Infinity : 10000 });
+  const isDesktop = Boolean(window.electronAPI?.openExternalPrintWindow);
+  const canIssueForPrint = user?.role !== "client" && can("canEditInvoices");
+  const [invoiceConfirmation, setInvoiceConfirmation] = useState<
+    { action: "print" } | { action: "print-declined" } | { action: "issue-on-save" | "reopen-paid" | "cancel-with-receipts"; values: InvoiceFormValues } | null
+  >(null);
+  useEffect(() => {
+    if (invoiceConfirmation?.action !== "print-declined") return;
+    const timeout = window.setTimeout(() => setInvoiceConfirmation(null), 2500);
+    return () => window.clearTimeout(timeout);
+  }, [invoiceConfirmation?.action]);
+  const handledPrintRequest = useRef<unknown>(null);
+  const saveIntent = useRef<{
+    status?: "draft" | "issued" | "paid";
+    preview: "saved" | "issued" | "paid" | "none";
+  }>({ preview: "saved" });
+
+  // Open the same desktop preview used by the invoice list after saving.
+  const openSavedInvoicePreview = (savedInvoiceId: number) => {
+    if (!Number.isInteger(savedInvoiceId) || savedInvoiceId <= 0) return;
+    try {
+      const result = (window as any).electronAPI?.openExternalPrintWindow?.(
+        `#/invoices/${savedInvoiceId}/receipt`
+      );
+      Promise.resolve(result).catch((error) => {
+        console.error("Unable to open saved invoice preview:", error);
+      });
+    } catch (error) {
+      console.error("Unable to open saved invoice preview:", error);
+    }
+  };
+
+  const previewAfterSave = (invoice: { id: number; status: string }) => {
+    const intent = saveIntent.current.preview;
+    if (intent === "none" ||
+        (intent === "saved" && (invoice.status === "draft" || invoice.status === "cancelled"))) return;
+    const transitionCompleted = intent === "saved" || invoice.status === intent ||
+      (intent === "issued" && invoice.status === "paid");
+    if (!transitionCompleted) {
+      toast({
+        title: isAR ? "تعذر إتمام تغيير حالة الفاتورة" : "The invoice status could not be changed",
+        variant: "destructive",
+      });
+      return;
+    }
+    openSavedInvoicePreview(invoice.id);
+  };
+
+  useEffect(() => {
+    const request = window.history.state;
+    if (!isDesktop || !isEdit || existingInvoice?.id !== invoiceId ||
+        request?.printDraftInvoice !== invoiceId || request === handledPrintRequest.current) return;
+    handledPrintRequest.current = request;
+    if (existingInvoice.status === "draft") {
+      if (canIssueForPrint) setInvoiceConfirmation({ action: "print" });
+    } else {
+      openSavedInvoicePreview(invoiceId);
+    }
+  }, [isDesktop, isEdit, invoiceId, existingInvoice, canIssueForPrint]);
+
+  const handleAdvanceResponse = (data: unknown) => {
+    const response = data as { advancePreview?: AdvancePreview; advanceReceiptId?: number };
+    if (response.advancePreview) {
+      setAdvancePreview(response.advancePreview);
+      return true;
+    }
+    if (response.advanceReceiptId) {
+      setAdvanceRequestId(null);
+      setAdvancePreview(null);
+      void queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
+    }
+    return false;
+  };
+
+  const handleAdvanceError = (error: { data?: { code?: string; error?: string; errorEn?: string } }) => {
+    if (!advanceRequestId) return false;
+    if (error.data?.code === "ADVANCE_PREVIEW_CHANGED") setAdvancePreview(null);
+    setAdvanceError((isAR ? error.data?.error : error.data?.errorEn ?? error.data?.error)
+      || (isAR ? "تعذّر توزيع الدفعة المقدّمة." : "The advance could not be allocated."));
+    return true;
+  };
+
   const createMut = useCreateInvoice({
     mutation: {
       onSuccess: async (data) => {
+        if (handleAdvanceResponse(data)) return;
         rememberSuggestion(
           IMPORTER_EXPORTER_SUGGESTIONS_KEY,
           pendingSuggestionsRef.current.importerExporterName
@@ -642,13 +946,20 @@ export default function InvoiceForm() {
         });
         const context = rememberSavedAttachmentContext(data);
         const complete = await savePendingAttachments(context);
-        if (JSON.stringify(getValues()) === submittedValuesRef.current) reset({ ...getValues(), shipmentRef: context.declarationNumber });
+        if (JSON.stringify(getValues()) === submittedValuesRef.current) reset({
+            ...getValues(),
+            shipmentRef: context.declarationNumber,
+            advancePayment: data.advancePayment ?? 0,
+            status: data.status as InvoiceFormValues["status"],
+          });
         if (complete) {
           markChangesSaved();
           setLocation("/invoices");
+          previewAfterSave(data);
         }
       },
       onError: (err: any) => {
+        if (handleAdvanceError(err)) return;
         const msg =
           err?.data?.error ||
           err?.message ||
@@ -664,12 +975,31 @@ export default function InvoiceForm() {
 
   const updateMut = useUpdateInvoice({
     mutation: {
-      onSuccess: async (data) => {
+      onSuccess: async (data, variables) => {
+        const savedInvoiceId = Number(data.id || invoiceId);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["invoice-print-advance-payments", savedInvoiceId] }),
+          queryClient.invalidateQueries({ queryKey: ["invoice-payment-history", savedInvoiceId] }),
+          queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() }),
+        ]);
+        if (handleAdvanceResponse(data)) return;
+        if ((variables.data as { receiptReductions?: unknown }).receiptReductions) {
+          setPaymentEdit(undefined);
+        }
+        if ((variables.data as { receiptCorrection?: ReceiptCorrection }).receiptCorrection) {
+          setReceiptConflict(null);
+          void queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
+        }
         const context = rememberSavedAttachmentContext(data);
         const complete = await savePendingAttachments(context);
         if (JSON.stringify(getValues()) === submittedValuesRef.current) {
           if (complete) markChangesSaved();
-          reset({ ...getValues(), shipmentRef: context.declarationNumber });
+          reset({
+            ...getValues(),
+            shipmentRef: context.declarationNumber,
+            advancePayment: data.advancePayment ?? 0,
+            status: data.status as InvoiceFormValues["status"],
+          });
         }
         if (complete && !isEdit && savedAttachmentContextRef.current) {
           markChangesSaved();
@@ -702,8 +1032,76 @@ export default function InvoiceForm() {
             ? "تم تحديث الفاتورة"
             : "Invoice updated",
         });
+        if (saveIntent.current.preview === "paid") {
+          void queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
+        }
+        if (complete) previewAfterSave(data);
       },
       onError: (err: any) => {
+        if (handleAdvanceError(err)) return;
+        const conflict = err?.data;
+        if (conflict?.code === "INVOICE_TOTAL_BELOW_RECEIPTS") {
+          const receipts: { id: number; number: string }[] = conflict.receipts ?? [];
+          if (isEdit && can("canEditReceipts") && receipts.length > 0 &&
+              receipts.every((receipt) => Number.isFinite((receipt as { amount?: number }).amount))) {
+            setCorrectionError(receiptConflict
+              ? (isAR ? "تغيّرت بيانات السندات أو لم يكفِ التصحيح. راجع الأرقام وحاول مجددًا." : "Receipt details changed or the correction was insufficient. Review and try again.")
+              : "");
+            setReceiptConflict(conflict);
+            setCorrectionReceiptId(receipts.length === 1 ? receipts[0].id : null);
+            setCorrectionAmount("");
+            return;
+          }
+          const money = (amount: number) => formatCurrency(amount, undefined, lang);
+          const total = money(conflict.invoiceTotal);
+          const available = money(conflict.availableForReceipts);
+          const received = money(conflict.receivedAmount);
+          const advance = conflict.advancePayment > 0
+            ? (isAR
+              ? ` بعد خصم الدفعة المقدّمة يتبقى ${available} للسندات.`
+              : ` After the advance payment, ${available} is available for receipts.`)
+            : "";
+          const openReceipt = (receiptId: number) => {
+            const path = `/receipts/${receiptId}/print`;
+            if (window.electronAPI?.openExternalPrintWindow) {
+              void window.electronAPI.openExternalPrintWindow(`#${path}`);
+            } else {
+              setLocation(path);
+            }
+          };
+          toast({
+            title: isAR ? "تعذّر حفظ تعديل الفاتورة" : "Invoice changes could not be saved",
+            description: (
+              <div dir={isAR ? "rtl" : "ltr"} className="space-y-2">
+                <p>{isAR
+                  ? `إجمالي الفاتورة الجديد ${total}، والمبلغ المقبوض ${received}.${advance}`
+                  : `New invoice total: ${total}. Amount received: ${received}.${advance}`}</p>
+                {receipts.length > 0 && (
+                  <div>
+                    <p className="font-semibold">{isAR ? "معاينة سندات القبض" : "Preview receipts"}</p>
+                    <ul className="mt-1 flex max-h-32 flex-wrap gap-1.5 overflow-y-auto p-0.5">
+                      {receipts.map((receipt) => (
+                        <li key={receipt.id}>
+                          <button
+                            type="button"
+                            className="rounded border border-current px-2 py-1 underline focus-visible:outline focus-visible:outline-2"
+                            aria-label={isAR ? `معاينة سند القبض ${receipt.number}` : `Preview receipt ${receipt.number}`}
+                            onClick={() => openReceipt(receipt.id)}
+                          >
+                            <bdi>{receipt.number}</bdi>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            ),
+            duration: Infinity,
+            variant: "destructive",
+          });
+          return;
+        }
         const msg =
           err?.data?.error ||
           err?.message ||
@@ -749,7 +1147,7 @@ export default function InvoiceForm() {
   });
 
   const submittedValuesRef = useRef("");
-  const { markChangesSaved } = useUnsavedChanges(isDirty || pendingAttachments.length > 0 || attachmentBusy, isAR);
+  const { markChangesSaved } = useUnsavedChanges(releasedCents > 0 || isDirty || pendingAttachments.length > 0 || hasAttachmentNatureEdits || attachmentLayoutDirty || attachmentBusy, isAR);
 
   const { fields, append, remove, move } = useFieldArray({
     control,
@@ -860,7 +1258,7 @@ export default function InvoiceForm() {
       clientId: String(data.clientId ?? ""),
       issueDate: data.issueDate?.split("T")[0] ?? "",
       dueDate: data.dueDate ? data.dueDate.split("T")[0] : "",
-      status: data.status,
+      status: "draft",
       importerExporterName: data.importerExporterName ?? "",
       taxRate: data.taxRate,
       advancePayment: data.advancePayment ?? 0,
@@ -937,6 +1335,28 @@ export default function InvoiceForm() {
   const itemsWatch = watch("items") || [];
   const taxRateWatch = watch("taxRate") || 0;
   const advancePaymentWatch = watch("advancePayment") || 0;
+  const combinedAdvance = Number(advancePaymentWatch) + receiptPaid - releasedCents / 100;
+
+  function updateCombinedAdvance(input: string) {
+    const value = Number(input);
+    if (!Number.isFinite(value) || value < 0) return;
+    const currentDirect = Math.round(Number(advancePaymentWatch) * 100);
+    const target = Math.round(value * 100);
+    const maximum = Math.round((Number(existingInvoice?.advancePayment ?? 0) + receiptPaid) * 100);
+    if (target > maximum) return;
+    let receiptBudget = Math.max(0, target - currentDirect);
+    const next: Record<number, number> = {};
+    for (const receipt of appliedReceipts) {
+      const kept = Math.min(receipt.amount, receiptBudget);
+      if (kept !== receipt.amount) next[receipt.id] = kept;
+      receiptBudget -= kept;
+    }
+    setPaymentEdit({ invoiceId, reductions: next, input });
+    const retained = appliedReceipts.reduce((sum, receipt) => sum + (next[receipt.id] ?? receipt.amount), 0);
+    const direct = (target - retained) / 100;
+    setValue("advancePayment", direct, { shouldDirty: true, shouldValidate: true });
+  }
+
   const shipmentRefWatch = watch("shipmentRef");
   const declarationBaseNumber = getDeclarationBaseNumber(shipmentRefWatch);
   const [duplicateField, setDuplicateField] = useState<"shipment" | "bill" | null>(null);
@@ -993,26 +1413,14 @@ export default function InvoiceForm() {
   // Hide results immediately when the typed references change.
   const currentDuplicateCheck = duplicateCheck?.key === duplicateKey ? duplicateCheck : null;
 
-  const attachmentsEnabled = attachmentDeclarationBase(String(shipmentRefWatch || "")).length === 14;
-  const attachmentsByCategory = new Map<string, InvoiceAttachment[]>();
-  for (const attachment of attachments) {
-    const category = String(attachment.category || "other");
-    const normalizedCategory = PRESET_ATTACHMENT_CATEGORY_KEYS.has(category as any) ? category : "other";
-    attachmentsByCategory.set(normalizedCategory, [
-      ...(attachmentsByCategory.get(normalizedCategory) || []),
-      attachment,
-    ]);
-  }
-  const attachmentCountLabel = (count: number) =>
-    isAR ? `${count} ${count === 1 ? "ملف" : "ملفات"}` : `${count} ${count === 1 ? "file" : "files"}`;
+  const attachmentRows = attachmentLayout.rows.map(row => ({
+    ...row,
+    files: attachments.filter(entry => attachmentFileRow(attachmentLayout, entry) === row.key),
+    pendingFiles: pendingAttachments.filter(entry => pendingRowKey(entry) === row.key),
+  }));
   const canViewInvoiceAuditLog =
     user?.role === "admin" || Boolean((user as any)?.permissions?.canViewInvoiceAuditLog);
   const showInvoiceAuditLog = Boolean(isEdit && canViewInvoiceAuditLog && auditLogs.length > 0);
-  const getSelectedAttachment = (category: string) => {
-    const categoryAttachments = attachmentsByCategory.get(category) || [];
-    const selectedId = selectedAttachmentIds[category];
-    return categoryAttachments.find((attachment) => attachment.id === selectedId) || null;
-  };
   const attachmentButtonCls =
     "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-60";
   const attachmentDeleteButtonCls =
@@ -1025,6 +1433,7 @@ export default function InvoiceForm() {
   );
   const taxAmount = subtotal * (Number(taxRateWatch) / 100);
   const total = subtotal + taxAmount - Number(advancePaymentWatch);
+  const isPaidInvoice = !isCopyMode && existingInvoice?.status === "paid" && watch("status") === "paid";
 
   function normalizeDeclarationFullNumber(value: string | null | undefined) {
     return String(value ?? "")
@@ -1033,8 +1442,39 @@ export default function InvoiceForm() {
       .replace(/\s+/g, "");
   }
 
-  const onSubmit = async (data: InvoiceFormValues) => {
-    if (createMut.isPending || updateMut.isPending || attachmentBusy || uploadLockRef.current) return;
+  const warnInvalidDeclaration = () => {
+    toast({
+      title: isAR ? "رقم البيان غير صحيح" : "Invalid declaration number",
+      description: isAR ? "أدخل رقم البيان الجمركي الأساسي من 14 حرفًا أو رقمًا، ويجب أن يتضمن أرقامًا؛ لا تكتب اسم الشركة أو نصًا وصفيًا." : "Enter the 14-character alphanumeric customs declaration number including digits, not a company name or descriptive text.",
+      variant: "destructive",
+      duration: 10000,
+    });
+  };
+
+  const onSubmit = async (data: InvoiceFormValues, receiptCorrection?: ReceiptCorrection, advanceAllocation?: AdvanceAllocation) => {
+    if (createMut.isPending || updateMut.isPending || allocationBusy || attachmentBusy || attachmentsLoading || uploadLockRef.current) return;
+    if (saveIntent.current.status) data = { ...data, status: saveIntent.current.status };
+    if (String(data.shipmentRef ?? "").trim() && !isValidDeclarationNumber(data.shipmentRef)) {
+      warnInvalidDeclaration();
+      setFocus("shipmentRef");
+      return;
+    }
+    const gross = data.items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+    const grossWithTax = Number((gross + gross * (Number(data.taxRate ?? 0) / 100)).toFixed(2));
+    if (!advanceAllocation && Number(data.advancePayment.toFixed(2)) > grossWithTax) {
+      if (data.status === "draft" || data.status === "cancelled") {
+        toast({ title: isAR ? "اختر حالة صادرة لحفظ الدفعة الزائدة" : "Select Issued to save the excess advance", variant: "destructive" });
+        return;
+      }
+      setAdvanceRequestId(crypto.randomUUID());
+      setAdvancePriority("current-first");
+      setAdvanceMethod("");
+      setAdvanceClient({ id: Number(data.clientId), currentName: (data.importerExporterName ?? "").trim() });
+      setAdvanceImporter("");
+      setAdvancePreview(null);
+      setAdvanceError("");
+      return;
+    }
     if (pendingAttachmentsRef.current.length > 0) {
       const base = attachmentDeclarationBase(String(data.shipmentRef || ""));
       if (base.length !== 14) {
@@ -1059,6 +1499,11 @@ export default function InvoiceForm() {
           id: isEdit ? invoiceId : savedAttachmentContextRef.current!.invoiceId,
           data: {
             ...data,
+            ...(advanceAllocation ? { advanceAllocation } : {}),
+            ...(releasedCents > 0 ? { receiptReductions: appliedReceipts
+              .filter((receipt) => (reductions[receipt.id] ?? receipt.amount) < receipt.amount)
+              .map((receipt) => ({ id: receipt.id, before: receipt.amount, after: reductions[receipt.id] })) } : {}),
+            ...(receiptCorrection ? { receiptCorrection } : {}),
             createdBy: Number(data.createdBy),
           } as any,
         });
@@ -1066,10 +1511,74 @@ export default function InvoiceForm() {
         createMut.mutate({
           data: {
             ...data,
+            ...(advanceAllocation ? { advanceAllocation } : {}),
             createdBy: Number(data.createdBy),
           } as any,
         });
       }
+  };
+
+  const requestSave = (values: InvoiceFormValues) => {
+    if (isEdit && existingInvoice && existingInvoice.status !== "cancelled" && values.status === "cancelled") {
+      setInvoiceConfirmation({ action: "cancel-with-receipts", values });
+      return;
+    }
+    if (isEdit && existingInvoice?.status === "paid" && values.status === "issued") {
+      setInvoiceConfirmation({ action: "reopen-paid", values });
+      return;
+    }
+    if (isDesktop && canIssueForPrint && values.status === "draft" &&
+        (!existingInvoice || isCopyMode || existingInvoice.status === "draft")) {
+      setInvoiceConfirmation({ action: "issue-on-save", values });
+      return;
+    }
+    const previousStatus = isCopyMode ? undefined : existingInvoice?.status;
+    const transition = values.status !== previousStatus;
+    saveIntent.current = {
+      preview: transition && (values.status === "issued" || values.status === "paid")
+        ? values.status : "none",
+    };
+    void onSubmit(values);
+  };
+
+  const answerInvoiceConfirmation = (confirmed: boolean) => {
+    const confirmation = invoiceConfirmation;
+    if (!confirmation || confirmation.action === "print-declined") return;
+    if (confirmation.action === "print") {
+      if (!confirmed) {
+        setInvoiceConfirmation({ action: "print-declined" });
+        return;
+      }
+      setInvoiceConfirmation(null);
+      saveIntent.current = { status: "issued", preview: "issued" };
+      void handleSubmit((values) => onSubmit(values))();
+      return;
+    }
+    setInvoiceConfirmation(null);
+    if (confirmation.action === "reopen-paid" || confirmation.action === "cancel-with-receipts") {
+      if (confirmed) {
+        saveIntent.current = { preview: "none" };
+        void onSubmit(confirmation.values);
+      }
+      return;
+    }
+    saveIntent.current = confirmed
+      ? { status: "issued", preview: "issued" }
+      : { status: "draft", preview: "none" };
+    void onSubmit(confirmation.values);
+  };
+
+  const requestPrint = () => {
+    if (!existingInvoice || existingInvoice.status === "cancelled") return;
+    if (isDesktop && existingInvoice.status === "draft") {
+      if (canIssueForPrint) {
+        setInvoiceConfirmation({ action: "print" });
+      } else {
+        toast({ title: isAR ? "يلزم إصدار الفاتورة للطباعة" : "Issue the invoice before printing", variant: "destructive" });
+      }
+      return;
+    }
+    openSavedInvoicePreview(invoiceId);
   };
 
   const applyTemplate = (index: number, templateIdStr: string) => {
@@ -1081,56 +1590,98 @@ export default function InvoiceForm() {
     }
   };
 
-  const fetchAttachments = async (baseNumber = declarationBaseNumber) => {
-    if (((!isEdit || !invoiceId) && !savedAttachmentContextRef.current) || !baseNumber) {
-      setAttachments([]);
-      return;
+  const persistAttachmentLayout = async (base: string): Promise<boolean> => {
+    if (!base || user?.role === "client") return true;
+    const snapshot = attachmentLayoutRef.current;
+    try {
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${getAttachmentApiBase()}/layout/${encodeURIComponent(base)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(snapshot),
+      });
+      if (!response.ok) throw new Error(`Attachment layout save failed (${response.status})`);
+      if (attachmentLayoutRef.current === snapshot) setAttachmentLayout(snapshot, false);
+      return true;
+    } catch (error) {
+      setAttachmentLayout(attachmentLayoutRef.current, true);
+      toast({ title: isAR ? "تعذر حفظ ترتيب المرفقات" : "Unable to save attachment rows", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+      return false;
     }
+  };
 
+  const fetchAttachments = async (baseNumber = declarationBaseNumber): Promise<boolean> => {
+    const requestId = ++attachmentFetchIdRef.current;
+    const savedBase = savedAttachmentContextRef.current?.declarationBaseNumber || getDeclarationBaseNumber(existingInvoice?.shipmentRef);
+    if (((!isEdit || !invoiceId) && !savedAttachmentContextRef.current) || !baseNumber || (baseNumber.length !== 14 && baseNumber !== savedBase)) {
+      replaceAttachments([]);
+      setAttachmentsLoading(false);
+      return true;
+    }
+    const previousBase = attachmentLayoutBaseRef.current;
+    const scopeChanged = previousBase !== baseNumber;
+    const previousFiles = attachmentsRef.current;
+    if (scopeChanged) {
+      replaceAttachments([]);
+      setSelectedAttachmentRows([]);
+    }
     try {
       setAttachmentsLoading(true);
       const token = sessionStorage.getItem("auth_token");
-      const response = await fetch(`${getAttachmentApiBase()}/${encodeURIComponent(baseNumber)}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      });
-
-      if (!response.ok) {
-        throw new Error(`Attachments request failed with status ${response.status}`);
+      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+      const [response, layoutResponse] = await Promise.all([
+        fetch(`${getAttachmentApiBase()}/${encodeURIComponent(baseNumber)}`, { headers, cache: "no-store" }),
+        scopeChanged ? fetch(`${getAttachmentApiBase()}/layout/${encodeURIComponent(baseNumber)}`, { headers, cache: "no-store" }) : Promise.resolve(null),
+      ]);
+      if (!response.ok) throw new Error(`Attachments request failed with status ${response.status}`);
+      if (layoutResponse && !layoutResponse.ok) throw new Error(`Attachment rows request failed with status ${layoutResponse.status}`);
+      const data: InvoiceAttachment[] = await response.json();
+      if (!Array.isArray(data)) throw new Error("Invalid attachments response");
+      const stored: { layout: AttachmentLayout | null } | null = layoutResponse ? await layoutResponse.json() : null;
+      if (requestId !== attachmentFetchIdRef.current) return false;
+      let next = attachmentLayoutRef.current;
+      if (scopeChanged) {
+        // New unsaved rows are kept. A different declaration never inherits old saved files.
+        const draft = next;
+        const preserveDraft = previousBase === null && (!isEdit || attachmentLayoutDirtyRef.current);
+        const selectedFiles = pendingAttachmentsRef.current;
+        const preserveKeys = new Set(selectedFiles.map(pendingRowKey));
+        if (preserveDraft) for (const row of draft.rows) {
+          if (row.nature !== undefined || !/^empty-[0-6]$/.test(row.key)) preserveKeys.add(row.key);
+        }
+        if (preserveDraft && !stored?.layout && !data.length) {
+          next = { rows: draft.rows, assignments: [] };
+        } else {
+          next = reconcileAttachmentLayout(stored?.layout ?? defaultAttachmentLayout(), data);
+          const remap = new Map<string, string>();
+          for (const row of draft.rows) {
+            if (!preserveKeys.has(row.key)) continue;
+            const key = next.rows.some(entry => entry.key === row.key) ? `row-${crypto.randomUUID()}` : row.key;
+            remap.set(row.key, key);
+            next = addAttachmentRow(next, key, getRowNature(row.key, draft, previousFiles, selectedFiles));
+          }
+          if (remap.size) updatePendingAttachments(selectedFiles.map(entry => ({ ...entry, rowKey: remap.get(pendingRowKey(entry)) || pendingRowKey(entry) })));
+        }
+        attachmentLayoutBaseRef.current = baseNumber;
+        setAttachmentLayout(next, preserveDraft || selectedFiles.length > 0);
       }
-
-      const data = await response.json();
-      setAttachments(Array.isArray(data) ? data : []);
+      next = reconcileAttachmentLayout(next, data, pendingAttachmentsRef.current.map(pendingRowKey));
+      replaceAttachments(data);
+      setAttachmentLayout(next);
+      return true;
     } catch (error) {
+      if (requestId !== attachmentFetchIdRef.current) return false;
       console.error("Failed to load attachments:", error);
-      toast({
-        title: isAR ? "خطأ" : "Error",
-        description: isAR ? "تعذر تحميل المرفقات" : "Failed to load attachments",
-        variant: "destructive",
-      });
+      toast({ title: isAR ? "تعذر تحميل المرفقات" : "Failed to load attachments", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+      return false;
     } finally {
-      setAttachmentsLoading(false);
+      if (requestId === attachmentFetchIdRef.current) setAttachmentsLoading(false);
     }
   };
 
   useEffect(() => {
-    void fetchAttachments(declarationBaseNumber);
-  }, [declarationBaseNumber, invoiceId, isEdit]);
-
-  useEffect(() => {
-    setSelectedAttachmentIds((current) => {
-      const next: Record<string, number> = {};
-
-      for (const [category, categoryAttachments] of attachmentsByCategory.entries()) {
-        if (categoryAttachments.length === 0) continue;
-        const currentSelectedId = current[category];
-        next[category] = categoryAttachments.some((attachment) => attachment.id === currentSelectedId)
-          ? currentSelectedId
-          : categoryAttachments[0].id;
-      }
-
-      return next;
-    });
-  }, [attachments]);
+    if (!uploadLockRef.current && !attachmentBusy) void fetchAttachments(declarationBaseNumber);
+  }, [declarationBaseNumber, invoiceId, isEdit, attachmentBusy]);
 
   function rememberSavedAttachmentContext(data: any): AttachmentSaveContext {
     const declarationNumber = String(data?.shipmentRef ?? pendingShipmentRefRef.current).trim();
@@ -1146,40 +1697,79 @@ export default function InvoiceForm() {
   }
 
   const savePendingAttachments = async (context: AttachmentSaveContext): Promise<boolean> => {
-    if (pendingAttachmentsRef.current.length === 0) return true;
+    const base = context.declarationBaseNumber;
+    if (!base && !pendingAttachmentsRef.current.length) return true;
+    const hasNatureEdits = attachmentsRef.current.some(file => {
+      const current = attachmentLayoutRef.current;
+      const row = current.rows.find(r => r.key === attachmentFileRow(current, file));
+      return row?.nature !== undefined && row.nature.trim() !== attachmentNature(file.category, isAR);
+    });
+    // Unrelated invoice saves must not depend on a layout request.
+    if (!pendingAttachmentsRef.current.length && !attachmentLayoutDirtyRef.current && !hasNatureEdits) return true;
     if (uploadLockRef.current) return false;
     uploadLockRef.current = true;
     setAttachmentBusy(true);
     try {
+      if (attachmentLayoutBaseRef.current !== base && !(await fetchAttachments(base))) throw new Error(isAR ? "تعذر تحميل ترتيب المرفقات" : "Unable to load attachment rows");
+      const layout = attachmentLayoutRef.current;
+      const natureEdits = attachmentsRef.current.flatMap(attachment => {
+        const row = layout.rows.find(r => r.key === attachmentFileRow(layout, attachment));
+        return row?.nature !== undefined && row.nature.trim() !== attachmentNature(attachment.category, isAR)
+          ? [{ attachment, value: row.nature.trim() }] : [];
+      });
       const api = (window as any).electronAPI;
-      if (!api?.saveAttachmentFile) throw new Error(isAR ? "واجهة المرفقات غير متاحة" : "Attachment bridge is unavailable");
+      if (pendingAttachmentsRef.current.length > 0 && !api?.saveAttachmentFile) throw new Error(isAR ? "واجهة المرفقات غير متاحة" : "Attachment bridge is unavailable");
       const token = sessionStorage.getItem("auth_token");
-      const complete = await persistPendingInvoiceAttachments(
-        [...pendingAttachmentsRef.current], context,
+      for (const { attachment, value } of natureEdits) {
+        const response = await fetch(`${getAttachmentApiBase()}/${attachment.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: JSON.stringify({ category: value || "other" }),
+        });
+        if (!response.ok) {
+          const result = await response.json().catch(() => ({}));
+          throw new Error(result?.error || (isAR ? "تعذر حفظ طبيعة المرفق" : "Unable to save attachment nature"));
+        }
+        rememberSuggestion(ATTACHMENT_NATURE_SUGGESTIONS_KEY, value);
+      }
+      const rowOrder = attachmentLayoutRef.current.rows.map(row => row.key);
+      const complete = !pendingAttachmentsRef.current.length || await persistPendingInvoiceAttachments(
+        [...pendingAttachmentsRef.current].sort((a, b) => rowOrder.indexOf(pendingRowKey(a)) - rowOrder.indexOf(pendingRowKey(b))), context,
         {
           saveFile: (input) => api.saveAttachmentFile(input),
-          registerFile: async (body) => {
+          registerFile: async (body, entry) => {
             const response = await fetch(getAttachmentApiBase(), {
               method: "POST",
               headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
               body: JSON.stringify(body),
             });
-            if (!response.ok) {
-              const result = await response.json().catch(() => ({}));
-              throw new Error(result?.error || (isAR ? "تعذر تسجيل المرفق" : "Unable to register attachment"));
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok || !Number.isSafeInteger(result.id)) throw new Error(result?.error || (isAR ? "تعذر تسجيل المرفق" : "Unable to register attachment"));
+            // A duplicate keeps its original row and existing sync identity.
+            if (response.status === 201 || !attachmentsRef.current.some(file => attachmentFileKey(file) === attachmentFileKey(result))) {
+              setAttachmentLayout(assignAttachmentFile(attachmentLayoutRef.current, result, pendingRowKey(entry)), true);
             }
           },
         },
-        (key, entry) => updatePendingAttachments(entry
-          ? pendingAttachmentsRef.current.map((item) => item.key === key ? entry : item)
-          : pendingAttachmentsRef.current.filter((item) => item.key !== key)),
+        (key, entry) => {
+          if (!entry) {
+            const savedEntry = pendingAttachmentsRef.current.find(item => item.key === key);
+            if (savedEntry) rememberSuggestion(ATTACHMENT_NATURE_SUGGESTIONS_KEY, attachmentNature(savedEntry.category, isAR));
+          }
+          updatePendingAttachments(entry
+            ? pendingAttachmentsRef.current.map(item => item.key === key ? entry : item)
+            : pendingAttachmentsRef.current.filter(item => item.key !== key));
+        },
       );
-      await fetchAttachments(context.declarationBaseNumber);
-      if (!complete) {
-        toast({ title: isAR ? "الفاتورة محفوظة، بعض المرفقات لم تُحفظ" : "Invoice saved; some attachments failed", description: isAR ? "استخدم إعادة محاولة المرفقات، ولن تُنشأ فاتورة أخرى." : "Retry attachments without creating another invoice.", variant: "destructive" });
-      }
-      return complete;
+      const refreshed = await fetchAttachments(base);
+      const layoutSaved = await persistAttachmentLayout(base);
+      if (!refreshed) setAttachmentLayout(attachmentLayoutRef.current, true);
+      const allSaved = complete && refreshed && layoutSaved;
+      if (!allSaved) toast({ title: isAR ? "الفاتورة محفوظة، بعض المرفقات تحتاج إلى إعادة المحاولة" : "Invoice saved; some attachments need retrying", variant: "destructive" });
+      setAttachmentSaveFailed(!allSaved);
+      return allSaved;
     } catch (error) {
+      setAttachmentSaveFailed(true);
       toast({ title: isAR ? "الفاتورة محفوظة، تعذر حفظ المرفقات" : "Invoice saved; attachments failed", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
       return false;
     } finally {
@@ -1205,11 +1795,11 @@ export default function InvoiceForm() {
     }
   };
 
-  const handleAddAttachmentClick = async (category = "other") => {
-    if (attachmentBusy || createMut.isPending || updateMut.isPending || user?.role === "client") return;
+  const handleAddAttachmentClick = async (nature: string, rowKey: string) => {
+    if (attachmentBusy || attachmentsLoading || uploadLockRef.current || createMut.isPending || updateMut.isPending || user?.role === "client") return;
     const base = attachmentDeclarationBase(String(getValues("shipmentRef") || ""));
-    if (base.length !== 14) {
-      toast({ title: isAR ? "أدخل رقم البيان أولًا" : "Enter the declaration number first", description: isAR ? "يجب أن يكون الرقم الأساسي 14 حرفًا أو رقمًا." : "The base number must contain 14 letters or digits.", variant: "destructive" });
+    if (!isValidDeclarationNumber(getValues("shipmentRef"))) {
+      warnInvalidDeclaration();
       setFocus("shipmentRef");
       return;
     }
@@ -1218,28 +1808,52 @@ export default function InvoiceForm() {
       toast({ title: isAR ? "واجهة المرفقات غير متاحة" : "Attachment bridge is unavailable", variant: "destructive" });
       return;
     }
+    uploadLockRef.current = true;
     try {
       setAttachmentBusy(true);
-      const selected: AttachmentSelectResult = await api.selectAttachmentFile();
+      const selected: AttachmentSelectResult & { files?: AttachmentSelectResult[] } = await api.selectAttachmentFile();
+      if (selected.error) throw new Error(selected.error);
       if (selected.canceled) return;
-      if (!selected.filePath || !selected.fileName) throw new Error(selected.error || "No file selected");
-      const extension = (selected.ext || getFileExtension(selected.fileName)).toLowerCase();
-      if (!ALLOWED_ATTACHMENT_EXTENSIONS.has(extension)) throw new Error(isAR ? "نوع الملف غير مسموح" : "Unsupported file type");
-      if (!Number.isFinite(selected.size) || Number(selected.size) <= 0 || Number(selected.size) > ATTACHMENT_MAX_SIZE_BYTES) throw new Error(isAR ? "يجب أن يكون الملف غير فارغ وألا يتجاوز 5MB" : "File must be nonempty and no larger than 5MB");
-      if (pendingAttachmentsRef.current.some((entry) => entry.filePath === selected.filePath)) {
-        // Already listed: keep one copy without another notification.
-        return;
+      const next = [...pendingAttachmentsRef.current];
+      const currentRow = attachmentLayoutRef.current.rows.find(row => row.key === rowKey);
+      const previousFile = attachmentsRef.current.find(file => attachmentFileRow(attachmentLayoutRef.current, file) === rowKey);
+      const category = currentRow?.nature === undefined && previousFile?.category ? previousFile.category : (nature.trim() || "other");
+      const rejected: string[] = [];
+      for (const file of selected.files?.length ? selected.files : [selected]) {
+        const extension = (file.ext || getFileExtension(file.fileName || "")).toLowerCase();
+        if (!file.filePath || !file.fileName || !ALLOWED_ATTACHMENT_EXTENSIONS.has(extension) || !Number.isFinite(file.size) || Number(file.size) <= 0 || Number(file.size) > ATTACHMENT_MAX_SIZE_BYTES) {
+          rejected.push(file.fileName || "?");
+          continue;
+        }
+        if (next.some(entry => entry.filePath === file.filePath)) continue;
+        next.push({
+          key: crypto.randomUUID(), rowKey, filePath: file.filePath, fileName: file.fileName, size: Number(file.size),
+          extension, category, selectedBase: base,
+          storedName: `${crypto.randomUUID()}-${sanitizeStoredFileName(file.fileName)}`,
+        });
       }
-      const key = crypto.randomUUID();
-      updatePendingAttachments([...pendingAttachmentsRef.current, {
-        key, filePath: selected.filePath, fileName: selected.fileName, size: Number(selected.size),
-        extension, category, selectedBase: base, storedName: `${key}-${sanitizeStoredFileName(selected.fileName)}`,
-      }]);
-      // The pending list shows the selected file; no notification is needed.
+      if (next.length !== pendingAttachmentsRef.current.length) {
+        if (!previousFile) setAttachmentLayout(setRowNature(attachmentLayoutRef.current, rowKey, nature), true);
+        else setAttachmentLayout(attachmentLayoutRef.current, true);
+        updatePendingAttachments(next);
+      }
+      if (rejected.length) toast({ title: isAR ? "بعض الملفات غير مدعومة أو تتجاوز 5MB" : "Some files are unsupported or exceed 5MB", description: rejected.join(", "), variant: "destructive", duration: 10000 });
     } catch (error) {
-      toast({ title: isAR ? "تعذر اختيار المرفق" : "Unable to select attachment", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+      toast({ title: isAR ? "تعذر اختيار المرفقات" : "Unable to select attachments", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
     } finally {
+      uploadLockRef.current = false;
       setAttachmentBusy(false);
+    }
+  };
+
+  const openPendingAttachment = async (entry: PendingInvoiceAttachment) => {
+    try {
+      const api = (window as any).electronAPI;
+      if (!api?.openSelectedAttachmentFile) throw new Error(isAR ? "واجهة فتح المستند غير متاحة" : "Document opening is unavailable");
+      const result = await api.openSelectedAttachmentFile(entry.filePath);
+      if (!result?.ok) throw new Error(result?.error || "Unable to open document");
+    } catch (error) {
+      toast({ title: isAR ? "تعذر فتح المستند" : "Unable to open document", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
     }
   };
 
@@ -1257,7 +1871,7 @@ export default function InvoiceForm() {
     openingAttachmentIdsRef.current.add(attachment.id);
     setOpeningAttachmentIds(new Set(openingAttachmentIdsRef.current));
     const progress = toast({
-      title: isAR ? "جارٍ تجهيز المرفق وجلبه إن لم يكن محليًا…" : "Opening attachment; fetching if needed…",
+      title: isAR ? "جارٍ فتح المرفق…" : "Opening attachment…",
       duration: Infinity,
     });
     try {
@@ -1284,28 +1898,76 @@ export default function InvoiceForm() {
     }
   };
 
+  // Deleting a file is deliberately separate from deleting its containing row.
+  const deleteSavedAttachmentFile = async (attachment: InvoiceAttachment) => {
+    const token = sessionStorage.getItem("auth_token");
+    const response = await fetch(`${getAttachmentApiBase()}/${attachment.id}`, {
+      method: "DELETE",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!response.ok && response.status !== 404) throw new Error(`Delete request failed (${response.status})`);
+    const layout = attachmentLayoutRef.current;
+    const key = attachmentFileRow(layout, attachment);
+    const nature = key ? getRowNature(key) : "";
+    const next = removeAttachmentFile(layout, attachment);
+    replaceAttachments(attachmentsRef.current.filter(entry => entry.id !== attachment.id));
+    setAttachmentLayout(key ? setRowNature(next, key, nature) : next, true);
+  };
+
   const handleDeleteAttachment = async (attachmentId: number) => {
+    if (attachmentBusy || attachmentsLoading || uploadLockRef.current || user?.role === "client" || openingAttachmentIdsRef.current.has(attachmentId)) return;
+    const attachment = attachmentsRef.current.find(entry => entry.id === attachmentId);
+    if (!attachment || attachmentLayoutBaseRef.current !== attachmentDeclarationBase(String(getValues("shipmentRef") || ""))) return;
+    uploadLockRef.current = true;
+    setAttachmentBusy(true);
     try {
-      setAttachmentBusy(true);
-      const token = sessionStorage.getItem("auth_token");
-      const response = await fetch(`${getAttachmentApiBase()}/${attachmentId}`, {
-        method: "DELETE",
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-      });
-
-      if (!response.ok && response.status !== 204) {
-        throw new Error(`Delete request failed with status ${response.status}`);
-      }
-
-      await fetchAttachments(declarationBaseNumber);
+      await deleteSavedAttachmentFile(attachment);
+      if (attachmentLayoutBaseRef.current && attachmentLayoutBaseRef.current === attachmentDeclarationBase(String(getValues("shipmentRef") || ""))) await persistAttachmentLayout(attachmentLayoutBaseRef.current);
     } catch (error) {
-      console.error("Failed to delete attachment:", error);
-      toast({
-        title: isAR ? "تعذر حذف المرفق" : "Failed to delete attachment",
-        description: error instanceof Error ? error.message : String(error),
-        variant: "destructive",
-      });
+      toast({ title: isAR ? "تعذر حذف المستند" : "Unable to delete document", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
     } finally {
+      uploadLockRef.current = false;
+      setAttachmentBusy(false);
+    }
+  };
+
+  const deletePendingAttachment = (entry: PendingInvoiceAttachment) => {
+    if (attachmentBusy || uploadLockRef.current || user?.role === "client") return;
+    const key = pendingRowKey(entry);
+    setAttachmentLayout(setRowNature(attachmentLayoutRef.current, key, getRowNature(key)), true);
+    updatePendingAttachments(pendingAttachmentsRef.current.filter(file => file.key !== entry.key));
+  };
+
+  const deleteSelectedAttachmentRows = async () => {
+    if (!selectedAttachmentRows.length || attachmentBusy || attachmentsLoading || uploadLockRef.current || user?.role === "client") return;
+    const keys = new Set(selectedAttachmentRows.filter(key => attachmentLayoutRef.current.rows.some(row => row.key === key)));
+    const selectedFiles = attachmentsRef.current.filter(file => keys.has(attachmentFileRow(attachmentLayoutRef.current, file) || ""));
+    const currentBase = attachmentDeclarationBase(String(getValues("shipmentRef") || ""));
+    if (attachmentLayoutBaseRef.current && attachmentLayoutBaseRef.current !== currentBase) return;
+    if (selectedFiles.some(file => openingAttachmentIdsRef.current.has(file.id))) return;
+    if (!keys.size || !window.confirm(isAR ? `حذف ${keys.size} من سطور المرفقات وجميع المستندات الموجودة فيها؟` : `Delete ${keys.size} selected attachment rows and all their documents?`)) return;
+    uploadLockRef.current = true;
+    setAttachmentBusy(true);
+    const removed = new Set<string>();
+    try {
+      for (const key of keys) {
+        let success = true;
+        for (const file of selectedFiles.filter(entry => attachmentFileRow(attachmentLayoutRef.current, entry) === key)) {
+          try { await deleteSavedAttachmentFile(file); }
+          catch (error) {
+            success = false;
+            toast({ title: isAR ? "تعذر حذف أحد المستندات؛ تم الإبقاء على السطر" : "A document could not be deleted; its row was kept", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+            break;
+          }
+        }
+        if (success) removed.add(key);
+      }
+      updatePendingAttachments(pendingAttachmentsRef.current.filter(entry => !removed.has(pendingRowKey(entry))));
+      setAttachmentLayout(removeAttachmentRows(attachmentLayoutRef.current, removed, `row-${crypto.randomUUID()}`), true);
+      setSelectedAttachmentRows(current => current.filter(key => !removed.has(key)));
+      if (attachmentLayoutBaseRef.current && attachmentLayoutBaseRef.current === attachmentDeclarationBase(String(getValues("shipmentRef") || ""))) await persistAttachmentLayout(attachmentLayoutBaseRef.current);
+    } finally {
+      uploadLockRef.current = false;
       setAttachmentBusy(false);
     }
   };
@@ -1366,7 +2028,9 @@ export default function InvoiceForm() {
               ? isAR
                 ? `حذف: ${changes.fileName ?? "-"}`
                 : `Deleted: ${changes.fileName ?? "-"}`
-              : null;
+              : changes.attachmentAction === "updated"
+                ? isAR ? `طبيعة المرفق: ${changes.category || "-"}` : `Attachment nature: ${changes.category || "-"}`
+                : null;
         if (actionText) summary.push(actionText);
         return summary;
       }
@@ -1480,6 +2144,18 @@ export default function InvoiceForm() {
     );
   };
 
+  const selectedCorrection = receiptConflict?.receipts.find((receipt) => receipt.id === correctionReceiptId);
+  const editingReceipt = receiptConflict?.receipts.length === 1;
+  const correctedAmount = Number(correctionAmount);
+  const receivedAfterCorrection = receiptConflict && selectedCorrection
+    ? Number((receiptConflict.receivedAmount - selectedCorrection.amount + (editingReceipt ? correctedAmount : 0)).toFixed(2))
+    : undefined;
+  const validCorrection = !!receiptConflict && !!selectedCorrection &&
+    receivedAfterCorrection !== undefined && receivedAfterCorrection <= receiptConflict.availableForReceipts &&
+    (!editingReceipt || (Number.isFinite(correctedAmount) && correctedAmount > 0 &&
+      Number(correctedAmount.toFixed(2)) === correctedAmount && correctedAmount < selectedCorrection.amount));
+  const correctionMoney = (value: number) => formatCurrency(value, undefined, lang);
+
  return (
     <motion.div
       ref={invoiceStartRef}
@@ -1489,6 +2165,304 @@ export default function InvoiceForm() {
       dir={isRTL ? "rtl" : "ltr"}
       className="w-full min-w-0 space-y-4 pb-24"
     >
+      <AlertDialog open={invoiceConfirmation !== null} onOpenChange={(open) => {
+        if (!open) setInvoiceConfirmation(null);
+      }}>
+        <AlertDialogContent dir={isAR ? "rtl" : "ltr"}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+{invoiceConfirmation?.action === "cancel-with-receipts"
+                ? (isAR ? "إلغاء الفاتورة" : "Cancel invoice")
+                : invoiceConfirmation?.action === "reopen-paid"
+                ? (isAR ? "إعادة الفاتورة إلى صادرة" : "Reopen paid invoice")
+                : (isAR ? "إصدار الفاتورة" : "Issue invoice")}
+            </AlertDialogTitle>
+            <AlertDialogDescription aria-live="polite">
+              {invoiceConfirmation?.action === "print-declined"
+                ? (isAR ? "لا يمكنك معاينة الطباعة قبل الإصدار أو الدفع" : "Print preview is available once the invoice is issued or paid.")
+                : invoiceConfirmation?.action === "cancel-with-receipts"
+                  ? (isAR
+                    ? "ستُلغى الفاتورة وسنداتها المباشرة، ويعود نصيبها من السند المجمّع إلى رصيد العميل. هل تريد المتابعة؟"
+                    : "Cancel this invoice and its direct receipts, and return its share of any shared receipt to customer credit?")
+                : invoiceConfirmation?.action === "reopen-paid"
+                  ? (isAR
+                    ? "سيُلغى سند القبض المباشر، ويعود نصيب هذه الفاتورة من أي سند مجمّع إلى رصيد العميل. هل تريد المتابعة؟"
+                    : "Direct receipts will be cancelled. This invoice’s share of shared receipts will return to the customer’s credit. Continue?")
+                  : invoiceConfirmation?.action === "issue-on-save"
+                  ? (isAR ? "هل تريد إصدار الفاتورة؟ اختر «لا» لحفظها كمسودة." : "Issue this invoice? Choose No to save it as a draft.")
+                  : (isAR ? "هل تريد إصدار الفاتورة؟" : "Do you want to issue the invoice?")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {invoiceConfirmation?.action !== "print-declined" && (
+            <AlertDialogFooter>
+              <AlertDialogCancel onClick={(event) => {
+                if (invoiceConfirmation?.action === "print") event.preventDefault();
+                answerInvoiceConfirmation(false);
+              }}>
+                {isAR ? "لا" : "No"}
+              </AlertDialogCancel>
+              <AlertDialogAction
+                disabled={createMut.isPending || updateMut.isPending || allocationBusy || attachmentBusy || attachmentsLoading}
+                onClick={() => answerInvoiceConfirmation(true)}
+              >
+                {isAR ? "نعم" : "Yes"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          )}
+        </AlertDialogContent>
+      </AlertDialog>
+      <Dialog open={creditPreview !== null} onOpenChange={(open) => { if (!open && !allocationBusy) setCreditPreview(null); }}>
+        <DialogContent dir={isAR ? "rtl" : "ltr"}>
+          <DialogHeader>
+            <DialogTitle>{isAR ? "معاينة استخدام رصيد العميل" : "Preview customer credit"}</DialogTitle>
+            <DialogDescription>{isAR ? "راجع المبالغ قبل تأكيد التخصيص." : "Review the amounts before confirming the allocation."}</DialogDescription>
+          </DialogHeader>
+          {creditPreview && (
+            <>
+              <dl className="grid grid-cols-[1fr_auto] gap-2 text-sm">
+                <dt>{isAR ? "سيُخصّص للفاتورة" : "Applied to invoice"}</dt>
+                <dd><bdi>{formatCurrency(creditPreview.amount, currencySymbol, lang)}</bdi></dd>
+                <dt>{isAR ? "المتبقي على الفاتورة" : "Invoice balance due"}</dt>
+                <dd><bdi>{formatCurrency(creditPreview.remaining, currencySymbol, lang)}</bdi></dd>
+                <dt>{isAR ? "المتبقي في المحفظة" : "Remaining wallet credit"}</dt>
+                <dd><bdi>{formatCurrency(creditPreview.walletRemaining, currencySymbol, lang)}</bdi></dd>
+              </dl>
+              <div className="flex gap-2">
+                <button type="button" disabled={allocationBusy} className="rounded bg-primary px-3 py-2 text-primary-foreground disabled:opacity-50"
+                  onClick={() => void changeReceiptAllocation(creditPreview.receiptId, creditPreview.expectedAmount, true)}>
+                  {isAR ? "تأكيد التخصيص" : "Confirm allocation"}
+                </button>
+                <button type="button" disabled={allocationBusy} className="rounded border px-3 py-2"
+                  onClick={() => setCreditPreview(null)}>{isAR ? "إلغاء" : "Cancel"}</button>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+      <Dialog open={historyReceipt !== null} onOpenChange={(open) => { if (!open) setHistoryReceipt(null); }}>
+        <DialogContent dir={isAR ? "rtl" : "ltr"} className="max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{isAR ? "سجل حركة الدفعة" : "Payment history"}</DialogTitle>
+            <DialogDescription>
+              {historyReceipt ? <bdi>{historyReceipt}</bdi> : isAR ? "حركات الدفعات الموثّقة لهذه الفاتورة" : "Recorded payment activity for this invoice"}
+            </DialogDescription>
+          </DialogHeader>
+          {historyQuery.isFetching && <p role="status">{isAR ? "جارٍ تحميل السجل…" : "Loading history…"}</p>}
+          {historyQuery.isError && <p role="alert">{isAR ? "تعذّر تحميل سجل الدفعة." : "Could not load payment history."}</p>}
+          {historyQuery.isSuccess && historyQuery.data.length === 0 && (
+            <p>{isAR ? "لا توجد حركات موثّقة لهذه الدفعة." : "There is no recorded activity for this payment."}</p>
+          )}
+          <ul className="divide-y divide-border text-sm">
+            {historyQuery.data?.map((movement, index) => (
+              <li key={index} className="space-y-1 py-2">
+                <div className="flex flex-wrap justify-between gap-2">
+                  <span>{movement.kind === "cancel"
+                    ? (isAR ? "إلغاء سند القبض" : "Receipt cancelled")
+                    : movement.kind === "release"
+                    ? (isAR ? "إعادة إلى رصيد العميل" : "Returned to customer credit")
+                    : (isAR ? "تخصيص للفاتورة" : "Applied to invoice")}</span>
+                  <bdi>{formatCurrency(movement.cents / 100, currencySymbol, lang)}</bdi>
+                </div>
+                {movement.viewableReceiptId && (
+                  <button type="button" className="text-primary underline"
+                    onClick={() => {
+                      const route = `#/receipts/${movement.viewableReceiptId}/print`;
+                      const openPreview = (window as any).electronAPI?.openExternalPrintWindow;
+                      if (openPreview) void openPreview(route);
+                      else window.open(route, "_blank", "noopener");
+                    }}>
+                    {isAR ? "عرض السند" : "View receipt"}
+                  </button>
+                )}
+                <div className="text-muted-foreground">
+                  <bdi>{movement.receiptNumber}</bdi>{" · "}
+                  {movement.historical ? movement.date : new Date(movement.date).toLocaleString(lang)}
+                  {" · "}{movement.actor || (isAR ? "غير مسجّل" : "Unrecorded")}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={advanceRequestId !== null} onOpenChange={(open) => {
+        if (!open && !createMut.isPending && !updateMut.isPending) setAdvanceRequestId(null);
+      }}>
+        {advanceRequestId && (
+          <DialogContent dir={isAR ? "rtl" : "ltr"} className="max-h-[90vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{isAR ? "كيف تريد توزيع الدفعة المقدّمة؟" : "How should the advance be allocated?"}</DialogTitle>
+              <DialogDescription>
+                {isAR ? "يصدر سند قبض واحد باسم العميل بكامل الدفعة." : "One customer receipt will be issued for the full advance."}
+              </DialogDescription>
+            </DialogHeader>
+            <fieldset className="grid gap-3" disabled={createMut.isPending || updateMut.isPending}>
+              <label className="grid gap-1 text-sm">
+                {isAR ? "أولوية السداد" : "Payment priority"}
+                <select className="rounded-md border bg-background p-2" value={advancePriority} onChange={(event) => {
+                  setAdvancePriority(event.target.value as AdvancePriority);
+                  setAdvancePreview(null);
+                  setAdvanceError("");
+                }}>
+                  <option value="current-first">{isAR ? "الفاتورة الحالية أولًا" : "Current invoice first"}</option>
+                  <option value="oldest-first">{isAR ? "الفواتير الأقدم أولًا" : "Oldest invoices first"}</option>
+                </select>
+              </label>
+              <label className="grid gap-1 text-sm">
+                {isAR ? "طريقة القبض" : "Payment method"}
+                <select className="rounded-md border bg-background p-2" value={advanceMethod} onChange={(event) => {
+                  setAdvanceMethod(event.target.value as AdvanceMethod);
+                  setAdvancePreview(null);
+                  setAdvanceError("");
+                }}>
+                  <option value="">{isAR ? "اختر الطريقة" : "Choose a method"}</option>
+                  <option value="cash">{isAR ? "نقدًا" : "Cash"}</option>
+                  <option value="transfer">{isAR ? "تحويل" : "Transfer"}</option>
+                  <option value="check">{isAR ? "شيك" : "Check"}</option>
+                </select>
+              </label>
+              {advanceImportersQuery.isError && (
+                <p role="alert" className="text-sm text-destructive">
+                  {isAR ? "تعذّر تحميل أسماء المستوردين." : "Could not load importer names."}
+                  <button type="button" className="ms-2 underline" onClick={() => void advanceImportersQuery.refetch()}>
+                    {isAR ? "إعادة المحاولة" : "Retry"}
+                  </button>
+                </p>
+              )}
+              {advanceImporters.length > 1 && (
+                <label className="grid gap-1 text-sm">
+                  {isAR ? "المستورد/المصدر للسند" : "Receipt importer/exporter"}
+                  <select className="rounded-md border bg-background p-2" value={advanceImporter} onChange={(event) => {
+                    setAdvanceImporter(event.target.value);
+                    setAdvancePreview(null);
+                    setAdvanceError("");
+                  }}>
+                    <option value="">{isAR ? "اختر الاسم" : "Select a name"}</option>
+                    {advanceImporters.map((name) => <option key={name} value={name}>{name}</option>)}
+                  </select>
+                </label>
+              )}
+              {advanceImporters.length === 1 && (
+                <p className="text-sm">{isAR ? "المستورد/المصدر للسند" : "Receipt importer/exporter"} · <bdi>{selectedAdvanceImporter}</bdi></p>
+              )}
+              {advancePreview && (
+                <div className="grid gap-2 text-sm">
+                  <p>{isAR ? "مبلغ السند" : "Receipt amount"} · {correctionMoney(advancePreview.plan.receipt.amountCents / 100)}</p>
+                  <ul className="max-h-40 space-y-1 overflow-y-auto">
+                    {advancePreview.plan.allocations.map((line) => (
+                      <li key={line.invoiceId} className="rounded border p-2">
+                        <bdi>{line.invoiceNumber}</bdi> · {correctionMoney(line.allocatedCents / 100)}
+                        {" · "}{isAR ? "المتبقي" : "Remaining"} {correctionMoney(line.remainingAfterCents / 100)}
+                      </li>
+                    ))}
+                  </ul>
+                  <p>{isAR ? "رصيد العميل من هذه الدفعة" : "Customer credit from this advance"} · {correctionMoney(advancePreview.plan.customerCreditCents / 100)}</p>
+                </div>
+              )}
+              {advanceError && <p role="alert" className="text-sm text-destructive">{advanceError}</p>}
+              <button type="button" className="rounded bg-primary p-2 text-sm text-primary-foreground disabled:opacity-50"
+                disabled={!advanceMethod || !advanceImportersQuery.isSuccess || (advanceImporters.length > 1 && !selectedAdvanceImporter)}
+                onClick={() => {
+                  if (!advanceMethod) return;
+                  setAdvanceError("");
+                  const selection = {
+                    requestId: advanceRequestId, priority: advancePriority, paymentMethod: advanceMethod,
+                    importerExporterName: selectedAdvanceImporter || null,
+                  };
+                  const allocation: AdvanceAllocation = advancePreview
+                    ? { ...selection, phase: "commit", confirmed: advancePreview }
+                    : { ...selection, phase: "preview" };
+                  void handleSubmit((data) => onSubmit(data, undefined, allocation), () => setAdvanceRequestId(null))();
+                }}>
+                {advancePreview
+                  ? (isAR ? "حفظ الفاتورة وإصدار السند" : "Save invoice and issue receipt")
+                  : (isAR ? "معاينة التوزيع" : "Preview allocation")}
+              </button>
+            </fieldset>
+          </DialogContent>
+        )}
+      </Dialog>
+      <Dialog open={receiptConflict !== null} onOpenChange={(open) => {
+        if (!open && !updateMut.isPending) setReceiptConflict(null);
+      }}>
+        {receiptConflict && (
+          <DialogContent dir={isAR ? "rtl" : "ltr"} className="max-h-[90vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{isAR ? "تسوية سندات القبض" : "Correct linked receipts"}</DialogTitle>
+              <DialogDescription>
+                {isAR ? "صحّح مبلغًا مسجّلًا بالخطأ أو اختر السند الزائد إذا كان مكررًا." : "Correct an incorrectly recorded amount or select an extra receipt if it was duplicated."}
+              </DialogDescription>
+            </DialogHeader>
+            <dl className="grid grid-cols-2 gap-2 text-sm">
+              <dt>{isAR ? "إجمالي الفاتورة الجديد" : "New invoice total"}</dt>
+              <dd>{correctionMoney(receiptConflict.invoiceTotal)}</dd>
+              {receiptConflict.advancePayment > 0 && <>
+                <dt>{isAR ? "الدفعة المقدّمة" : "Advance payment"}</dt>
+                <dd>{correctionMoney(receiptConflict.advancePayment)}</dd>
+              </>}
+              <dt>{isAR ? "المبلغ المقبوض" : "Amount received"}</dt>
+              <dd>{correctionMoney(receiptConflict.receivedAmount)}</dd>
+              <dt>{isAR ? "الفرق المطلوب تصحيحه" : "Difference to correct"}</dt>
+              <dd>{correctionMoney(Math.max(0, receiptConflict.receivedAmount - receiptConflict.availableForReceipts))}</dd>
+            </dl>
+            <label className="grid gap-1 text-sm">
+              {editingReceipt ? (isAR ? "سند القبض" : "Receipt") : (isAR ? "اختر السند الزائد لنقله إلى السلة" : "Select the extra receipt to move to trash")}
+              <select className="rounded-md border bg-background p-2" value={correctionReceiptId ?? ""}
+                disabled={updateMut.isPending || editingReceipt}
+                onChange={(event) => setCorrectionReceiptId(Number(event.target.value) || null)}>
+                <option value="">{isAR ? "اختر سندًا" : "Select a receipt"}</option>
+                {receiptConflict.receipts.map((receipt) => (
+                  <option key={receipt.id} value={receipt.id}>
+                    {receipt.number} · {receipt.date} · {correctionMoney(receipt.amount)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {selectedCorrection && window.electronAPI?.openExternalPrintWindow && (
+              <button type="button" className="justify-self-start text-sm underline"
+                onClick={() => void window.electronAPI?.openExternalPrintWindow?.(`#/receipts/${selectedCorrection.id}/print`)}>
+                {isAR ? "معاينة السند المحدد" : "Preview selected receipt"}
+              </button>
+            )}
+            {editingReceipt && (
+              <label className="grid gap-1 text-sm">
+                {isAR ? "المبلغ المقبوض فعليًا" : "Amount actually received"}
+                <input className="rounded-md border bg-background p-2" type="number" min="0.01" step="0.01"
+                  value={correctionAmount} disabled={updateMut.isPending}
+                  onChange={(event) => setCorrectionAmount(event.target.value)} />
+              </label>
+            )}
+            {validCorrection && receivedAfterCorrection !== undefined && selectedCorrection && (
+              <p className="text-sm">
+                {isAR
+                  ? `السند ${selectedCorrection.number} · المقبوض بعد التصحيح ${correctionMoney(receivedAfterCorrection)} · المتبقي ${correctionMoney(receiptConflict.availableForReceipts - receivedAfterCorrection)}`
+                  : `Receipt ${selectedCorrection.number} · Received after correction ${correctionMoney(receivedAfterCorrection)} · Remaining ${correctionMoney(receiptConflict.availableForReceipts - receivedAfterCorrection)}`}
+              </p>
+            )}
+            {receivedAfterCorrection !== undefined && receivedAfterCorrection > receiptConflict.availableForReceipts && (
+              <p className="text-sm text-destructive">{isAR ? "لا يزال المبلغ المقبوض أعلى من المتاح للسندات." : "The amount received still exceeds the balance available for receipts."}</p>
+            )}
+            {correctionError && <p role="alert" className="text-sm text-destructive">{correctionError}</p>}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50"
+                disabled={!validCorrection || updateMut.isPending || attachmentBusy || attachmentsLoading}
+                onClick={() => {
+                  if (!validCorrection || !selectedCorrection) return;
+                  const selection = { id: selectedCorrection.id, expectedAmount: selectedCorrection.amount };
+                  const correction: ReceiptCorrection = editingReceipt
+                    ? { ...selection, action: "edit", amount: correctedAmount }
+                    : { ...selection, action: "trash" };
+                  void handleSubmit((data) => onSubmit(data, correction), () => setReceiptConflict(null))();
+                }}>
+                {isAR ? "حفظ التسوية والفاتورة" : "Save correction and invoice"}
+              </button>
+              <button type="button" className="rounded-md border px-3 py-2 text-sm" disabled={updateMut.isPending}
+                onClick={() => setReceiptConflict(null)}>
+                {isAR ? "العودة للتعديل" : "Back to editing"}
+              </button>
+            </div>
+          </DialogContent>
+        )}
+      </Dialog>
       <div className="flex items-start gap-4 w-full">
         <div className="flex items-center gap-3 self-start">
           <button
@@ -1522,79 +2496,82 @@ export default function InvoiceForm() {
             </div>
 
         {isEdit && invoiceId ? (
-          <details className={`rounded-xl border border-border bg-card shadow-sm ${isAR ? "order-1" : "order-3"}`}>
-            <summary className="cursor-pointer px-4 py-2 text-sm font-semibold">{isAR ? "الإجراءات" : "Actions"}</summary>
-            <div className="flex flex-wrap items-center gap-2 border-t border-border/40 p-3">
+          <div data-invoice-actions-toolbar className={`flex flex-wrap items-start gap-2 ${isAR ? "order-1" : "order-3"}`}>
+            <details className={`rounded-xl border border-border bg-card shadow-sm`}>
+              <summary className="cursor-pointer px-4 py-2 text-sm font-semibold">{isAR ? "الإجراءات" : "Actions"}</summary>
+              <div className="flex flex-wrap items-center gap-2 border-t border-border/40 p-3">
 
-            <button
-              type="button"
-              onClick={() => {
-                if (!existingInvoice) return;
+              <button
+                type="button"
+                onClick={() => {
+                  if (!existingInvoice) return;
 
-                sessionStorage.setItem(
-                  "copy_invoice",
-                  JSON.stringify({
-                    ...(existingInvoice as any),
-                    id: undefined,
-                    invoiceNumber: undefined,
-                    issueDate: new Date().toISOString().split("T")[0],
-                    dueDate: "",
-                    status: "draft",
-                    notes: "",
-                  })
-                );
+                  sessionStorage.setItem(
+                    "copy_invoice",
+                    JSON.stringify({
+                      ...(existingInvoice as any),
+                      id: undefined,
+                      invoiceNumber: undefined,
+                      issueDate: new Date().toISOString().split("T")[0],
+                      dueDate: "",
+                      status: "draft",
+                      notes: "",
+                    })
+                  );
 
-                setLocation("/invoices/new");
-              }}
-              className="flex items-center gap-1.5 px-3 py-2 bg-primary text-primary-foreground text-sm font-medium rounded-xl hover:bg-primary/90 shadow-sm"
-            >
-              {isAR ? "نسخ الفاتورة" : "Copy Invoice"}
-            </button>
-
-              {isEdit && invoiceId && user?.role !== "client" && can("canEditReceipts") && existingInvoice?.status !== "cancelled" && (
-                <Link
-                  href={`/receipts/new?invoice=${invoiceId}`}
-                >
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      void handleReceiptClick();
-                    }}
-                    disabled={receiptLookupPending}
-                    className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl bg-muted/30 text-foreground text-sm font-medium hover:bg-muted/50 shadow-sm disabled:opacity-60"
-                  >
-                    <ReceiptText className="w-3.5 h-3.5" />
-                    {isAR ? "سند قبض" : "Receipt"}
-                  </button>
-                </Link>
-              )}
-
-            <Link href={`/accounting?invoice=${encodeURIComponent(existingInvoice?.invoiceNumber || "")}`}>
-              <button className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl bg-muted/30 text-foreground text-sm font-medium hover:bg-muted/50">
-                <Calculator className="w-3.5 h-3.5" />
-                {isAR ? "الحسابات" : "Calculate"}
+                  setLocation("/invoices/new");
+                }}
+                className="flex items-center gap-1.5 px-3 py-2 bg-primary text-primary-foreground text-sm font-medium rounded-xl hover:bg-primary/90 shadow-sm"
+              >
+                {isAR ? "نسخ الفاتورة" : "Copy Invoice"}
               </button>
-            </Link>
 
+                {isEdit && invoiceId && user?.role !== "client" && can("canEditReceipts") && existingInvoice?.status !== "cancelled" && (
+                  <Link
+                    href={`/receipts/new?invoice=${invoiceId}`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void handleReceiptClick();
+                      }}
+                      disabled={receiptLookupPending}
+                      className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl bg-muted/30 text-foreground text-sm font-medium hover:bg-muted/50 shadow-sm disabled:opacity-60"
+                    >
+                      <ReceiptText className="w-3.5 h-3.5" />
+                      {isAR ? "سند قبض" : "Receipt"}
+                    </button>
+                  </Link>
+                )}
+
+              <Link href={`/accounting?invoice=${encodeURIComponent(existingInvoice?.invoiceNumber || "")}`}>
+                <button className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl bg-muted/30 text-foreground text-sm font-medium hover:bg-muted/50">
+                  <Calculator className="w-3.5 h-3.5" />
+                  {isAR ? "الحسابات" : "Calculate"}
+                </button>
+              </Link>
+
+
+
+              </div>
+            </details>
             <button
               type="button"
-              onClick={() => {
-                window.electronAPI?.openExternalPrintWindow?.(`#/invoices/${invoiceId}/receipt`);
-              }}
-              className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl bg-muted/30 text-foreground text-sm font-medium hover:bg-muted/50"
+              title={printRestriction || undefined}
+              onClick={requestPrint}
+              disabled={!existingInvoice || existingInvoice.status === "cancelled" || createMut.isPending || updateMut.isPending || attachmentBusy || attachmentsLoading}
+              className="flex items-center gap-1.5 px-3 py-2 border border-emerald-200 rounded-xl bg-emerald-50 text-emerald-800 text-sm font-medium hover:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900"
             >
               <Printer className="w-3.5 h-3.5" />
               {isAR ? "طباعة" : "Print"}
             </button>
-
-            </div>
-          </details>
+          </div>
         ) : null}
         </div>
       <form
-        onSubmit={handleSubmit(onSubmit)}
+        onSubmit={handleSubmit(requestSave)}
         onKeyDown={(event) => {
           if (
             event.key === "Enter" &&
@@ -1720,6 +2697,7 @@ export default function InvoiceForm() {
                 onBlur={(event) => {
                   void register("shipmentRef").onBlur(event);
                   setDuplicateField(null);
+                  if (event.target.value.trim() && !isValidDeclarationNumber(event.target.value)) warnInvalidDeclaration();
                 }}
                 placeholder={isAR ? "رقم البيان " : "Declaration Number"}
                 className={inputCls}
@@ -1829,6 +2807,7 @@ export default function InvoiceForm() {
               <table className="w-full text-sm">
                 <thead className="bg-muted/30 text-muted-foreground text-xs">
                   <tr>
+                    <RowNumberHead />
                     <th className="px-2 py-2 w-8"></th>
                     <th className="px-4 py-2 font-semibold text-start w-36">
                       {isAR ? "نموذج" : "Template"}
@@ -1893,14 +2872,87 @@ export default function InvoiceForm() {
             <div className="p-3">
               <textarea
                 {...register("notes")}
-                rows={5}
-                className="w-full px-3 py-2 text-sm bg-background border border-border rounded-xl outline-none focus:ring-2 focus:ring-primary/20 resize-none"
+                rows={3}
+                className="block w-full px-3 py-1.5 text-sm bg-background border border-border rounded-xl outline-none focus:ring-2 focus:ring-primary/20 resize-y"
                 placeholder={
                   isAR
                     ? "شروط الدفع، تعليمات التحويل، إلخ..."
                     : "Payment terms, notes..."
                 }
               />
+              {isEdit && user?.role !== "client" && (
+                <button type="button" className="mt-1 text-xs text-primary underline" onClick={() => setHistoryReceipt("")}>
+                  {isAR ? "سجل حركة الدفعات" : "Payment history"}
+                </button>
+              )}
+              {isEdit && (paymentNotes.length > 0 || walletCredit > 0) && (
+                <div className="mt-2 space-y-1 rounded-xl border border-border/50 bg-muted/30 px-3 py-2 text-sm leading-tight">
+                  <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+                    <div className="font-medium">{isAR ? "تفاصيل الدفعات والمتبقي" : "Payments and balance due"}</div>
+                    {canChangeAllocation && appliedReceipts.length > 0 && (
+                      <div className="flex flex-wrap justify-end gap-x-3 gap-y-1">
+                        {appliedReceipts.map((receipt) => (
+                          <button key={receipt.id} type="button"
+                            disabled={reductions[receipt.id] === 0 || updateMut.isPending || allocationBusy}
+                            className="text-destructive underline disabled:opacity-50"
+                            onClick={() => setPaymentEdit({ invoiceId, reductions: { ...reductions, [receipt.id]: 0 } })}>
+                            {isAR ? "إلغاء الربط بالسند" : "Unlink receipt"}
+                            {appliedReceipts.length > 1 && <> <bdi>{receipt.number}</bdi></>}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div data-invoice-edit-payment-rows className="space-y-1">
+                    {paymentNotes.map(([amount, date, receiptNumber], index) => (
+                      <div key={index} className="grid grid-cols-1 gap-x-3 gap-y-0.5 sm:grid-cols-[1.4fr_1fr_1fr]">
+                        <div className={date || receiptNumber ? "min-w-0 [overflow-wrap:anywhere]" : "col-span-full min-w-0 [overflow-wrap:anywhere]"}>
+                          {amount}
+                        </div>
+                        {(date || receiptNumber) && <div className="min-w-0 [overflow-wrap:anywhere]">{date}</div>}
+                        {receiptNumber && <div className="min-w-0 [overflow-wrap:anywhere]">{renderPaymentReceipt(receiptNumber)}</div>}
+                      </div>
+                    ))}
+                    {walletCredit > 0 && (
+                      <div className="min-w-0 text-muted-foreground">
+                        {isAR ? "رصيد العميل المتاح" : "Available customer credit"}
+                        {" · "}<bdi className="font-mono">{formatCurrency(walletCredit, currencySymbol, lang)}</bdi>
+                      </div>
+                    )}
+                  </div>
+              {releasedCents > 0 && (
+                <p className="text-sm text-muted-foreground">
+                  {isAR ? "يعود إلى رصيد العميل عند الحفظ" : "Returned to customer credit on save"}
+                  {" · "}{formatCurrency(releasedCents / 100, currencySymbol, lang)}
+                </p>
+              )}
+              {canChangeAllocation && (Boolean(paymentNotesQuery.data?.wallet?.length) || allocationError) && (
+                <div className="space-y-1 text-sm">
+                  {paymentNotesQuery.data?.wallet?.map((credit) => (
+                    <div key={credit.id} className="flex flex-wrap justify-between gap-2">
+                      <bdi>{credit.receiptNumber} · {formatCurrency(credit.amount, currencySymbol, lang)}</bdi>
+                      <button type="button" disabled={releasedCents > 0 || isDirty || allocationBusy || paymentNotesQuery.isFetching || paymentNotesQuery.data?.remaining === 0}
+                        className="text-primary underline disabled:opacity-50"
+                        onClick={() => void changeReceiptAllocation(credit.id, credit.amount)}>
+                        {isAR ? "استخدام رصيد العميل" : "Apply customer credit"}
+                      </button>
+                    </div>
+                  ))}
+                  {isDirty && (receiptPaid > 0 || Boolean(paymentNotesQuery.data?.wallet?.length)) && (
+                    <p className="text-xs text-muted-foreground">
+                      {isAR ? "احفظ تغييرات الفاتورة قبل تخصيص الدفعات." : "Save invoice changes before changing payment allocations."}
+                    </p>
+                  )}
+                  {allocationError && <p role="alert" className="text-destructive">{allocationError}</p>}
+                </div>
+              )}
+                </div>
+              )}
+              {isEdit && paymentNotesQuery.isError && (
+                <p role="status" className="mt-2 text-xs text-muted-foreground">
+                  {isAR ? "تعذّر تحميل تفاصيل الدفعات." : "Could not load payment details."}
+                </p>
+              )}
             </div>
           </div>
 
@@ -1937,31 +2989,37 @@ export default function InvoiceForm() {
                 </span>
               </div>
 
-              <div className="flex justify-between items-center text-sm">
-                <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground">
-                    {isAR ? "دفعة مقدمة" : "Advance"}
+              {!isPaidInvoice && (
+                <div className="flex justify-between items-center text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className="text-muted-foreground">
+                      {isAR ? "دفعة مقدمة" : "Advance"}
+                    </span>
+                    {appliedReceipts.length > 0 && existingInvoice?.status === "issued" ? (
+                      <input type="number" step="0.01" min="0" aria-label={isAR ? "دفعة مقدمة" : "Advance"}
+                        value={(paymentEdit?.invoiceId === invoiceId ? paymentEdit.input : undefined) ?? combinedAdvance}
+                        max={Number(existingInvoice?.advancePayment ?? 0) + receiptPaid}
+                        disabled={!canChangeAllocation || updateMut.isPending || allocationBusy}
+                        onChange={(event) => updateCombinedAdvance(event.target.value)}
+                        className="w-24 px-2 py-1 text-sm bg-background border border-border rounded-lg text-end" />
+                    ) : (
+                      <input type="number" step="0.01" min="0" {...register("advancePayment")}
+                        className="w-24 px-2 py-1 text-sm bg-background border border-border rounded-lg text-end"
+                        placeholder="0.00" />
+                    )}
+                  </div>
+                  <span className="font-mono text-green-600 font-medium">
+                    − {formatCurrency(combinedAdvance, undefined, lang)}
                   </span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    {...register("advancePayment")}
-                    className="w-24 px-2 py-1 text-sm bg-background border border-border rounded-lg outline-none focus:border-primary text-end"
-                    placeholder="0.00"
-                  />
                 </div>
-                <span className="font-mono text-green-600 font-medium">
-                  − {formatCurrency(Number(advancePaymentWatch), undefined, lang)}
-                </span>
-              </div>
+              )}
 
               <div className="pt-3 border-t border-border/50 flex justify-between items-center">
                 <span className="text-base font-bold">
                   {isAR ? "الصافي المستحق" : "Net Due"}
                 </span>
                 <span className="text-lg font-bold font-mono text-primary">
-                  {formatCurrency(total, undefined, lang)}
+                  {formatCurrency(isPaidInvoice ? 0 : Math.max(0, total - receiptPaid + releasedCents / 100), undefined, lang)}
                 </span>
               </div>
             </div>
@@ -1971,195 +3029,112 @@ export default function InvoiceForm() {
         <div className={showInvoiceAuditLog ? "grid grid-cols-1 lg:grid-cols-2 gap-4 items-start" : ""}>
         <details id="invoice-attachments" ref={attachmentsSectionRef} tabIndex={-1} className="group scroll-mt-4 bg-card rounded-2xl border border-border/50 shadow-sm overflow-hidden min-w-0">
           <summary className="cursor-pointer list-none px-4 py-3 bg-slate-500/5 [&::-webkit-details-marker]:hidden">
-          <span className="inline-flex items-center justify-between gap-3 w-full">
-            <span className="inline-flex items-center gap-2">
-              <FileText className="w-4 h-4 text-slate-600" />
-              <span className="text-sm font-bold">
-                {isAR ? "المرفقات" : "Attachments"}
+            <span className="flex items-center justify-between gap-3 w-full" dir={isAR ? "rtl" : "ltr"}>
+              <span className="inline-flex items-center gap-2">
+                <FileText className="w-4 h-4 text-slate-600" />
+                <span className="text-sm font-bold">
+                  {isAR ? "المرفقات" : "Attachments"}
+                </span>
+                <span className="rounded-full border border-border bg-background px-2.5 py-1 text-xs font-semibold text-muted-foreground">
+                  {attachments.length + pendingAttachments.length}
+                </span>
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                {user?.role !== "client" && (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (attachmentsSectionRef.current) attachmentsSectionRef.current.open = true;
+                      setAttachmentLayout(addAttachmentRow(attachmentLayoutRef.current, `row-${crypto.randomUUID()}`, ""), true);
+                    }}
+                    disabled={attachmentBusy || attachmentsLoading}
+                    className="text-xs font-semibold text-primary hover:bg-primary/10 px-2.5 py-1.5 rounded-lg transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {isAR ? "إضافة مرفق" : "Add attachment"}
+                  </button>
+                )}
+                {user?.role !== "client" && (
+                  <button type="button" disabled={!selectedAttachmentRows.length || attachmentBusy || attachmentsLoading}
+                    onClick={event => { event.preventDefault(); event.stopPropagation(); void deleteSelectedAttachmentRows(); }}
+                    className="flex items-center gap-1 text-xs font-semibold text-destructive hover:bg-destructive/10 px-2 py-1.5 rounded-lg disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={isAR ? "حذف السطور المحددة مع جميع مستنداتها" : "Delete selected rows and their documents"}>
+                    <Trash2 className="w-3.5 h-3.5" />{isAR ? "حذف المحدد" : "Delete selected"}{selectedAttachmentRows.length > 0 ? ` (${selectedAttachmentRows.length})` : ""}
+                  </button>
+                )}
+                <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
               </span>
             </span>
-
-            <span className="rounded-full border border-border bg-background px-2.5 py-1 text-xs font-semibold text-muted-foreground">
-              {attachments.length + pendingAttachments.length}
-            </span>
-            <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
-          </span>
           </summary>
 
-          <div className="p-4">
-            {openingAttachmentIds.size > 0 && (
-              <p role="status" aria-live="polite" className="mb-3 flex items-center gap-2 text-sm text-primary">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {isAR ? "جارٍ تجهيز المرفق وجلبه إن لم يكن محليًا، يرجى الانتظار…" : "Opening attachment; fetching if needed. Please wait…"}
-              </p>
-            )}
-            {!attachmentsEnabled && (
-              <p className="mb-3 text-sm text-muted-foreground">
-                {isAR ? "أدخل رقم البيان أولًا لاختيار المرفقات." : "Enter the declaration number first to select attachments."}
-              </p>
-            )}
-            <p className="mb-3 text-xs text-muted-foreground">{isAR ? "تُحفظ المرفقات مع الفاتورة." : "Attachments save with the invoice."}</p>
-            {savedAttachmentContext && pendingAttachments.length > 0 && (
-              <div role="status" className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm">
-                <p>{isAR ? "الفاتورة محفوظة. بقيت مرفقات تحتاج إلى إعادة محاولة؛ لا يلزم إنشاء فاتورة أخرى." : "Invoice saved. Remaining attachments need a retry; no new invoice is needed."}</p>
-                <button type="button" onClick={() => void retryPendingAttachments()} disabled={attachmentBusy || createMut.isPending || updateMut.isPending} className="mt-2 rounded-lg border border-border px-3 py-1.5 font-semibold disabled:opacity-50">{isAR ? "إعادة محاولة المرفقات" : "Retry attachments"}</button>
+          <div className="p-3 space-y-2" dir={isAR ? "rtl" : "ltr"}>
+            {user?.role !== "client" && savedAttachmentContext && attachmentSaveFailed && (pendingAttachments.length > 0 || hasAttachmentNatureEdits || attachmentLayoutDirty) && (
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => void retryPendingAttachments()} disabled={attachmentBusy}
+                  className="h-8 rounded-lg border border-border px-2 text-xs">{isAR ? "إعادة المحاولة" : "Retry"}</button>
               </div>
             )}
-            {pendingAttachments.length > 0 && (
-              <div className="mb-4 space-y-2 rounded-xl border border-border/50 bg-muted/20 p-3">
-                <h4 className="text-sm font-semibold">{isAR ? "بانتظار الحفظ" : "Pending save"} ({pendingAttachments.length})</h4>
-                {pendingAttachments.map((entry) => (
-                  <div key={entry.key} className="flex items-center justify-between gap-3 rounded-lg border border-border/40 bg-card p-2">
-                    <div className="min-w-0 text-xs">
-                      <p className="break-all font-semibold">{entry.fileName}</p>
-                      <p className="text-muted-foreground">{(() => { const category = PRESET_ATTACHMENT_CATEGORIES.find((item) => item.key === entry.category); return category ? (isAR ? category.ar : category.en) : (isAR ? "أخرى" : "Other"); })()} · {(entry.size / 1024).toFixed(0)} KB</p>
-                      {entry.error && <p className="mt-1 break-words text-destructive">{entry.error}</p>}
-                    </div>
-                    <button type="button" disabled={attachmentBusy || createMut.isPending || updateMut.isPending} onClick={() => updatePendingAttachments(pendingAttachmentsRef.current.filter((item) => item.key !== entry.key))} title={isAR ? "إزالة من القائمة" : "Remove from queue"} aria-label={isAR ? "إزالة من القائمة" : "Remove from queue"} className={attachmentDeleteButtonCls}><Trash2 className="h-4 w-4" /></button>
-                  </div>
-                ))}
-              </div>
-            )}
-              <div className="space-y-5">
-                {attachmentsLoading ? (
-                  <p className="text-sm text-muted-foreground">
-                    {isAR ? "جاري تحميل المرفقات..." : "Loading attachments..."}
-                  </p>
-                ) : (
-                  <>
-                    <section className="space-y-2">
-                      <div className="flex flex-nowrap items-center justify-between gap-3">
-                        <h4 className="text-sm font-bold text-foreground">
-                          {isAR ? "مرفقات أساسية" : "Preset Attachment Slots"}
-                        </h4>
-                        <span className="text-xs text-muted-foreground">
-                          {PRESET_ATTACHMENT_CATEGORIES.filter((category) => attachmentsByCategory.has(category.key)).length}
-                          /{PRESET_ATTACHMENT_CATEGORIES.length}
-                        </span>
+            {attachmentsLoading && <p role="status" className="text-xs text-muted-foreground">{isAR ? "جارٍ التحميل…" : "Loading…"}</p>}
+            <ResizableScrollArea storageKey="invoice-attachments" maxHeight={340} minHeight={120} maxDragHeight={1200} className="divide-y divide-border/50">
+              {attachmentRows.map((row, index) => {
+                const nature = getRowNature(row.key, attachmentLayout, attachments, pendingAttachments);
+                const readOnly = user?.role === "client";
+                const disabled = readOnly || attachmentBusy || attachmentsLoading;
+                const checked = selectedAttachmentRows.includes(row.key);
+                return (
+                  <div key={row.key} className="py-2">
+                    <div className="flex items-start gap-2">
+                      <div className="w-16 shrink-0 flex flex-col items-center gap-1 pt-1 text-xs font-semibold text-foreground">
+                        <span>{isAR ? `مرفق ${index + 1}` : `File ${index + 1}`}</span>
+                        {!readOnly && <input type="checkbox" className="h-4 w-4 accent-primary cursor-pointer" checked={checked} disabled={attachmentBusy || attachmentsLoading}
+                          onChange={event => setSelectedAttachmentRows(current => event.target.checked ? [...current, row.key] : current.filter(key => key !== row.key))}
+                          title={isAR ? "تحديد السطر للحذف" : "Select row for deletion"} aria-label={isAR ? `تحديد مرفق ${index + 1}` : `Select row ${index + 1}`} />}
                       </div>
-
-                      <div className="divide-y divide-border/50 rounded-lg border border-border/60">
-                        {[...PRESET_ATTACHMENT_CATEGORIES, { key: "other", ar: "أخرى", en: "Other" }].map((category) => {
-                          const categoryAttachments = attachmentsByCategory.get(category.key) || [];
-                          const uploaded = categoryAttachments.length > 0;
-                          const categoryPendingAttachments = pendingAttachments.filter((entry) =>
-                            (PRESET_ATTACHMENT_CATEGORY_KEYS.has(entry.category as any) ? entry.category : "other") === category.key
-                          );
-                          const pendingCount = categoryPendingAttachments.length;
-                          const selectedAttachment = getSelectedAttachment(category.key);
-
-                          return (
-                            <div key={category.key} className="space-y-3 px-3 py-3">
-                              <div className="flex flex-nowrap items-center justify-between gap-3">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-semibold text-foreground">
-                                    {isAR ? category.ar : category.en}
-                                  </span>
-                                  <span
-                                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                                      pendingCount > 0 ? "border-amber-500/30 bg-amber-500/10 text-amber-600" : uploaded
-                                        ? "border-border bg-muted/30 text-foreground"
-                                        : "border-border bg-muted/40 text-muted-foreground"
-                                    }`}
-                                  >
-                                    {pendingCount > 0 ? (isAR ? `${pendingCount} بانتظار الحفظ` : `${pendingCount} pending save`) : uploaded
-                                      ? attachmentCountLabel(categoryAttachments.length)
-                                      : isAR ? "غير مرفوع" : "Missing"}
-                                  </span>
-                                </div>
-                              </div>
-
-                              <div className="flex shrink-0 flex-nowrap items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleAddAttachmentClick(category.key)}
-                                  disabled={attachmentBusy}
-                                  title={isAR ? "اختيار ملف" : "Select file"}
-                                  aria-label={isAR ? "اختيار ملف" : "Select file"}
-                                  className={attachmentButtonCls}
-                                >
-                                  <Upload className="w-4 h-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => selectedAttachment && void handleOpenAttachment(selectedAttachment)}
-                                  disabled={!selectedAttachment || openingAttachmentIds.has(selectedAttachment.id)}
-                                  aria-busy={selectedAttachment ? openingAttachmentIds.has(selectedAttachment.id) : false}
-                                  title={isAR ? "فتح" : "Open"}
-                                  aria-label={isAR ? "فتح" : "Open"}
-                                  className={attachmentButtonCls}
-                                >
-                                  {selectedAttachment && openingAttachmentIds.has(selectedAttachment.id) ? (
-                                    <>
-                                      <Loader2 className="w-4 h-4 animate-spin" />
-                                      <span role="status" className="text-xs">{isAR ? "جارٍ الفتح…" : "Opening…"}</span>
-                                    </>
-                                  ) : <ExternalLink className="w-4 h-4" />}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => selectedAttachment && void handleDeleteAttachment(selectedAttachment.id)}
-                                  disabled={attachmentBusy || !selectedAttachment || openingAttachmentIds.has(selectedAttachment.id)}
-                                  title={isAR ? "حذف" : "Delete"}
-                                  aria-label={isAR ? "حذف" : "Delete"}
-                                  className={attachmentDeleteButtonCls}
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </div>
-                              </div>
-
-                              {categoryPendingAttachments.length > 0 && (
-                                <div className="space-y-2">
-                                  {categoryPendingAttachments.map((entry) => (
-                                    <div key={entry.key} className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2">
-                                      <div className="min-w-0 flex-1">
-                                        <p className="truncate text-sm text-foreground" title={entry.fileName}>{entry.fileName}</p>
-                                        <p className="text-xs text-amber-600">{isAR ? "بانتظار الحفظ" : "Pending save"}</p>
-                                        {entry.error && <p className="mt-1 break-words text-xs text-destructive">{entry.error}</p>}
-                                      </div>
-                                      <button type="button" disabled={attachmentBusy || createMut.isPending || updateMut.isPending} onClick={() => updatePendingAttachments(pendingAttachmentsRef.current.filter((item) => item.key !== entry.key))} title={isAR ? "إزالة من القائمة" : "Remove from queue"} aria-label={isAR ? "إزالة من القائمة" : "Remove from queue"} className={attachmentDeleteButtonCls}><Trash2 className="h-4 w-4" /></button>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                              {categoryAttachments.length > 0 && (
-                                <div className="space-y-2">
-                                  {categoryAttachments.map((attachment) => (
-                                    <div
-                                      key={attachment.id}
-                                      className="flex flex-nowrap items-center justify-between gap-3 rounded-lg bg-muted/20 px-3 py-2"
-                                    >
-                                      <input
-                                        type="radio"
-                                        name={`attachment-${category.key}`}
-                                        checked={selectedAttachmentIds[category.key] === attachment.id}
-                                        onChange={() =>
-                                          setSelectedAttachmentIds((current) => ({
-                                            ...current,
-                                            [category.key]: attachment.id,
-                                          }))
-                                        }
-                                        className="h-4 w-4 shrink-0 accent-primary"
-                                      />
-                                      <div className="min-w-0 flex-1 truncate text-sm text-foreground">
-                                        {attachment.fileName}
-                                      </div>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
+                      <div className="min-w-0 flex-1" onBlur={(event) => {
+                        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) rememberSuggestion(ATTACHMENT_NATURE_SUGGESTIONS_KEY, nature);
+                      }}>
+                        <fieldset disabled={disabled} className="min-w-0 border-0 p-0 m-0">
+                          <SuggestionInput storageKey={ATTACHMENT_NATURE_SUGGESTIONS_KEY} value={nature}
+                            onChange={(value) => updateAttachmentNature(row.key, value)}
+                            placeholder={isAR ? "طبيعة المرفق" : "Attachment nature"} dir={isAR ? "rtl" : "ltr"}
+                            className="h-8 w-full rounded-lg border border-border bg-background px-2 text-xs text-foreground" resizable />
+                        </fieldset>
+                        <div className="space-y-1 mt-1">
+                          {row.files.map(file => {
+                            const opening = openingAttachmentIds.has(file.id);
+                            return <div key={attachmentFileKey(file)} className="flex items-center gap-1.5 rounded-md bg-muted/20 px-1.5 py-1 text-xs">
+                              <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                              <span className="min-w-0 flex-1 truncate text-muted-foreground" dir="auto" title={file.fileName}>{file.fileName}</span>
+                              <button type="button" onClick={() => void handleOpenAttachment(file)} disabled={opening} aria-busy={opening} title={isAR ? "فتح المستند" : "Open document"}
+                                aria-label={isAR ? `فتح ${file.fileName}` : `Open ${file.fileName}`} className={attachmentButtonCls}>
+                                {opening ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
+                              </button>
+                              {!readOnly && <button type="button" onClick={() => void handleDeleteAttachment(file.id)} disabled={disabled || opening}
+                                title={isAR ? "حذف المستند فقط" : "Delete document only"} aria-label={isAR ? `حذف ${file.fileName}` : `Delete ${file.fileName}`} className={attachmentDeleteButtonCls}><Trash2 className="h-4 w-4" /></button>}
+                            </div>;
+                          })}
+                          {row.pendingFiles.map(file => <div key={file.key}>
+                            <div className="flex items-center gap-1.5 rounded-md bg-muted/20 px-1.5 py-1 text-xs">
+                              <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                              <span className="min-w-0 flex-1 truncate text-muted-foreground" dir="auto" title={file.fileName}>{file.fileName}</span>
+                              <button type="button" onClick={() => void openPendingAttachment(file)} title={isAR ? "فتح المستند المختار" : "Open selected document"} className={attachmentButtonCls}><ExternalLink className="h-4 w-4" /></button>
+                              {!readOnly && <button type="button" onClick={() => deletePendingAttachment(file)} disabled={disabled}
+                                title={isAR ? "حذف المستند فقط" : "Delete document only"} aria-label={isAR ? `حذف ${file.fileName}` : `Delete ${file.fileName}`} className={attachmentDeleteButtonCls}><Trash2 className="h-4 w-4" /></button>}
                             </div>
-                          );
-                        })}
+                            {file.error && <p role="alert" className="mt-1 text-xs text-destructive">{file.error}</p>}
+                          </div>)}
+                        </div>
                       </div>
-                    </section>
+                      {!readOnly && <button type="button" onClick={() => void handleAddAttachmentClick(nature, row.key)} disabled={disabled}
+                        title={isAR ? "إضافة مستند أو عدة مستندات" : "Add one or more documents"} aria-label={isAR ? `إضافة مستندات إلى مرفق ${index + 1}` : `Add documents to row ${index + 1}`} className={attachmentButtonCls}><Upload className="h-4 w-4" /></button>}
+                    </div>
+                  </div>
+                );
+              })}
+            </ResizableScrollArea>
 
-
-                  </>
-                )}
-              </div>
           </div>
         </details>
 
@@ -2244,7 +3219,7 @@ export default function InvoiceForm() {
 
             <button
               type="submit"
-              disabled={createMut.isPending || updateMut.isPending || attachmentBusy}
+              disabled={createMut.isPending || updateMut.isPending || attachmentBusy || attachmentsLoading}
               className="px-5 py-2 bg-primary text-primary-foreground text-sm font-semibold rounded-xl shadow-lg shadow-primary/20 hover:-translate-y-0.5 transition-all flex items-center gap-1.5 disabled:opacity-60"
             >
               <Save className="w-4 h-4" />

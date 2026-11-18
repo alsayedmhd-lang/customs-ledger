@@ -1,3 +1,4 @@
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useEffect, useState } from "react";
 import { useAuth, type UserPermissions } from "@/lib/auth-context";
@@ -106,6 +107,7 @@ const PERM_GROUPS: { label_ar: string; label_en: string; icon: React.ElementType
       { key: "canViewStatements", label_ar: "كشوفات الحساب", label_en: "Account Statements" },
       { key: "canViewAccounting", label_ar: "صفحة الحسابات", label_en: "Accounting Page" },
       { key: "canCustomizePrintContact", label_ar: "تخصيص بيانات الاتصال في الطباعة", label_en: "Customize Print Contact Info" },
+      { key: "canTogglePrintBranding", label_ar: "التحكم في ظهور الشعار والخلفية في الطباعة", label_en: "Toggle logo and watermark in print preview" },
     ],
   },
 ];
@@ -370,6 +372,7 @@ export default function UsersPage() {
         <table className="w-full text-sm">
           <thead className="bg-muted/50 border-b border-border/50 sticky top-0 z-10">
             <tr>
+              <RowNumberHead />
               <th className="text-start px-5 py-3 font-semibold text-muted-foreground">{isAR ? "المستخدم" : "User"}</th>
               <th className="text-start px-5 py-3 font-semibold text-muted-foreground">{isAR ? "اسم المستخدم" : "Username"}</th>
               <th className="text-start px-5 py-3 font-semibold text-muted-foreground">{isAR ? "الدور" : "Role"}</th>
@@ -379,11 +382,12 @@ export default function UsersPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-border/30">
-            {users.map(u => {
+            {users.map((u, rowIndex) => {
               const perms = u.permissions ?? DEFAULT_PERMS;
               const permCount = u.role === "admin" ? PERM_GROUPS.reduce((n, group) => n + group.items.length, 0) : Object.values(perms).filter(Boolean).length;
               return (
                 <tr key={u.id} className="hover:bg-muted/20 transition-colors">
+                  <RowNumberCell value={rowIndex + 1} />
                   <td className="px-5 py-4 font-semibold">{(isAR ? u.displayNameAr : u.displayNameEn) || u.displayName}</td>
                   <td className="px-5 py-4">
                     <span className="font-mono text-muted-foreground">{u.username}</span>
@@ -497,7 +501,7 @@ export default function UsersPage() {
               );
             })}
             {users.length === 0 && (
-              <tr><td colSpan={6} className="px-5 py-12 text-center text-muted-foreground">{isAR ? "لا يوجد مستخدمون" : "No users found"}</td></tr>
+              <tr><td colSpan={7} className="px-5 py-12 text-center text-muted-foreground">{isAR ? "لا يوجد مستخدمون" : "No users found"}</td></tr>
             )}
           </tbody>
         </table>
@@ -812,14 +816,14 @@ export default function UsersPage() {
             <div className="flex items-center gap-2 text-xs">
               <button
                 type="button"
-                onClick={() => setPermForm({ canEditInvoices: true, canDeleteInvoices: true, canEditReceipts: true, canDeleteReceipts: true, canEditClients: true, canDeleteClients: true, canManageTemplates: true, canViewStatements: true, canViewAccounting: true, canCustomizePrintContact: true, canRunOnlineSync: true, canRunInternalSync: true })}
+                onClick={() => setPermForm({ canEditInvoices: true, canDeleteInvoices: true, canEditReceipts: true, canDeleteReceipts: true, canEditClients: true, canDeleteClients: true, canManageTemplates: true, canViewStatements: true, canViewAccounting: true, canCustomizePrintContact: true, canTogglePrintBranding: true, canRunOnlineSync: true, canRunInternalSync: true })}
                 className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors font-medium"
               >
                 {isAR ? "تفعيل الكل" : "Enable All"}
               </button>
               <button
                 type="button"
-                onClick={() => setPermForm({ canEditInvoices: false, canDeleteInvoices: false, canEditReceipts: false, canDeleteReceipts: false, canEditClients: false, canDeleteClients: false, canManageTemplates: false, canViewStatements: false, canViewAccounting: false, canCustomizePrintContact: false, canRunOnlineSync: false, canRunInternalSync: false })}
+                onClick={() => setPermForm({ canEditInvoices: false, canDeleteInvoices: false, canEditReceipts: false, canDeleteReceipts: false, canEditClients: false, canDeleteClients: false, canManageTemplates: false, canViewStatements: false, canViewAccounting: false, canCustomizePrintContact: false, canTogglePrintBranding: false, canRunOnlineSync: false, canRunInternalSync: false })}
                 className="px-3 py-1.5 rounded-lg bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition-colors font-medium"
               >
                 {isAR ? "تعطيل الكل" : "Disable All"}

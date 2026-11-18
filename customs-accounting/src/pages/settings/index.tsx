@@ -448,6 +448,7 @@ function SettingsPrintPreviews({
           >
             <PrintWatermark kind="statement" override={override} />
             <StatementPrintHeader
+              logoOffsetField="summaryLogoOffset"
               statementRef="CL-SUMMARY-2026"
               dateText={today}
               titleAr={settings.customerLedgerTitleAr}
@@ -1307,7 +1308,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       setSaving(true);
       try {
         const token = sessionStorage.getItem("auth_token");
-        const { id, updatedAt, createdAt, ...rawPayload } = form as any;
+        const { id, updatedAt, createdAt, logoHeight: _logoBaseline, ...rawPayload } = form as any;
 
         const payload = {
           ...rawPayload,
@@ -1326,7 +1327,6 @@ const decryptBackupData = async (backupFile: any, password: string) => {
           taxNumber: rawPayload.taxNumber ?? "",
           footerText: rawPayload.footerText ?? "",
           logoSize: Number(rawPayload.logoSize ?? 80),
-          logoHeight: Number(rawPayload.logoHeight ?? 0),
           invoiceCashTitleAr: rawPayload.invoiceCashTitleAr ?? "",
           invoiceCashTitleEn: rawPayload.invoiceCashTitleEn ?? "",
           invoiceCreditTitleAr: rawPayload.invoiceCreditTitleAr ?? "",
@@ -1354,8 +1354,8 @@ const decryptBackupData = async (backupFile: any, password: string) => {
             nameEn: settings.nameEn ?? "",
             logoBase64: settings.logoBase64 ?? null,
             logoSize: Number(settings.logoSize ?? 80),
-            logoHeight: Number((settings as CompanySettings & { logoHeight?: number }).logoHeight ?? 0),
             stampBase64: settings.stampBase64 ?? null,
+            invoiceStampSize: settings.invoiceStampSize ?? 150,
             watermarkBase64: settings.watermarkBase64 ?? null,
           });
         }
@@ -2815,20 +2815,21 @@ const decryptBackupData = async (backupFile: any, password: string) => {
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-[13px]"
                   />
                 </div>
-                                <div className="space-y-2">
-                  <label className="text-xs font-medium text-muted-foreground">
-                    {isAR ? "موضع الشعار (أعلى / أسفل)" : "Logo Position (Up / Down)"}
-                  </label>
-                  <input
-                    type="number"
-                    min="-50"
-                    max="50"
-                    value={form.logoHeight ?? 0}
-                    onChange={(e) =>
-                      setForm((p) => ({ ...p, logoHeight: Number(e.target.value) }))
-                    }
-                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-[13px]"
-                  />
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {([
+                    ["invoiceLogoOffset", "الفاتورة", "Invoice"],
+                    ["receiptLogoOffset", "سند القبض", "Receipt"],
+                    ["statementLogoOffset", "كشف الحساب", "Statement"],
+                    ["summaryLogoOffset", "الملخص المالي", "Financial summary"],
+                  ] as const).map(([field, ar, en]) => (
+                    <label key={field} className="space-y-1 text-xs font-medium text-muted-foreground">
+                      <span>{isAR ? `موضع الشعار · ${ar}` : `Logo position · ${en}`}</span>
+                      <input type="number" min="-200" max="200" step="1"
+                        value={form[field] ?? 0}
+                        onChange={(e) => setForm(p => ({ ...p, [field]: Number(e.target.value) }))}
+                        className="w-full rounded-lg border border-border bg-background px-3 py-2 text-[13px]" />
+                    </label>
+                  ))}
                 </div>
 
               </div>}
@@ -2850,6 +2851,12 @@ const decryptBackupData = async (backupFile: any, password: string) => {
                   <p className="text-xs text-muted-foreground text-center">{isAR ? "PNG شفاف · أقصى 2 MB" : "Transparent PNG · Max 2 MB"}</p>
                 </div>
                 <input ref={stampRef} type="file" accept="image/*" className="hidden" onChange={e => handleImageUpload(e, "stampBase64", setStampPreview)} />
+                <label className="block text-xs font-medium text-muted-foreground">
+                  {isAR ? "حجم الختم في الطباعة" : "Print stamp size"}
+                  <input type="number" min="40" max="200" value={form.invoiceStampSize ?? 150}
+                    onChange={(e) => setForm((p) => ({ ...p, invoiceStampSize: Number(e.target.value) }))}
+                    className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2" />
+                </label>
               </div>}
 
                 {/* Accountant Signature */}

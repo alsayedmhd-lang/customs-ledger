@@ -224,9 +224,9 @@ router.patch("/users/:id", requireUsersManagementAccess, async (req, res) => {
   };
 
   if (permissions) {
-    for (const key of ["canRunOnlineSync", "canRunInternalSync"] as const) {
+    for (const key of ["canRunOnlineSync", "canRunInternalSync", "canTogglePrintBranding"] as const) {
       if (permissions[key] !== undefined && typeof permissions[key] !== "boolean") {
-        return res.status(400).json({ message: "Sync permissions must be boolean values" });
+        return res.status(400).json({ message: "Permission values must be boolean" });
       }
     }
   }

@@ -1,3 +1,4 @@
+import { hasManagedAdvanceAllocation, readReceiptAllocations } from "./advance-payment-sqlite";
 import { refreshAndQueueInvoicePaymentStatus } from "./invoice-payment-state";
 import { randomUUID } from "node:crypto";
 import { sqlite } from "@workspace/db";
@@ -22,6 +23,8 @@ function ensureState() {
     ON ledger_document_deletion_state(entity_type, document_number);`);
   ensuredDatabases.add(sqlite);
 }
+export { ensureState as ensureDocumentDeletionState };
+
 function state(kind: Kind, id: number) {
   return sqlite!.prepare("SELECT * FROM ledger_document_deletion_state WHERE entity_type=? AND entity_id=?").get(kind, id) as any;
 }
@@ -45,6 +48,9 @@ function linkedInvoice(kind: Kind, document: any) {
 // Record the local change and queue its complete identity in the same SQLite transaction.
 export function changeDocumentDeletion(kind: Kind, id: number, restore = false, userId: unknown = null) {
   ensureState();
+  if (!restore && kind === "invoice" && hasManagedAdvanceAllocation(sqlite!, kind, id)) {
+    throw new Error("ADVANCE_ALLOCATION_REVERSAL_REQUIRED");
+  }
   return sqlite!.transaction(() => {
     const before = snapshot(kind, id);
     if (!before || (restore && before.deleted_at == null)) return false;
@@ -64,8 +70,11 @@ export function changeDocumentDeletion(kind: Kind, id: number, restore = false, 
     if (sqlite!.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customer_ledger'").get()) {
       sqlite!.prepare(kind === "invoice" ? "DELETE FROM customer_ledger WHERE invoice_id=?" : "DELETE FROM customer_ledger WHERE receipt_id=?").run(id);
     }
-    if (kind === "receipt" && before.invoice_id != null) {
-      refreshAndQueueInvoicePaymentStatus(Number(before.invoice_id));
+    if (kind === "receipt") {
+      if (before.invoice_id != null) refreshAndQueueInvoicePaymentStatus(Number(before.invoice_id));
+      for (const allocation of readReceiptAllocations(sqlite!, id)) {
+        refreshAndQueueInvoicePaymentStatus(allocation.invoiceId);
+      }
     }
     const document = snapshot(kind, id);
     const change: Change = { kind, operation: restore ? "restore" : "delete", document,
@@ -178,6 +187,13 @@ export function acceptOnlineDocumentDeletion(kind: Kind, id: number, deletedAt: 
     if (sqlite!.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customer_ledger'").get()) {
       sqlite!.prepare(kind === "invoice" ? "DELETE FROM customer_ledger WHERE invoice_id=?" : "DELETE FROM customer_ledger WHERE receipt_id=?").run(id);
     }
+    if (kind === "receipt") {
+      // Refresh the direct invoice on an Online receipt deletion too.
+      if (before.invoice_id != null) refreshAndQueueInvoicePaymentStatus(Number(before.invoice_id));
+      for (const allocation of readReceiptAllocations(sqlite!, id)) {
+        refreshAndQueueInvoicePaymentStatus(allocation.invoiceId);
+      }
+    }
     remember({ kind, operation: "delete", document, invoice: linkedInvoice(kind, document), changedAt: timestamp, changeId: randomUUID(), userId: null }, null);
   })();
 }
@@ -192,7 +208,7 @@ async function onlineInvoice(client: any, invoice: any) {
   return result.rows[0] || null;
 }
 
-export async function pushDocumentDeletion(client: any, change: Change, resolveClientId: (client: any, id: number) => Promise<number>) {
+export async function pushDocumentDeletion(client: any, change: Change, resolveClientId: (client: any, id: number) => Promise<number>, linkedReceiptId: number | null = null) {
   const { kind, document } = change;
   if (!["invoice", "receipt"].includes(kind) || !["delete", "restore"].includes(change.operation) || !document?.[numberFor(kind)]) throw new Error("Invalid deletion identity");
   await client.query("BEGIN");
@@ -220,7 +236,8 @@ export async function pushDocumentDeletion(client: any, change: Change, resolveC
           if (!invoice) throw new Error("Linked Online invoice not found for receipt deletion");
           invoiceId = Number(invoice.id);
         }
-        const result = await client.query(`SELECT id,invoice_id,deleted_at FROM receipts WHERE receipt_number=$1
+        const linked = linkedReceiptId ? await client.query("SELECT id,invoice_id,deleted_at FROM receipts WHERE id=$1 AND client_id=$2 AND COALESCE(to_jsonb(receipts)->>'created_source','desktop')<>'web' FOR UPDATE",[linkedReceiptId,clientId]) : null;
+        const result = linked?.rows?.length ? linked : await client.query(`SELECT id,invoice_id,deleted_at FROM receipts WHERE receipt_number=$1
           AND client_id=$2 AND invoice_id IS NOT DISTINCT FROM $3 AND amount=$4
           AND COALESCE(to_jsonb(receipts)->>'created_source','desktop')<>'web' LIMIT 2 FOR UPDATE`,
           [document.receipt_number, clientId, invoiceId, Number(document.amount)]);
@@ -268,6 +285,37 @@ export async function pushDocumentDeletion(client: any, change: Change, resolveC
         >=CASE WHEN COALESCE(subtotal,0)+COALESCE(tax_amount,0)>0 THEN COALESCE(subtotal,0)+COALESCE(tax_amount,0) ELSE COALESCE(total,0)+COALESCE(advance_payment,0) END
         THEN 'paid' ELSE 'issued' END,updated_at=clock_timestamp()
         WHERE id=$1 AND deleted_at IS NULL AND status IN ('issued','paid')`, [Number(row.invoice_id)]);
+    }
+    if (kind === "receipt" && change.operation === "delete") {
+      const table = await client.query("SELECT to_regclass('public.ledger_advance_receipt_distributions') AS name");
+      if (table.rows[0]?.name) {
+        const distribution = await client.query("SELECT 1 FROM ledger_advance_receipt_distributions WHERE receipt_id=$1", [Number(row.id)]);
+        if (distribution.rows.length) {
+          await client.query("DELETE FROM customer_ledger WHERE receipt_id=$1 AND entry_type='receipt'", [Number(row.id)]);
+          await client.query(`
+            WITH affected AS (
+              SELECT (line->>'invoiceId')::integer AS id
+              FROM ledger_advance_receipt_distributions d
+              CROSS JOIN LATERAL jsonb_array_elements(d.allocations) AS line
+              WHERE d.receipt_id=$1
+            ), allocated AS (
+              SELECT (line->>'invoiceId')::integer AS id, SUM((line->>'amountCents')::numeric) / 100 AS amount
+              FROM ledger_advance_receipt_distributions d
+              JOIN receipts r ON r.id=d.receipt_id AND r.status='issued' AND r.deleted_at IS NULL
+              CROSS JOIN LATERAL jsonb_array_elements(d.allocations) AS line
+              WHERE (line->>'invoiceId')::integer IN (SELECT id FROM affected)
+              GROUP BY (line->>'invoiceId')::integer
+            )
+            UPDATE invoices i SET status=CASE WHEN COALESCE(i.advance_payment,0)+
+              COALESCE((SELECT SUM(r.amount) FROM receipts r WHERE r.invoice_id=i.id AND r.status='issued' AND r.deleted_at IS NULL),0)+
+              COALESCE((SELECT amount FROM allocated WHERE id=i.id),0) >=
+              CASE WHEN COALESCE(i.subtotal,0)+COALESCE(i.tax_amount,0)>0 THEN COALESCE(i.subtotal,0)+COALESCE(i.tax_amount,0)
+                ELSE COALESCE(i.total,0)+COALESCE(i.advance_payment,0) END
+              THEN 'paid' ELSE 'issued' END, updated_at=clock_timestamp()
+            WHERE i.id IN (SELECT id FROM affected) AND i.deleted_at IS NULL AND i.status IN ('issued','paid')
+          `, [Number(row.id)]);
+        }
+      }
     }
     await client.query(`INSERT INTO ledger_document_sync_changes(entity_type,entity_id,operation,change_id)
       VALUES($1,$2,$3,$4) ON CONFLICT(entity_type,entity_id) DO UPDATE SET operation=excluded.operation,

@@ -4,7 +4,23 @@ import { useAuth } from "@/lib/auth-context";
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:3000").replace(/\/$/, "") + "/api";
 const LS_KEY = "company_settings";
 
+export type PrintLogoOffsetField = "invoiceLogoOffset" | "receiptLogoOffset" | "statementLogoOffset" | "summaryLogoOffset";
+
+export type PrintTemplate = "invoice" | "receipt" | "statement" | "summary";
+export type PrintSizeOffsetField = `${PrintTemplate}${"Logo" | "Stamp"}SizeOffset`;
+
+export async function savePrintLogoAdjustment<K extends "logoHeight" | "logoSize" | "invoiceStampSize" | PrintLogoOffsetField | PrintSizeOffsetField>(field: K, value: number, token: string) {
+  const response = await fetch(`${API_BASE}/company-settings/logo-position`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ [field]: value }),
+  });
+  if (!response.ok) throw new Error("Failed to save logo adjustment");
+  return (await response.json()) as Record<K, number>;
+}
+
 export interface CompanySettings {
+  managerSettingsAccess?: unknown;
   id?: number;
   nameAr: string;
   nameEn: string;
@@ -22,6 +38,19 @@ export interface CompanySettings {
   logoBase64: string | null;
   logoSize?: number;
   logoHeight?: number;
+  invoiceLogoSizeOffset?: number | null;
+  invoiceStampSizeOffset?: number | null;
+  receiptLogoSizeOffset?: number | null;
+  receiptStampSizeOffset?: number | null;
+  statementLogoSizeOffset?: number | null;
+  statementStampSizeOffset?: number | null;
+  summaryLogoSizeOffset?: number | null;
+  summaryStampSizeOffset?: number | null;
+  invoiceLogoOffset?: number | null;
+  receiptLogoOffset?: number | null;
+  statementLogoOffset?: number | null;
+  summaryLogoOffset?: number | null;
+  invoiceStampSize?: number;
   stampBase64: string | null;
   watermarkBase64: string | null;
   showWatermark: boolean;

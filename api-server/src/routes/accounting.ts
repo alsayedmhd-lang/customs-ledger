@@ -1,6 +1,8 @@
+import { readReceiptAllocations } from "../utils/advance-payment-sqlite";
+import { getInvoiceStatusFilter } from "../utils/invoice-status-filter";
 import { getLocalDb } from "../utils/local-db";
   import { Router, type IRouter } from "express";
-  import { invoicesTable, receiptsTable, invoiceAccountingTable, clientsTable } from "@workspace/db";
+  import { invoicesTable, receiptsTable, invoiceAccountingTable, clientsTable, sqlite } from "@workspace/db";
   import { and, desc, eq, inArray, isNull } from "drizzle-orm";
   import { requireAuth } from "../middleware/auth";
 
@@ -31,6 +33,8 @@ import { getLocalDb } from "../utils/local-db";
     descriptionEn: string;
     referenceType: "invoice" | "receipt";
     referenceNumber: string;
+    shipmentRef?: string | null;
+    billOfLading?: string | null;
     debit: number;
     credit: number;
     balanceImpact: number;
@@ -147,7 +151,10 @@ import { getLocalDb } from "../utils/local-db";
         return res.status(404).json({ error: "Client not found" });
       }
 
-      const invoiceRows = clientScope
+      const invoiceStatus = getInvoiceStatusFilter(req.query.invoiceStatus);
+      const allInvoiceStatuses = req.query.invoiceStatus === "all";
+      const hasStatusFilter = Boolean(invoiceStatus || allInvoiceStatuses);
+      const invoiceRows = clientScope && !hasStatusFilter
         ? await getLocalDb()
             .select()
             .from(invoicesTable)
@@ -159,7 +166,9 @@ import { getLocalDb } from "../utils/local-db";
               and(
                 clientId > 0 ? eq(invoicesTable.clientId, clientId) : undefined,
                 isNull(invoicesTable.deletedAt),
-                inArray(invoicesTable.status, ["issued", "paid"])
+                invoiceStatus
+                  ? eq(invoicesTable.status, invoiceStatus)
+                  : allInvoiceStatuses ? undefined : inArray(invoicesTable.status, ["issued", "paid"]),
               )
             );
 
@@ -191,6 +200,8 @@ import { getLocalDb } from "../utils/local-db";
           descriptionEn: `Invoice ${inv.invoiceNumber}`,
           referenceType: "invoice",
           referenceNumber: inv.invoiceNumber,
+          shipmentRef: inv.shipmentRef,
+          billOfLading: inv.billOfLading,
           debit: invoiceTotal,
           credit: 0,
           balanceImpact: invoiceTotal,
@@ -210,6 +221,8 @@ import { getLocalDb } from "../utils/local-db";
             referenceType: "invoice",
             referenceNumber: inv.invoiceNumber,
             debit: 0,
+            shipmentRef: inv.shipmentRef,
+            billOfLading: inv.billOfLading,
             credit: advance,
             balanceImpact: -advance,
             createdBy: inv.createdBy ?? null,
@@ -217,8 +230,14 @@ import { getLocalDb } from "../utils/local-db";
         }
       }
 
+      const invoiceIds = new Set(invoiceRows.map((invoice) => invoice.id));
       for (const rec of receiptRows) {
-        const amount = Number(rec.amount || 0);
+        if (hasStatusFilter && rec.invoiceId != null && !invoiceIds.has(rec.invoiceId)) continue;
+        const allocations = sqlite && rec.invoiceId == null ? readReceiptAllocations(sqlite, rec.id) : [];
+        const amount = invoiceStatus && rec.invoiceId == null
+          ? allocations.reduce((sum, allocation) => invoiceIds.has(allocation.invoiceId) ? sum + allocation.amount : sum, 0)
+          : Number(rec.amount || 0);
+        if (invoiceStatus && rec.invoiceId == null && amount === 0) continue;
 
         allRows.push({
           id: `receipt-${rec.id}`,
@@ -332,7 +351,7 @@ import { getLocalDb } from "../utils/local-db";
           );
 
       const [invoice] = await getLocalDb()
-        .select({ id: invoicesTable.id })
+        .select({ id: invoicesTable.id, status: invoicesTable.status })
         .from(invoicesTable)
         .where(invoiceWhere)
         .limit(1);
@@ -413,6 +432,7 @@ import { getLocalDb } from "../utils/local-db";
           id: invoicesTable.id,
           invoiceId: invoicesTable.id,
           invoiceNumber: invoicesTable.invoiceNumber,
+          status: invoicesTable.status,
           clientName: clientsTable.name,
           issueDate: invoicesTable.issueDate,
           subtotal: invoicesTable.subtotal,
@@ -438,6 +458,7 @@ import { getLocalDb } from "../utils/local-db";
           id: row.id,
           invoiceId: row.invoiceId,
           invoiceNumber: row.invoiceNumber,
+          status: row.status,
           clientName: row.clientName,
           issueDate: row.issueDate,
           subtotal: Number(row.subtotal ?? 0),

@@ -43,7 +43,8 @@ let updateInstallType = null;
 const printPreviewWindows = new Set();
 const printPreviewWebContentsIds = new Set();
 const printPreviewJobs = new Map();
-const PRINT_PREVIEW_IDLE_MS = 30_000;
+const PRINT_PREVIEW_IDLE_MS = 5_000;
+const PRINT_PREVIEW_UNUSED_MS = 10_000;
 const MIN_ZOOM_FACTOR = 0.5;
 const MAX_ZOOM_FACTOR = 3;
 const ZOOM_STEP = 0.1;
@@ -149,12 +150,28 @@ function adjustAppZoom(direction) {
   setAppZoomFactor(currentZoomFactor + delta);
 }
 
+function setPreviewDocumentZoom(printWindow, factor) {
+  const zoom = Number(clampZoomFactor(factor).toFixed(2));
+  printWindow.previewDocumentZoom = zoom;
+  void printWindow.webContents.executeJavaScript(
+    `document.documentElement.style.setProperty("--ledger-preview-document-zoom", "${zoom}");`
+  ).catch(() => {
+    // The preview can close or navigate before the update arrives.
+  });
+}
+
 function adjustPrintPreviewZoom(webContents, direction) {
   if (!webContents || webContents.isDestroyed()) return;
   if (direction !== "in" && direction !== "out") return;
 
-  const currentZoomFactor = webContents.getZoomFactor();
   const delta = direction === "in" ? ZOOM_STEP : -ZOOM_STEP;
+  const printWindow = BrowserWindow.fromWebContents(webContents);
+  if (printWindow?.usesPrintPreviewToolbar) {
+    setPreviewDocumentZoom(printWindow, printWindow.previewDocumentZoom + delta);
+    return;
+  }
+
+  const currentZoomFactor = webContents.getZoomFactor();
   const nextZoomFactor = Number(clampZoomFactor(currentZoomFactor + delta).toFixed(2));
   webContents.setZoomFactor(nextZoomFactor);
 }
@@ -168,6 +185,10 @@ function adjustPrintPreviewWindowZoom(printWindow, direction) {
 function resetPrintPreviewWindowZoom(printWindow) {
   if (!printWindow || printWindow.isDestroyed()) return;
 
+  if (printWindow.usesPrintPreviewToolbar) {
+    setPreviewDocumentZoom(printWindow, 1);
+    return;
+  }
   printWindow.webContents.setZoomFactor(1);
 }
 
@@ -199,12 +220,14 @@ function cancelPrintPreviewIdleClose(printWindow) {
 
 function schedulePrintPreviewIdleClose(printWindow) {
   const state = printPreviewJobs.get(printWindow);
-  if (!state || !state.hasPrinted || state.pending > 0 || state.closeRequested || printWindow.isDestroyed()) return;
+  if (!state || printWindow.isDestroyed()) return;
   cancelPrintPreviewIdleClose(printWindow);
+  if (state.pending > 0 || state.closeRequested || printWindow.isFocused()) return;
   state.timer = setTimeout(() => {
     state.timer = null;
-    if (!printWindow.isDestroyed() && state.pending === 0) printWindow.close();
-  }, PRINT_PREVIEW_IDLE_MS);
+    if (!printWindow.isDestroyed() && !printWindow.isFocused() &&
+        state.pending === 0 && !state.printDialog && !state.saveDialog) printWindow.close();
+  }, PRINT_PREVIEW_UNUSED_MS);
 }
 
 function focusMainWindowAfterPrinting() {
@@ -226,6 +249,7 @@ function finishPrintPreviewJob(printWindow) {
 }
 
 function keepPrintPreviewOpenUntilFinished(printWindow) {
+  getPrintPreviewJob(printWindow);
   printWindow.on("close", (event) => {
     const state = printPreviewJobs.get(printWindow);
     if (!state || state.pending === 0 || app.isQuittingForPrint) return;
@@ -235,6 +259,7 @@ function keepPrintPreviewOpenUntilFinished(printWindow) {
     if (!state.printDialog && !state.saveDialog) printWindow.hide();
   });
   printWindow.on("focus", () => cancelPrintPreviewIdleClose(printWindow));
+  printWindow.webContents.on("before-input-event", () => schedulePrintPreviewIdleClose(printWindow));
   printWindow.on("blur", () => schedulePrintPreviewIdleClose(printWindow));
   printWindow.on("closed", () => {
     cancelPrintPreviewIdleClose(printWindow);
@@ -429,7 +454,130 @@ function appendBackendLog(message) {
   }
 }
 
-function startBackend({ apiPath, serverFile, appDataDbPath }) {
+// LEDGER_BACKEND_RECOVERY_V1
+function createLedgerBackendSupervisor({ launch, probe, log, setTimer = setTimeout,
+  clearTimer = clearTimeout, clock = Date.now }) {
+  let child = null, stopping = false, timer = null, checking = false;
+  let failures = 0, startedAt = 0, lastHealth = null;
+  function schedule(delay, reason) {
+    if (stopping || timer) return;
+    timer = setTimer(() => { timer = null; void check(reason); }, delay);
+    timer?.unref?.();
+  }
+  function failedProcess(proc, reason) {
+    if (child !== proc || stopping) return;
+    child = null;
+    if (clock() - startedAt > 60000) failures = 0;
+    failures++;
+    const delay = Math.min(60000, 2000 * 2 ** Math.min(failures - 1, 5));
+    log(`[BACKEND_RECOVERY] ${reason}; restart in ${delay}ms`);
+    if (timer) clearTimer(timer);
+    timer = null;
+    schedule(delay, 'process-exit');
+  }
+  function launchOne() {
+    if (stopping || child) return;
+    startedAt = clock();
+    try {
+      const proc = launch();
+      child = proc;
+      log(`[BACKEND_RECOVERY] started pid=${proc.pid || 'pending'}`);
+      proc.once('exit', (code, signal) => failedProcess(proc, `exit code=${code} signal=${signal}`));
+      proc.once('error', err => {
+        // A spawn failure has no PID. Other process errors do not prove exit.
+        if (!proc.pid) failedProcess(proc, `spawn failed: ${err.message}`);
+      });
+    } catch (err) {
+      failures++;
+      log(`[BACKEND_RECOVERY] launch failed: ${err.message}`);
+      schedule(60000, 'launch-failure');
+    }
+  }
+  async function check(reason = 'periodic') {
+    if (stopping) return false;
+    if (checking) { schedule(1000, reason); return false; }
+    checking = true;
+    try {
+      // Respect restart backoff even if focus and resume arrive together.
+      if (!child && timer) return false;
+      if (!child) launchOne();
+      if (!child) return false;
+      const observed = child;
+      const healthy = await probe();
+      if (stopping || child !== observed) return false;
+      if (healthy !== lastHealth || reason !== 'periodic') {
+        log(`[BACKEND_RECOVERY] check=${reason} pid=${child.pid || 'pending'} healthy=${healthy}`);
+      }
+      lastHealth = healthy;
+      if (healthy && clock() - startedAt > 60000) failures = 0;
+      // Never kill a live server solely because a request timed out: it may
+      // still be saving or syncing. Unexpected process exit is recovered above.
+      return healthy;
+    } finally {
+      checking = false;
+      schedule(30000, 'periodic');
+    }
+  }
+  return {
+    start() { launchOne(); void check('startup'); },
+    check,
+    stop() {
+      stopping = true;
+      if (timer) clearTimer(timer);
+      timer = null;
+    },
+  };
+}
+let ledgerBackendSupervisor;
+function getLedgerBackendPort(apiPath) {
+  let configured = process.env.PORT;
+  if (!configured) {
+    try {
+      const envText = fs.readFileSync(path.join(apiPath, '.env'), 'utf8');
+      configured = envText.match(/^\s*(?:export\s+)?PORT\s*=\s*["']?(\d+)["']?\s*(?:#.*)?$/m)?.[1];
+    } catch {}
+  }
+  const port = Number(configured || 3000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid backend PORT');
+  return port;
+}
+function probeLedgerBackend(port) {
+  return new Promise(resolve => {
+    let done = false, body = '';
+    const finish = ok => { if (!done) { done = true; clearTimeout(deadline); resolve(ok); } };
+    // Absolute deadline also covers responses that trickle bytes indefinitely.
+    const deadline = setTimeout(() => { finish(false); req.destroy(); }, 5000);
+    const req = require('node:http').get({ hostname: '127.0.0.1', port,
+      path: '/api/healthz', agent: false }, res => {
+      res.setEncoding('utf8');
+      res.on('data', chunk => {
+        body += chunk;
+        if (body.length > 4096) { finish(false); req.destroy(); }
+      });
+      res.on('end', () => {
+        try { finish(res.statusCode === 200 && JSON.parse(body).status === 'ok'); }
+        catch { finish(false); }
+      });
+      res.on('error', () => finish(false));
+    });
+    req.on('error', () => finish(false));
+  });
+}
+function startLedgerBackendRecovery(options) {
+  const port = getLedgerBackendPort(options.apiPath);
+  ledgerBackendSupervisor = createLedgerBackendSupervisor({
+    launch: () => { startBackend({ ...options, backendPort: port }); return backendProcess; },
+    probe: () => probeLedgerBackend(port),
+    log: appendBackendLog,
+  });
+  ledgerBackendSupervisor.start();
+  const { powerMonitor } = require('electron');
+  powerMonitor.on('resume', () => void ledgerBackendSupervisor.check('resume'));
+  powerMonitor.on('unlock-screen', () => void ledgerBackendSupervisor.check('unlock'));
+}
+// END_LEDGER_BACKEND_RECOVERY_V1
+
+function startBackend({ apiPath, serverFile, appDataDbPath, backendPort }) {
   console.log("Starting backend from:", serverFile);
   console.log("Using SQLite DB:", appDataDbPath);
   appendBackendLog(`Starting backend: exe=${process.execPath}`);
@@ -448,6 +596,7 @@ function startBackend({ apiPath, serverFile, appDataDbPath }) {
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
+      PORT: String(backendPort),
       NODE_ENV: "production",
       SQLITE_DB_PATH: appDataDbPath,
       DB_PROVIDER: "sqlite",
@@ -991,7 +1140,7 @@ function createWindow() {
     console.log("Copied starter DB:", appDataDbPath);
   }
 
-  startBackend({ apiPath, serverFile, appDataDbPath });
+  startLedgerBackendRecovery({ apiPath, serverFile, appDataDbPath });
 
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -1006,6 +1155,10 @@ function createWindow() {
 ),
     },
   });
+
+  mainWindow.on('restore', () => void ledgerBackendSupervisor.check('restore'));
+  mainWindow.on('focus', () => void ledgerBackendSupervisor.check('focus'));
+  mainWindow.on('closed', () => ledgerBackendSupervisor.stop());
 
   const userPreferences = readUserPreferences();
   saveUserPreferences({ zoomFactor: userPreferences.zoomFactor });
@@ -1217,8 +1370,36 @@ async function getPrintPreviewDefaultPdfName(printWindow) {
   return "invoice-print.pdf";
 }
 
-function printPrintPreviewWindow(printWindow) {
+function isInvoiceOutputPage(window) {
+  return /#\/invoices\/\d+\/receipt(?:\?|$)/.test(window.webContents.getURL());
+}
+
+async function allowInvoiceOutput(window) {
+  const contents = window.webContents;
+  const url = contents.getURL();
+  const fallback = "انتظر حتى يكتمل تحميل الفاتورة. / Wait for the invoice to finish loading.";
+  let state;
+  try {
+    state = await contents.executeJavaScript(`(() => {
+      const marker = document.querySelector("[data-invoice-output]");
+      return marker ? { output: marker.dataset.invoiceOutput, reason: marker.dataset.outputReason } : null;
+    })()`);
+  } catch {
+    // The preview may have closed or navigated during the check.
+  }
+  if (window.isDestroyed() || contents.getURL() !== url) return false;
+  if (state?.output === "allowed") return true;
+  dialog.showMessageBoxSync(window, {
+    type: "info",
+    message: state?.reason || fallback,
+  });
+  return false;
+}
+
+async function printPrintPreviewWindow(printWindow) {
   if (!printWindow || printWindow.isDestroyed()) return;
+  if (isInvoiceOutputPage(printWindow) && !(await allowInvoiceOutput(printWindow))) return;
+  if (printWindow.isDestroyed()) return;
   const state = getPrintPreviewJob(printWindow);
   if (state.pending > 0) return;
   cancelPrintPreviewIdleClose(printWindow);
@@ -1241,6 +1422,8 @@ function printPrintPreviewWindow(printWindow) {
 
 async function savePrintPreviewWindowAsPdf(printWindow) {
   if (!printWindow || printWindow.isDestroyed()) return;
+  if (isInvoiceOutputPage(printWindow) && !(await allowInvoiceOutput(printWindow))) return;
+  if (printWindow.isDestroyed()) return;
   const state = getPrintPreviewJob(printWindow);
   if (state.pending > 0) return;
   cancelPrintPreviewIdleClose(printWindow);
@@ -1255,6 +1438,7 @@ async function savePrintPreviewWindowAsPdf(printWindow) {
     });
     state.saveDialog = false;
     if (canceled || !filePath || printWindow.isDestroyed()) return;
+    if (isInvoiceOutputPage(printWindow) && !(await allowInvoiceOutput(printWindow))) return;
     if (state.closeRequested) printWindow.hide();
     focusMainWindowAfterPrinting();
   console.log("[PRINT PREVIEW][PDF] Before printToPDF:", {
@@ -2235,33 +2419,36 @@ ipcMain.handle("open-external-file", async (_event, relativePath) => {
   }
 });
 
+const selectedAttachmentPaths = new Set();
+
 ipcMain.handle("attachments:select-file", async () => {
   try {
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      return { canceled: true, error: "Main window not found" };
-    }
-
+    if (!mainWindow || mainWindow.isDestroyed()) return { canceled: true, error: "Main window not found" };
     const result = await dialog.showOpenDialog(mainWindow, {
-      properties: ["openFile"],
-      filters: [
-        {
-          name: "Supported Attachments",
-          extensions: ["pdf", "jpg", "jpeg", "png", "doc", "docx", "xls", "xlsx"],
-        },
-      ],
+      properties: ["openFile", "multiSelections"],
+      filters: [{ name: "Supported Attachments", extensions: ["pdf", "jpg", "jpeg", "png", "doc", "docx", "xls", "xlsx"] }],
     });
-
-    if (result.canceled || !result.filePaths?.[0]) {
-      return { canceled: true };
-    }
-
-    return {
-      canceled: false,
-      ...getAttachmentFileMetadata(result.filePaths[0]),
-    };
+    if (result.canceled || !result.filePaths?.length) return { canceled: true };
+    const files = result.filePaths.map(filePath => getAttachmentFileMetadata(filePath));
+    for (const file of files) selectedAttachmentPaths.add(path.resolve(file.filePath));
+    return { canceled: false, ...files[0], files };
   } catch (error) {
     console.error("Attachment select error:", error);
     return { canceled: true, error: error.message };
+  }
+});
+
+ipcMain.handle("attachments:open-selected-file", async (_event, filePath) => {
+  try {
+    if (typeof filePath !== "string" || !path.isAbsolute(filePath)) return { ok: false, error: "Invalid file path" };
+    const fullPath = path.resolve(filePath);
+    if (!selectedAttachmentPaths.has(fullPath) || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      return { ok: false, error: "Selected attachment is unavailable" };
+    }
+    const error = await shell.openPath(fullPath);
+    return error ? { ok: false, error } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: error.message };
   }
 });
 
@@ -2630,6 +2817,46 @@ ipcMain.on("app:zoom-wheel", (event, direction) => {
   adjustAppZoom(direction);
 });
 
+ipcMain.on("print-preview:command", (event, command) => {
+  if (!printPreviewWebContentsIds.has(event.sender.id)) return;
+  const printWindow = BrowserWindow.fromWebContents(event.sender);
+  if (!printWindow || printWindow.isDestroyed()) return;
+  switch (command) {
+    case "ready":
+      printWindow.usesPrintPreviewToolbar = true;
+      printWindow.webContents.setZoomFactor(1);
+      setPreviewDocumentZoom(printWindow, 1);
+      printWindow.setMenu(null);
+      break;
+    case "save":
+      void savePrintPreviewWindowAsPdf(printWindow);
+      break;
+    case "zoom-in":
+      adjustPrintPreviewWindowZoom(printWindow, "in");
+      break;
+    case "zoom-out":
+      adjustPrintPreviewWindowZoom(printWindow, "out");
+      break;
+    case "reset-zoom":
+      resetPrintPreviewWindowZoom(printWindow);
+      break;
+    case "undo":
+    case "redo":
+    case "cut":
+    case "copy":
+    case "paste":
+    case "selectAll":
+      event.sender[command]();
+      break;
+    case "fullscreen":
+      printWindow.setFullScreen(!printWindow.isFullScreen());
+      break;
+    case "close":
+      closePrintPreviewWindow(printWindow);
+      break;
+  }
+});
+
 ipcMain.on("print-preview:zoom-wheel", (event, direction) => {
   if (!printPreviewWebContentsIds.has(event.sender.id)) return;
 
@@ -2830,6 +3057,7 @@ ipcMain.handle("print-preview:open-external-window", async (_event, url) => {
     if (!printWindow.isDestroyed()) {
       printWindow.show();
       printWindow.focus();
+      schedulePrintPreviewIdleClose(printWindow);
     }
 
     return { success: true };
@@ -2844,8 +3072,12 @@ ipcMain.handle("print-preview:open-external-window", async (_event, url) => {
 
 ipcMain.handle("save-current-page-pdf", async (event, fileName) => {
   try {
-    if (!mainWindow) {
+    if (!mainWindow || mainWindow.isDestroyed()) {
       throw new Error("Main window not found");
+    }
+
+    if (isInvoiceOutputPage(mainWindow) && !(await allowInvoiceOutput(mainWindow))) {
+      return { success: false, canceled: true };
     }
 
     const safeName = safeFileName(fileName);
@@ -2858,6 +3090,11 @@ ipcMain.handle("save-current-page-pdf", async (event, fileName) => {
     });
 
     if (canceled || !filePath) {
+      return { success: false, canceled: true };
+    }
+
+    if (!mainWindow || mainWindow.isDestroyed()) return { success: false, canceled: true };
+    if (isInvoiceOutputPage(mainWindow) && !(await allowInvoiceOutput(mainWindow))) {
       return { success: false, canceled: true };
     }
 
@@ -3084,11 +3321,13 @@ app.on("before-quit", (event) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
     return;
   }
+  ledgerBackendSupervisor?.stop();
   app.isQuittingForPrint = true;
   closeAllPrintPreviewWindows();
 });
 
 app.on("window-all-closed", () => {
+  ledgerBackendSupervisor?.stop();
   if (backendProcess && !backendProcess.killed) {
     backendProcess.kill();
   }

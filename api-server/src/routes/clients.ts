@@ -1,6 +1,9 @@
+import { requireAuth } from "../middleware/auth";
+import { ensureAdvanceAllocationTables, readReceiptAllocations } from "../utils/advance-payment-sqlite";
+import { getInvoiceStatusFilter } from "../utils/invoice-status-filter";
 import { getLocalDb } from "../utils/local-db";
 import { Router, type IRouter } from "express";
-import { clientsTable, invoicesTable, invoiceItemsTable, usersTable, receiptsTable } from "@workspace/db";
+import { sqlite, clientsTable, invoicesTable, invoiceItemsTable, usersTable, receiptsTable } from "@workspace/db";
 import { and, eq, desc, gte, lte, sql, isNull } from "drizzle-orm";
 
 const router: IRouter = Router();
@@ -253,6 +256,30 @@ router.delete("/clients/:id", async (req, res) => {
   }
 });
 
+router.get("/clients/:id/wallet", requireAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.sendStatus(400);
+  if (!sqlite) return res.sendStatus(503);
+  try {
+    const scope = await getClientScope(req);
+    if (scope && (scope.clientId !== id || scope.permissions?.canViewStatement === false)) return res.sendStatus(403);
+    ensureAdvanceAllocationTables(sqlite);
+    const receipts = sqlite.prepare(`
+      SELECT r.id, r.receipt_number AS number, r.receipt_date AS date,
+        ROUND(r.amount * 100) AS amountCents, COALESCE(SUM(a.amount_cents), 0) AS appliedCents
+      FROM receipts r LEFT JOIN advance_receipt_allocations a ON a.receipt_id = r.id
+      WHERE r.client_id = ? AND r.invoice_id IS NULL AND r.status = 'issued' AND r.deleted_at IS NULL
+      GROUP BY r.id HAVING ROUND(r.amount * 100) > COALESCE(SUM(a.amount_cents), 0)
+      ORDER BY r.receipt_date DESC, r.id DESC
+    `).all(id) as { id: number; number: string; date: string; amountCents: number; appliedCents: number }[];
+    const totalCents = receipts.reduce((sum, receipt) => sum + receipt.amountCents - receipt.appliedCents, 0);
+    return res.json({ totalCents, receipts });
+  } catch (error) {
+    console.error(error);
+    return res.sendStatus(500);
+  }
+});
+
 router.get("/clients/:id/statement", async (req, res) => {
   try {
     const id = parseInt(String(req.params.id), 10);
@@ -265,12 +292,25 @@ router.get("/clients/:id/statement", async (req, res) => {
       res.status(404).json({ error: "Client not found" });
       return;
     }
-    const fromDate = typeof req.query.from === "string" ? req.query.from : "";
-    const toDate = typeof req.query.to === "string" ? req.query.to : "";
-
+    const asOf = typeof req.query.asOf === "string" ? req.query.asOf : "";
+    if (asOf && (!/^\d{4}-\d{2}-\d{2}$/.test(asOf) || !Number.isFinite(Date.parse(asOf)) ||
+        new Date(asOf).toISOString().slice(0, 10) !== asOf)) {
+      return res.status(400).json({ error: "Invalid statement date" });
+    }
+    const fromDate = !asOf && typeof req.query.from === "string" ? req.query.from : "";
+    const toDate = asOf || (typeof req.query.to === "string" ? req.query.to : "");
+    const invoiceStatus = asOf ? "" : getInvoiceStatusFilter(req.query.invoiceStatus);
     const invoiceConditions = [
       sql`${invoicesTable.clientId} = ${id}`,
     ];
+
+    if (asOf) {
+      invoiceConditions.push(isNull(invoicesTable.deletedAt), sql`${invoicesTable.status} IN ('issued', 'paid')`);
+    }
+
+    if (invoiceStatus) {
+      invoiceConditions.push(sql`${invoicesTable.status} = ${invoiceStatus}`, isNull(invoicesTable.deletedAt));
+    }
 
     if (fromDate) {
       invoiceConditions.push(sql`${invoicesTable.issueDate} >= ${fromDate}`);
@@ -305,6 +345,71 @@ router.get("/clients/:id/statement", async (req, res) => {
       .from(receiptsTable)
       .where(and(...receiptConditions));
 
+    const advanceDates = asOf && sqlite ? sqlite.prepare(`
+      SELECT MAX(entry_date) AS date FROM customer_ledger
+      WHERE invoice_id = ? AND client_id = ? AND entry_type = 'advance_payment' AND ROUND(credit * 100) = ?
+    `) : null;
+    const paidByInvoice = new Map(invoices.map((invoice) => {
+      const advance = Number(invoice.advancePayment ?? 0);
+      const entry = advance > 0 ? advanceDates?.get(invoice.id, id, Math.round(advance * 100)) as { date: string | null } | undefined : undefined;
+      return [invoice.id, asOf && advance > 0 && (!entry?.date || entry.date.slice(0, 10) > asOf) ? 0 : advance];
+    }));
+    const laterMovements = new Map<number, Map<number, number>>();
+    if (asOf && sqlite && issuedReceipts.length > 0) {
+      const cutoff = Date.parse(`${asOf}T23:59:59.999+03:00`);
+      const movements = sqlite.prepare(`
+        SELECT l.invoice_id AS invoiceId, l.changes_json AS details
+        FROM invoice_audit_logs l JOIN invoices i ON i.id = l.invoice_id
+        WHERE i.client_id = ? AND l.created_at > ?
+          AND json_type(CASE WHEN json_valid(l.changes_json) THEN l.changes_json ELSE '{}' END, '$.paymentMovement') = 'object'
+      `).all(id, cutoff) as { invoiceId: number; details: string }[];
+      for (const row of movements) {
+        const movement = JSON.parse(row.details).paymentMovement;
+        if (!Number.isSafeInteger(movement.receiptId) || !Number.isSafeInteger(movement.cents) ||
+            movement.cents <= 0 || !["apply", "release"].includes(movement.kind)) continue;
+        const byInvoice = laterMovements.get(movement.receiptId) ?? new Map<number, number>();
+        const delta = movement.kind === "release" ? movement.cents : -movement.cents;
+        byInvoice.set(row.invoiceId, (byInvoice.get(row.invoiceId) ?? 0) + delta);
+        laterMovements.set(movement.receiptId, byInvoice);
+      }
+    }
+
+    let unappliedPaid = 0;
+    const addPaid = (invoiceId: number, amount: number) => {
+      const paid = paidByInvoice.get(invoiceId);
+      if (paid === undefined) return false;
+      paidByInvoice.set(invoiceId, paid + amount);
+      return true;
+    };
+    for (const receipt of issuedReceipts) {
+      const amount = Number(receipt.amount ?? 0);
+      if (asOf) {
+        const current = receipt.invoiceId != null
+          ? [{ invoiceId: receipt.invoiceId, amount }]
+          : sqlite ? readReceiptAllocations(sqlite, receipt.id) : [];
+        const allocations = new Map(current.map((line) => [line.invoiceId, Math.round(line.amount * 100)]));
+        for (const [invoiceId, delta] of laterMovements.get(receipt.id) ?? []) {
+          allocations.set(invoiceId, (allocations.get(invoiceId) ?? 0) + delta);
+        }
+        let remainingCents = Math.round(amount * 100);
+        for (const [invoiceId, cents] of allocations) {
+          const applied = Math.max(0, Math.min(cents, remainingCents));
+          if (addPaid(invoiceId, applied / 100)) remainingCents -= applied;
+        }
+        unappliedPaid += remainingCents / 100;
+        continue;
+      }
+      if (receipt.invoiceId != null) {
+        addPaid(receipt.invoiceId, amount);
+        continue;
+      }
+      let attributed = 0;
+      for (const allocation of sqlite ? readReceiptAllocations(sqlite, receipt.id) : []) {
+        if (addPaid(allocation.invoiceId, allocation.amount)) attributed += allocation.amount;
+      }
+      if (!invoiceStatus) unappliedPaid += amount - attributed;
+    }
+
     const invoicesWithItems = await Promise.all(
       invoices.map(async (inv) => {
         const items = await getLocalDb()
@@ -314,21 +419,16 @@ router.get("/clients/:id/statement", async (req, res) => {
         return {
           ...formatInvoice(inv, client.name),
           items: items.map(formatItem),
+          debitAmount: getOriginalInvoiceTotal(inv),
+          paidAmount: Number((paidByInvoice.get(inv.id) ?? 0).toFixed(2)),
         };
       })
     );
 
-    const totalDue = invoices
-      .filter((i) => i.status !== "cancelled")
-      .reduce((sum, i) => sum + getOriginalInvoiceTotal(i), 0);
-    const filteredInvoiceIds = new Set(invoices.map((inv) => Number(inv.id)));
-    const filteredIssuedReceipts = issuedReceipts.filter((receipt) =>
-      !receipt.invoiceId || filteredInvoiceIds.has(Number(receipt.invoiceId))
-    );
-
-    const totalPaid =
-      invoices.reduce((sum, i) => sum + Number((i as any).advancePayment ?? 0), 0) +
-      filteredIssuedReceipts.reduce((sum, r) => sum + Number(r.amount ?? 0), 0);
+    const totalDue = invoicesWithItems
+      .filter((invoice) => invoice.status !== "cancelled")
+      .reduce((sum, invoice) => sum + invoice.debitAmount, 0);
+    const totalPaid = Number((invoicesWithItems.reduce((sum, invoice) => sum + invoice.paidAmount, unappliedPaid)).toFixed(2));
 
     res.json({
       client: formatClient(client),
@@ -376,6 +476,7 @@ function formatInvoice(inv: typeof invoicesTable.$inferSelect, clientName: strin
     notes: inv.notes ?? null,
     importerExporterName: inv.importerExporterName ?? null,
     shipmentRef: inv.shipmentRef ?? null,
+    billOfLading: inv.billOfLading ?? null,
     portOfEntry: inv.portOfEntry ?? null,
     createdAt: inv.createdAt ? inv.createdAt.toISOString() : null,
     updatedAt: inv.updatedAt ? inv.updatedAt.toISOString() : null,

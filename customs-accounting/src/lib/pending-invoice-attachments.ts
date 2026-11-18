@@ -1,5 +1,6 @@
 export type PendingInvoiceAttachment = {
   key: string;
+  rowKey?: string;
   filePath: string;
   fileName: string;
   size: number;
@@ -22,7 +23,7 @@ export async function persistPendingInvoiceAttachments(
   context: AttachmentSaveContext,
   dependencies: {
     saveFile: (input: { sourcePath: string; declarationBaseNumber: string; storedName: string }) => Promise<NonNullable<PendingInvoiceAttachment["savedFile"]>>;
-    registerFile: (body: Record<string, unknown>) => Promise<void>;
+    registerFile: (body: Record<string, unknown>, entry: PendingInvoiceAttachment) => Promise<void>;
   },
   change: (key: string, entry: PendingInvoiceAttachment | null) => void,
 ): Promise<boolean> {
@@ -44,7 +45,7 @@ export async function persistPendingInvoiceAttachments(
         ...context, fileName: entry.fileName, storedName: saved.storedName || entry.storedName,
         relativePath: saved.relativePath, fileHash: saved.fileHash, mimeType: entry.extension,
         fileSize: entry.size, category: entry.category,
-      });
+      }, entry);
       change(entry.key, null);
     } catch (error) {
       complete = false;

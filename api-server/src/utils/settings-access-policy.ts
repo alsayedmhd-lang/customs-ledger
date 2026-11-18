@@ -42,8 +42,10 @@ export function settingsFieldAccess(key: string): [string, string] | null {
   if (["subtitleAr", "subtitleEn", "taglineAr", "taglineEn"].includes(key)) return ["company", "identity"];
   if (["email", "phone", "address", "poBox", "website"].includes(key)) return ["company", "contact"];
   if (["crNumber", "taxNumber"].includes(key)) return ["company", "legal"];
-  if (["logoBase64", "logoSize", "logoHeight"].includes(key)) return ["branding", "logo"];
-  if (key === "stampBase64") return ["branding", "stamp"];
+  if (["invoiceLogoSizeOffset", "receiptLogoSizeOffset", "statementLogoSizeOffset", "summaryLogoSizeOffset"].includes(key)) return ["branding", "logo"];
+  if (["invoiceStampSizeOffset", "receiptStampSizeOffset", "statementStampSizeOffset", "summaryStampSizeOffset"].includes(key)) return ["branding", "stamp"];
+  if (["logoBase64", "logoSize", "logoHeight", "invoiceLogoOffset", "receiptLogoOffset", "statementLogoOffset", "summaryLogoOffset"].includes(key)) return ["branding", "logo"];
+  if (key === "stampBase64" || key === "invoiceStampSize") return ["branding", "stamp"];
   if (key === "watermarkBase64") return ["branding", "watermark"];
   if (["accountantSignatureBase64", "showAccountantSignature"].includes(key)) return ["branding", "accountant"];
   if (["receiverSignatureBase64", "showReceiverSignature"].includes(key)) return ["branding", "receiver"];

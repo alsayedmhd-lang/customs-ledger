@@ -1,3 +1,6 @@
+import { receiptPartyName } from "@/lib/receipt-party";
+import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
+import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
 import { lookupReceiptPath } from "@/lib/invoice-receipt-link";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
@@ -26,6 +29,26 @@ export default function InvoicesList() {
   const { user, can } = useAuth();
   const isClient = user?.role === "client";
   const { t, lang } = useLanguage();
+  const [referenceColumn, setReferenceColumn] = useState<"shipmentRef" | "billOfLading">(() => {
+    try {
+      return localStorage.getItem("ledger-invoices-reference-column-v1") === "billOfLading"
+        ? "billOfLading" : "shipmentRef";
+    } catch { return "shipmentRef"; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("ledger-invoices-reference-column-v1", referenceColumn); } catch { /* Selection remains usable without storage. */ }
+  }, [referenceColumn]);
+
+  const [partyColumn, setPartyColumn] = useState<"client" | "importerExporter">(() => {
+    try {
+      return localStorage.getItem("ledger-invoices-party-column-v1") === "importerExporter"
+        ? "importerExporter" : "client";
+    } catch { return "client"; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("ledger-invoices-party-column-v1", partyColumn); } catch { /* Selection remains usable without storage. */ }
+  }, [partyColumn]);
+
   const defaultColumnWidths = [12, 16, 17, 17, 10, 8, 8, 12];
   const columnStorageKey = "ledger-invoices-column-widths-v2";
   const [columnWidths, setColumnWidths] = useState<number[]>(() => {
@@ -35,7 +58,7 @@ export default function InvoicesList() {
     } catch { /* Use default widths when storage is unavailable. */ }
     return defaultColumnWidths;
   });
-  const tableRef = useRef<HTMLTableElement>(null);
+  const { tableRef, tableWidth, bindTableRef } = useNumberedTableLayout();
   const columnDrag = useRef<{ index: number; x: number; width: number; widths: number[]; rtl: boolean } | null>(null);
   useEffect(() => {
     try { localStorage.setItem(columnStorageKey, JSON.stringify(columnWidths)); } catch { /* Layout remains usable without storage. */ }
@@ -50,7 +73,7 @@ export default function InvoicesList() {
       onPointerDown={(event) => {
         if (event.button !== 0 || !tableRef.current) return;
         event.preventDefault(); event.stopPropagation();
-        columnDrag.current = { index, x: event.clientX, width: tableRef.current.getBoundingClientRect().width, widths: [...columnWidths], rtl: getComputedStyle(tableRef.current).direction === "rtl" };
+        columnDrag.current = { index, x: event.clientX, width: Math.max(1, tableRef.current.getBoundingClientRect().width - 32), widths: [...columnWidths], rtl: getComputedStyle(tableRef.current).direction === "rtl" };
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
       onPointerMove={(event) => {
@@ -111,7 +134,7 @@ export default function InvoicesList() {
   }, [linkedReceipts]);
   const receiptActionLabel = (invoiceId: number) => {
     const status = receiptsByInvoice.get(invoiceId)?.status;
-    return status === "issued" ? tr("فتح سند القبض — صادر", "Open receipt — Issued")
+    return status === "issued" ? tr("فتح سند القبض — مقبوض", "Open receipt — Received")
       : status === "cancelled" ? tr("فتح سند القبض — ملغى", "Open receipt — Cancelled")
       : status === "draft" ? tr("فتح سند القبض — مسودة", "Open receipt — Draft")
       : tr("سند قبض", "Receipt");
@@ -146,15 +169,40 @@ export default function InvoicesList() {
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState(firstDayOfMonth);
   const [toDate, setToDate] = useState(today);
+  const [partiallyPaid, setPartiallyPaid] = useState(false);
+  const [hasCredit, setHasCredit] = useState(false);
+  const [overdue, setOverdue] = useState(false);
+  const paymentFiltersActive = partiallyPaid || hasCredit || overdue;
+  const paymentFilter = useQuery({
+    queryKey: [...getListInvoicesQueryKey(), "payment-filter", partiallyPaid, hasCredit, overdue],
+    enabled: paymentFiltersActive,
+    refetchOnMount: "always",
+    queryFn: async ({ signal }): Promise<number[]> => {
+      const params = new URLSearchParams({ paymentFilterIds: "1" });
+      if (partiallyPaid) params.set("partiallyPaid", "1");
+      if (overdue) params.set("overdue", "1");
+      if (hasCredit) params.set("hasCredit", "1");
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices?${params}`, {
+        signal, headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("Could not filter invoices");
+      return response.json();
+    },
+  });
+  const paymentFilterIds = useMemo(() => new Set(paymentFilter.data ?? []), [paymentFilter.data]);
   const [statusFilter, setStatusFilter] = useState("");
   const [salesmanFilter, setSalesmanFilter] = useState("");
   const [portFilter, setPortFilter] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const activeFilterCount = [
-    search, fromDate, toDate, statusFilter, salesmanFilter, portFilter,
+    search, fromDate, toDate, statusFilter, salesmanFilter, portFilter, partiallyPaid, hasCredit, overdue,
   ].filter(Boolean).length;
 
   const clearFilters = () => {
+    setPartiallyPaid(false);
+    setHasCredit(false);
+    setOverdue(false);
     setSearch("");
     setFromDate(firstDayOfMonth);
     setToDate(today);
@@ -164,6 +212,20 @@ export default function InvoicesList() {
   };
 
   const [showAmounts, setShowAmounts] = useState(false);
+  const { data: paymentSummaries } = useQuery({
+    queryKey: [...getListInvoicesQueryKey(), "payment-summaries"],
+    enabled: showAmounts,
+    queryFn: async ({ signal }): Promise<Array<{ id: number; lastPaymentDate: string | null; remaining: number; partiallyPaid: boolean }>> => {
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices?paymentSummaries=1`, {
+        signal, headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("Could not load payment summaries");
+      return response.json();
+    },
+  });
+  const paymentsByInvoice = useMemo(() => new Map(paymentSummaries?.map((payment) => [payment.id, payment])), [paymentSummaries]);
+
   const hiddenAmount = <span className="inline-block min-w-[96px] tracking-widest opacity-35 font-mono text-end">••••••</span>;
 
   const [deleteId, setDeleteId] = useState<number | null>(null);
@@ -279,7 +341,7 @@ export default function InvoicesList() {
     const matchesSalesman = !salesmanFilter || getInvoiceSalesman(i) === salesmanFilter;
     const matchesPort = !portFilter || i.portOfEntry === portFilter;
 
-    return matchesSearch && matchesFrom && matchesTo && matchesStatus && matchesSalesman && matchesPort;
+    return (!paymentFiltersActive || paymentFilterIds.has(i.id)) && matchesSearch && matchesFrom && matchesTo && matchesStatus && matchesSalesman && matchesPort;
   }) || [];
 
   const invoiceStatusStats = [
@@ -413,7 +475,16 @@ export default function InvoicesList() {
                 placeholder={lang === "ar" ? "البيان / البوليصة / العميل / المستورد أو المصدر / الفاتورة" : "Declaration / B/L / client / importer or exporter / invoice"}
                 value={search} onChange={(e) => setSearch(e.target.value)}
                 className="h-8 w-full ps-3 pe-9 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20" />
-            </div><label className="flex items-center gap-1.5 text-xs text-muted-foreground"><span>{tr("من", "From")}</span><span className="w-[140px]"><input
+            </div>
+            {!isLoading && (
+              <div className="h-8 shrink-0 px-2 rounded-lg bg-muted/50 border border-border flex items-center justify-center text-xs text-muted-foreground whitespace-nowrap tabular-nums" role="status">
+                {tr(
+                  `${filtered.length}/${invoices?.length ?? 0} فاتورة`,
+                  `${filtered.length}/${invoices?.length ?? 0} invoices`
+                )}
+              </div>
+            )}
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground"><span>{tr("من", "From")}</span><span className="w-[140px]"><input
               type="date" aria-label={tr("من", "From")} dir="ltr"
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
@@ -448,7 +519,7 @@ export default function InvoicesList() {
           className="px-3 py-2 space-y-2"
         >
           {/* Filters row */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[220px_220px_160px_70px] gap-2 items-center">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[minmax(0,220px)_minmax(0,220px)_minmax(0,160px)_max-content_max-content_max-content] gap-2 items-center">
 
 
 
@@ -493,15 +564,24 @@ export default function InvoicesList() {
               <option value="paid">{t("paid")}</option>
               <option value="cancelled">{t("cancelled")}</option>
             </select>
-
-            {!isLoading && (
-              <div className="h-10 px-3 rounded-xl bg-muted/50 border border-border flex items-center justify-center text-xs text-muted-foreground whitespace-nowrap">
-                {tr(
-                  `${filtered.length}/${invoices?.length ?? 0} فاتورة`,
-                  `${filtered.length}/${invoices?.length ?? 0} invoices`
-                )}
-              </div>
+            <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
+              <input type="checkbox" checked={partiallyPaid} onChange={(event) => setPartiallyPaid(event.target.checked)} />
+              {tr("المسدّدة جزئيًا", "Partially paid")}
+            </label>
+            <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
+              <input type="checkbox" checked={hasCredit} onChange={(event) => setHasCredit(event.target.checked)} />
+              {tr("يوجد رصيد للعميل", "Customer has credit")}
+            </label>
+            <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
+              <input type="checkbox" checked={overdue} onChange={(event) => setOverdue(event.target.checked)} />
+              {tr("الفواتير المتأخرة", "Overdue invoices")}
+            </label>
+            {paymentFiltersActive && paymentFilter.isError && (
+              <p role="alert" className="col-span-full text-sm text-destructive">{tr("تعذّر تحميل فلتر الدفعات.", "Could not load payment filters.")}</p>
             )}
+
+
+
           </div>
         </div>
 
@@ -509,18 +589,44 @@ export default function InvoicesList() {
 
       <div className="bg-card rounded-2xl border border-border shadow-sm overflow-hidden">
         <ResizableScrollArea storageKey="invoices-index" maxHeight={580} restoreScrollKey={`${filtersStorageKey}:scroll`} scrollReady={!isLoading}>
-          <table ref={tableRef} className="w-full table-fixed text-sm [&_th]:text-center [&_td]:text-center [&_th]:align-middle [&_td]:align-middle [&_th]:whitespace-nowrap [&_th]:px-3 [&_td]:px-3 [&_td]:overflow-hidden [&_td]:text-ellipsis [&_tr>td:nth-child(2)]:text-left [&_tr>td:nth-child(3)]:text-left">
+          <table ref={bindTableRef} className="w-full table-fixed text-sm [&_th]:text-center [&_td]:text-center [&_th]:align-middle [&_td]:align-middle [&_th]:whitespace-nowrap [&_th]:px-3 [&_td]:px-3 [&_td]:overflow-hidden [&_td]:text-ellipsis">
               <colgroup>
+                <RowNumberCol />
                 {columnWidths.map((width, index) => (
-                  <col key={index} style={{ width: `${width}%` }} />
+                  <col key={index} style={{ width: tableWidth > 32 ? `${(tableWidth - 32) * width / 100}px` : `${width}%` }} />
                 ))}
               </colgroup>
             <thead className="bg-muted/40 text-muted-foreground font-medium border-b border-border/60 sticky top-0 z-10">
               <tr>
+                <RowNumberHead />
                 <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{t("invoiceNumber")}{columnHandle(0)}</th>
-                <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{t("shipmentRef")}{columnHandle(1)}</th>
-                <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{t("client")}{columnHandle(2)}</th>
-                <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{tr("المستورد/المصدر", "Importer / Exporter")}{columnHandle(3)}</th>
+                <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase"><div className="relative min-w-0">
+                  <select
+                    value={referenceColumn}
+                    onChange={(event) => setReferenceColumn(event.target.value === "billOfLading" ? "billOfLading" : "shipmentRef")}
+                    aria-label={tr("عرض رقم البيان أو رقم البوليصة", "Show declaration or bill of lading number")}
+                    dir={lang === "ar" ? "rtl" : "ltr"}
+                    className="w-full min-w-0 cursor-pointer appearance-none rounded border-0 bg-transparent py-1 ps-1 pe-4 text-center text-xs font-semibold text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <option className="bg-background text-foreground" value="shipmentRef">{tr("رقم البيان", "Declaration number")}</option>
+                    <option className="bg-background text-foreground" value="billOfLading">{tr("رقم البوليصة", "Bill of lading number")}</option>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute end-0 top-1/2 h-3 w-3 -translate-y-1/2" />
+                </div>{columnHandle(1)}</th>
+                <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase"><div className="relative min-w-0">
+                  <select
+                    value={partyColumn}
+                    onChange={(event) => setPartyColumn(event.target.value === "importerExporter" ? "importerExporter" : "client")}
+                    aria-label={tr("عرض العميل أو المستورد/المصدر", "Show client or importer/exporter")}
+                    dir={lang === "ar" ? "rtl" : "ltr"}
+                    className="w-full min-w-0 cursor-pointer appearance-none rounded border-0 bg-transparent py-1 ps-1 pe-4 text-center text-xs font-semibold text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <option className="bg-background text-foreground" value="client">{t("client")}</option>
+                    <option className="bg-background text-foreground" value="importerExporter">{tr("المستورد/المصدر", "Importer/Exporter")}</option>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute end-0 top-1/2 h-3 w-3 -translate-y-1/2" />
+                </div>{columnHandle(2)}</th>
+                <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{tr("الملاحظات", "Notes")}{columnHandle(3)}</th>
                 <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{t("date")}{columnHandle(4)}</th>
                 <th className="relative px-4 py-3 text-start text-xs font-semibold tracking-wide uppercase">{t("status")}{columnHandle(5)}</th>
                 <th className="relative px-4 py-3 text-medium text-xs font-semibold tracking-wide uppercase">{t("total")}{columnHandle(6)}</th>
@@ -531,19 +637,28 @@ export default function InvoicesList() {
             <tbody className="divide-y divide-border/40">
               {isLoading ? (
                 <tr>
-                  <td colSpan={8} className="text-center py-12 text-muted-foreground animate-pulse">
+                  <td colSpan={9} className="text-center py-12 text-muted-foreground animate-pulse">
                     {t("loadingInvoices")}
                   </td>
                 </tr>
+              ) : paymentFiltersActive && paymentFilter.isFetching && !paymentFilter.data ? (
+                <tr><td colSpan={columnWidths.length + 1} className="py-6">{tr("جارٍ تحميل النتائج…", "Loading results…")}</td></tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="text-center py-12 text-muted-foreground">
+                  <td colSpan={9} className="text-center py-12 text-muted-foreground">
                     {t("noInvoices")}
                   </td>
                 </tr>
               ) : (
-                filtered.map((inv: any, idx: number) => (
+                filtered.map((inv: any, idx: number) => {
+                  const printRestriction = inv.status === "draft"
+                    ? ""
+                    : invoicePrintRestriction(inv.status, isAR);
+                  const payment = showAmounts ? paymentsByInvoice.get(inv.id) : undefined;
+                  const previewLabel = tr("معاينة الفاتورة", "Preview invoice");
+                  return (
                   <tr key={inv.id} className={`transition-colors group hover:bg-primary/5 ${idx % 2 !== 0 ? "bg-muted/20" : ""}`}>
+                    <RowNumberCell value={idx + 1} />
                     <td className="px-4 py-3">
                       {isClient ? (
                         <span className="font-mono font-bold text-primary text-sm">{inv.invoiceNumber}</span>
@@ -554,23 +669,25 @@ export default function InvoicesList() {
                       )}
                     </td>
                       <td className="px-4 py-3">
-                        {inv.shipmentRef ? (
+                        {String(inv[referenceColumn] ?? "").trim() ? (
                           <Link
                             href={`/invoices/${inv.id}/edit?section=attachments`}
                             title={tr("فتح المرفقات", "Open attachments")}
                             className="font-mono text-primary hover:underline"
                           >
-                            {inv.shipmentRef}
+                            {inv[referenceColumn]}
                           </Link>
                         ) : (
                           <span className="text-muted-foreground">—</span>
                         )}
                       </td>
                     <td className="px-4 py-3">
-                      <span className="font-medium text-sm">{inv.clientName}</span>
+                      <span className="font-medium text-sm whitespace-normal [overflow-wrap:anywhere]" dir="auto">
+                        {receiptPartyName(inv, [], partyColumn)}
+                      </span>
                     </td>
                     <td className="px-4 py-3 break-words">
-                      <span className="text-sm">{(inv as typeof inv & { importerExporterName?: string | null }).importerExporterName || "—"}</span>
+                      <span className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]" dir="auto" title={inv.notes || undefined}>{String(inv.notes ?? "").trim() || "—"}</span>
                     </td>
 
                     <td className="px-4 py-3">
@@ -590,22 +707,39 @@ export default function InvoicesList() {
 
                     <td className="px-4 py-3 text-end">
                       <span className="font-mono font-bold text-sm">{showAmounts ? formatCurrency(inv.total, undefined, lang) : hiddenAmount}</span>
+                      {payment && inv.status !== "cancelled" && payment.partiallyPaid && (
+                        <div className="text-xs leading-tight text-muted-foreground">
+                          {payment.partiallyPaid && <div>{tr("المتبقي", "Due")} · <bdi>{formatCurrency(payment.remaining, undefined, lang)}</bdi></div>}
+                        </div>
+                      )}
                     </td>
 
                     <td className="px-4 py-3 text-end">
                       <div className="flex items-center justify-center gap-2 whitespace-nowrap">
                         <button
                           onClick={() => {
-                            (window as any).electronAPI?.openExternalPrintWindow?.(
-                              `#/invoices/${inv.id}/receipt`
-                            );
+                            const openPreview = window.electronAPI?.openExternalPrintWindow;
+                            if (!openPreview || inv.status === "cancelled") return;
+                            if (inv.status === "draft") {
+                              if (!isClient && can("canEditInvoices")) {
+                                setLocation(`/invoices/${inv.id}/edit`, { state: { printDraftInvoice: inv.id } });
+                              } else {
+                                toast({
+                                  title: tr("يلزم إصدار الفاتورة للطباعة", "Issue the invoice before printing"),
+                                  variant: "destructive",
+                                });
+                              }
+                              return;
+                            }
+                            void openPreview(`#/invoices/${inv.id}/receipt`);
                           }}
                           className="p-1.5 text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-950/30 hover:bg-violet-100 dark:hover:bg-violet-900/40 rounded-lg transition-colors"
-                          title={t("print")}
-                          aria-label={t("print")}
+                          title={printRestriction ? `${previewLabel} — ${printRestriction}` : t("print")}
+                          aria-label={printRestriction ? previewLabel : t("print")}
+                          disabled={inv.status === "cancelled"}
                           type="button"
                         >
-                          <Printer className="w-3.5 h-3.5" />
+                          {printRestriction ? <Eye className="w-3.5 h-3.5" /> : <Printer className="w-3.5 h-3.5" />}
                         </button>
 
                         <button
@@ -653,7 +787,8 @@ export default function InvoicesList() {
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -662,7 +797,7 @@ export default function InvoicesList() {
         {!isLoading && filtered.length > 0 && (
           <div className="px-4 py-2.5 border-t border-border/40 bg-muted/20 text-center">
             <span className="text-xs text-muted-foreground">
-              {search || fromDate || toDate || statusFilter || salesmanFilter || portFilter
+              {paymentFiltersActive || search || fromDate || toDate || statusFilter || salesmanFilter || portFilter
                 ? tr(`${filtered.length} من ${invoices?.length ?? 0} فاتورة`, `${filtered.length} of ${invoices?.length ?? 0} invoices`)
                 : tr(`إجمالي ${filtered.length} فاتورة`, `Total ${filtered.length} invoices`)}
             </span>

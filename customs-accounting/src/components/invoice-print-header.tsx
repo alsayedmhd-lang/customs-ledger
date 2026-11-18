@@ -4,6 +4,8 @@ import { PrintTitleBlock } from "@/components/print-document-parts";
 type Props = {
   company: any;
   logoSrc: string;
+  showLogo?: boolean;
+  resizeLogoHint?: string;
   isAR?: boolean;
   invoiceNumber?: string;
   statusText?: string;
@@ -12,6 +14,8 @@ type Props = {
 export default function InvoicePrintHeader({
   company,
   logoSrc,
+  showLogo = true,
+  resizeLogoHint,
   isAR = true,
   invoiceNumber = "INV-PREVIEW",
 }: Props) {
@@ -36,12 +40,14 @@ export default function InvoicePrintHeader({
           </div>
 
           <div className="flex justify-center items-start -mt-8">
-            <img
+            {showLogo && <img
+              data-resizable-print-logo={resizeLogoHint ? "" : undefined}
+              title={resizeLogoHint}
               src={logoSrc}
               alt={company.nameAr}
-              style={{ height: `${company.logoSize || 45}px`, transform: `translateY(${company.logoHeight || 0}px)` }}
+              style={{ height: `${company.logoSize || 45}px`, transform: `translateY(${(company.logoHeight ?? 0) - (company.invoiceLogoOffset ?? 0)}px)` }}
               className="w-auto object-contain opacity-95"
-            />
+            />}
           </div>
 
           <div className="text-right min-w-0 space-y-0" dir="rtl">

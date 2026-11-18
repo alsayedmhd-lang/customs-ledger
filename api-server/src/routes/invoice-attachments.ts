@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
 import { Router, type IRouter } from "express";
-import { and, desc, eq, isNull, or } from "drizzle-orm";
-import { db, invoiceAttachmentsTable, invoicesTable, usersTable } from "@workspace/db";
+import { and, asc, eq, isNull, or } from "drizzle-orm";
+import { db, sqlite, invoiceAttachmentsTable, invoicesTable, usersTable } from "@workspace/db";
 import { openVerifiedAttachment, receiveVerifiedAttachment } from "../utils/attachment-storage";
 import { invoiceAuditLogsTableSqlite } from "../../../lib/db/src/schema/invoices-sqlite";
 
@@ -40,7 +40,7 @@ async function resolveAttachmentInvoiceId(input: {
 async function createAttachmentAuditLog(input: {
   req: any;
   invoiceId: number | null;
-  attachmentAction: "added" | "deleted";
+  attachmentAction: "added" | "deleted" | "updated";
   fileName: string;
   category?: string | null;
 }) {
@@ -318,6 +318,62 @@ router.get("/invoice-attachments/file/:syncId", async (req, res) => {
     return res.destroy();
   }
 });
+// Local SQLite row arrangement; no change to existing attachment identities or sync.
+function validateAttachmentLayout(value: any) {
+  if (!value || !Array.isArray(value.rows) || value.rows.length < 1 || value.rows.length > 1000 ||
+      !Array.isArray(value.assignments) || value.assignments.length > 10000) return null;
+  const keys = new Set<string>();
+  const rows: Array<{ key: string; nature?: string }> = [];
+  for (const row of value.rows) {
+    if (!row || typeof row.key !== "string" || !/^[a-zA-Z0-9_-]{1,120}$/.test(row.key) || keys.has(row.key) ||
+        (row.nature !== undefined && (typeof row.nature !== "string" || row.nature.length > 200))) return null;
+    keys.add(row.key);
+    rows.push({ key: row.key, ...(row.nature !== undefined ? { nature: row.nature } : {}) });
+  }
+  const files = new Set<string>();
+  const assignments: Array<{ fileKey: string; rowKey: string }> = [];
+  for (const entry of value.assignments) {
+    if (!entry || typeof entry.fileKey !== "string" || !/^(sync:[a-zA-Z0-9_-]{1,100}|id:[0-9]+)$/.test(entry.fileKey) ||
+        files.has(entry.fileKey) || typeof entry.rowKey !== "string" || !keys.has(entry.rowKey)) return null;
+    files.add(entry.fileKey);
+    assignments.push({ fileKey: entry.fileKey, rowKey: entry.rowKey });
+  }
+  return { rows, assignments };
+}
+
+router.get("/invoice-attachments/layout/:declarationBaseNumber", (req, res) => {
+  try {
+    const base = String(req.params.declarationBaseNumber || "");
+    if (!/^[a-zA-Z0-9]{1,14}$/.test(base)) return res.status(400).json({ error: "Invalid declaration number" });
+    if (!sqlite) return res.status(503).json({ error: "Local attachment layout unavailable" });
+    const stored = sqlite.prepare("SELECT layout_json FROM invoice_attachment_layouts WHERE declaration_base_number = ?").get(base) as { layout_json: string } | undefined;
+    const layout = stored ? validateAttachmentLayout(JSON.parse(stored.layout_json)) : null;
+    if (stored && !layout) return res.status(500).json({ error: "Invalid stored attachment layout" });
+    return res.json({ layout });
+  } catch (error) {
+    console.error("Attachment layout read failed:", error);
+    return res.status(500).json({ error: "Unable to read attachment layout" });
+  }
+});
+
+router.put("/invoice-attachments/layout/:declarationBaseNumber", (req, res) => {
+  try {
+    if (req.user?.role === "client") return res.status(403).json({ error: "Client users have read-only access to attachments" });
+    const base = String(req.params.declarationBaseNumber || "");
+    if (!/^[a-zA-Z0-9]{1,14}$/.test(base)) return res.status(400).json({ error: "Invalid declaration number" });
+    const layout = validateAttachmentLayout(req.body);
+    if (!layout) return res.status(400).json({ error: "Invalid attachment layout" });
+    if (!sqlite) return res.status(503).json({ error: "Local attachment layout unavailable" });
+    sqlite.prepare(`INSERT INTO invoice_attachment_layouts (declaration_base_number, layout_json, updated_at)
+      VALUES (?, ?, ?) ON CONFLICT(declaration_base_number) DO UPDATE SET layout_json=excluded.layout_json, updated_at=excluded.updated_at`)
+      .run(base, JSON.stringify(layout), Date.now());
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("Attachment layout save failed:", error);
+    return res.status(500).json({ error: "Unable to save attachment layout" });
+  }
+});
+
 router.get("/invoice-attachments/:declarationBaseNumber", async (req, res) => {
   try {
     const declarationBaseNumber = String(req.params.declarationBaseNumber || "").trim();
@@ -335,7 +391,7 @@ router.get("/invoice-attachments/:declarationBaseNumber", async (req, res) => {
           isNull(invoiceAttachmentsTable.deletedAt)
         )
       )
-      .orderBy(desc(invoiceAttachmentsTable.createdAt));
+      .orderBy(asc(invoiceAttachmentsTable.createdAt), asc(invoiceAttachmentsTable.id));
 
     return res.json(attachments.map(formatAttachment));
   } catch (err) {
@@ -419,6 +475,34 @@ router.post("/invoice-attachments", async (req, res) => {
     return res.status(201).json(formatAttachment(attachment));
   } catch (err) {
     console.error(err);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Nature is stored in the existing category column and follows metadata sync.
+router.patch("/invoice-attachments/:id", async (req, res) => {
+  try {
+    if (req.user?.role === "client") return res.status(403).json({ error: "Client users have read-only access to attachments" });
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid attachment id" });
+    if (typeof req.body.category !== "string" || req.body.category.trim().length > 200) {
+      return res.status(400).json({ error: "Attachment nature must be a string of at most 200 characters" });
+    }
+    const attachmentDb = db as LedgerSqliteDb;
+    const [existing] = await attachmentDb.select().from(invoiceAttachmentsTable)
+      .where(and(eq(invoiceAttachmentsTable.id, id), isNull(invoiceAttachmentsTable.deletedAt))).limit(1);
+    if (!existing) return res.status(404).json({ error: "Attachment not found" });
+    const category = req.body.category.trim() || "other";
+    if (category === existing.category) return res.json(formatAttachment(existing));
+    const [attachment] = await attachmentDb.update(invoiceAttachmentsTable)
+      .set({ category, updatedAt: new Date() })
+      .where(and(eq(invoiceAttachmentsTable.id, id), isNull(invoiceAttachmentsTable.deletedAt))).returning();
+    if (!attachment) return res.status(404).json({ error: "Attachment not found" });
+    const invoiceId = await resolveAttachmentInvoiceId(attachment);
+    await createAttachmentAuditLog({ req, invoiceId, attachmentAction: "updated", fileName: attachment.fileName, category });
+    return res.json(formatAttachment(attachment));
+  } catch (error) {
+    console.error(error);
     return res.status(500).json({ error: "Internal server error" });
   }
 });

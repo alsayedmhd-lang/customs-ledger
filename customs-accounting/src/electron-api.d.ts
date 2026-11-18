@@ -72,6 +72,7 @@ declare global {
         error?: string;
       }>;
 
+      runPrintPreviewCommand?: (command: "ready" | "save" | "zoom-in" | "zoom-out" | "reset-zoom" | "fullscreen" | "close" | "undo" | "redo" | "cut" | "copy" | "paste" | "selectAll") => void;
       openExternalPrintWindow?: (url: string) => Promise<unknown>;
       openExternalFile?: (relativePath: string) => Promise<unknown>;
     };

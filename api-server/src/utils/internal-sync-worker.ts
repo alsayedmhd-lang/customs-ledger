@@ -1,3 +1,4 @@
+import { ensureAdvanceAllocationTables } from "./advance-payment-sqlite";
 import { ensureInternalSchemaCompatibility } from "./internal-schema-compatibility";
 import { withSyncLock, guardSyncClient } from "./sync-operation-lock";
 import { ensureLocalTemplateNumbers, ensurePgTemplateNumbers } from "./template-numbering";
@@ -29,7 +30,16 @@ let pullInFlight = false;
 
 export function isInternalSyncRunning() { return inFlight !== null || pullInFlight; }
 
+function assertInternalAdvanceCompatibility() {
+  if (!sqlite) return;
+  ensureAdvanceAllocationTables(sqlite);
+  if (sqlite.prepare("SELECT 1 FROM advance_receipt_conversions LIMIT 1").get()) {
+    throw new Error("توجد دفعات موزّعة لا يدعمها الخادم الداخلي. / The internal server cannot synchronize allocated advances.");
+  }
+}
+
 async function unlockedInternalBidirectionalOnce(connectionString: string) {
+  assertInternalAdvanceCompatibility();
   if (inFlight || pullInFlight) throw new Error("An internal sync is already in progress");
   pullInFlight = true;
   try {
@@ -55,6 +65,7 @@ async function unlockedInternalBidirectionalOnce(connectionString: string) {
 }
 
 function unlockedInternalLocalToServerOnce(connectionString: string) {
+  assertInternalAdvanceCompatibility();
   if (pullInFlight) throw new Error("An internal server pull is in progress");
   if (inFlight) return inFlight;
   inFlight = performInternalPush(connectionString).finally(() => { inFlight = null; });
@@ -66,6 +77,7 @@ function unlockedInternalLocalToServerOnce(connectionString: string) {
 // Complete invoice line lists include removals; absence in other business
 // tables is not treated as a deletion.
 async function unlockedInternalServerToLocalOnce(connectionString: string) {
+  assertInternalAdvanceCompatibility();
   if (inFlight || pullInFlight) throw new Error("An internal sync is already in progress");
   pullInFlight = true;
   try {

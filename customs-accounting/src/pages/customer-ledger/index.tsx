@@ -1,5 +1,8 @@
+import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
+import { getClientInvoiceReference, getLedgerReferenceValue, invoiceReferenceLabels } from "@/lib/client-invoice-reference";
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useAuth } from "@/lib/auth-context";
 import { useLanguage } from "@/lib/language-context";
@@ -28,6 +31,8 @@ type LedgerRow = {
   descriptionAr?: string;
   descriptionEn?: string;
   referenceNumber?: string;
+  shipmentRef?: string | null;
+  billOfLading?: string | null;
   debit?: number | string;
   credit?: number | string;
   balanceImpact?: number | string;
@@ -56,6 +61,8 @@ export default function CustomerLedgerPage() {
   const { user } = useAuth();
   const { t, lang, currencySymbol } = useLanguage();
   const isAR = lang === "ar";
+  const invoiceReference = getClientInvoiceReference();
+  const referenceLabel = invoiceReferenceLabels[invoiceReference];
   const tr = (ar: string, en: string) => (isAR ? ar : en);
   const [data, setData] = useState<LedgerRow[]>([]);
   const [openingBalance, setOpeningBalance] = useState(0);
@@ -70,8 +77,10 @@ export default function CustomerLedgerPage() {
   const [hasSelectedClient, setHasSelectedClient] = useState(false);
   const [fromDate, setFromDate] = useState(() => getDefaultDateRange().from);
   const [toDate, setToDate] = useState(() => getDefaultDateRange().to);
+  const [invoiceStatus, setInvoiceStatus] = useState("");
   const [referenceSearch, setReferenceSearch] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const ledgerRequest = useRef(0);
 
   const isClient = user?.role === "client";
   const effectiveClientId = clientId;
@@ -94,6 +103,8 @@ export default function CustomerLedgerPage() {
         ? clients.find((c) => Number(c.id) === Number(nextClientId)) ?? null
         : null;
 
+    ledgerRequest.current += 1;
+    setIsLoading(false);
     setClientId(nextClientId);
     setSelectedClientState(nextClient);
     setLedgerClient(nextClient);
@@ -145,9 +156,10 @@ export default function CustomerLedgerPage() {
   );
   const isSearchDisabled = !hasSelectedClient || !effectiveClientId || isLoading;
 
-  const loadLedger = async () => {
+  const loadLedger = useCallback(async (status = invoiceStatus) => {
     if (!effectiveClientId) return;
 
+    const request = ++ledgerRequest.current;
     setIsLoading(true);
 
     try {
@@ -155,6 +167,7 @@ export default function CustomerLedgerPage() {
         from: fromDate,
         to: toDate,
         q: referenceSearch.trim(),
+        invoiceStatus: status,
       });
       const requestUrl = `${apiBase}/api/customer-ledger/${effectiveClientId}?${params.toString()}`;
 
@@ -165,26 +178,42 @@ export default function CustomerLedgerPage() {
 
       if (!res.ok) throw new Error(`Failed to load customer ledger: ${res.status}`);
 
+      if (request !== ledgerRequest.current) return;
       setData(Array.isArray(json) ? json : json.rows ?? []);
       setOpeningBalance(Number(json.openingBalance ?? 0));
       setLedgerClient(json.client ?? null);
     } catch (err) {
       console.error(err);
     } finally {
-      setIsLoading(false);
+      if (request === ledgerRequest.current) setIsLoading(false);
     }
-  };
+  }, [apiBase, effectiveClientId, fromDate, toDate, referenceSearch, invoiceStatus, token]);
 
   useEffect(() => {
-    if (!isClient || !hasSelectedClient || !effectiveClientId) return;
-    loadLedger();
-  }, [isClient, hasSelectedClient, effectiveClientId]);
+    if (!hasSelectedClient || !effectiveClientId) return;
+    void loadLedger();
+    const refresh = () => { void loadLedger(); };
+    window.addEventListener("ledger-receipt-saved", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener("ledger-receipt-saved", refresh);
+      window.removeEventListener("focus", refresh);
+      ledgerRequest.current += 1;
+    };
+  }, [hasSelectedClient, effectiveClientId, loadLedger]);
 
   const openPrintPage = () => {
   if (!effectiveClientId) return;
 
   (window as any).electronAPI?.openExternalPrintWindow?.(
-    `#/customer-ledger/print?clientId=${effectiveClientId}&from=${fromDate}&to=${toDate}&q=${encodeURIComponent(referenceSearch)}`
+    `#/customer-ledger/print?${new URLSearchParams({
+      clientId: String(effectiveClientId),
+      from: fromDate,
+      to: toDate,
+      q: referenceSearch,
+      invoiceReference,
+      invoiceStatus,
+    })}`
   );
 };
 
@@ -222,7 +251,7 @@ return (
       <button
         type="button"
         onClick={openPrintPage}
-        disabled={!effectiveClientId}
+        disabled={!effectiveClientId || isLoading}
         className="h-[44px] px-7 rounded-xl bg-primary text-primary-foreground shadow hover:bg-primary/90 transition flex items-center gap-2 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
       >
         <Printer className="w-4 h-4" />
@@ -247,8 +276,8 @@ return (
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 p-4 items-end">
-          <div className="md:col-span-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-12 gap-3 p-4 items-end">
+          <div className="xl:col-span-3">
             <label className="text-sm font-medium text-muted-foreground">{tr("العميل", "Client")}</label>
             {isClient ? (
               <div className="w-full border border-border rounded-xl px-3 py-1.5 mt-1 text-sm bg-muted/30 text-foreground min-h-[42px]">
@@ -258,6 +287,7 @@ return (
               </div>
             ) : (
             <select
+              disabled={isLoading}
               className="w-full h-[38px] border border-border rounded-xl px-3 mt-1 text-sm bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
               value={clientId}
               onChange={(e) => {
@@ -275,7 +305,7 @@ return (
             )}
           </div>
 
-          <div className="md:col-span-2">
+          <div className="xl:col-span-2">
             <label className="text-sm font-medium text-muted-foreground">
               {tr("من تاريخ", "From date")}
             </label>
@@ -287,7 +317,7 @@ return (
             />
           </div>
 
-          <div className="md:col-span-2">
+          <div className="xl:col-span-2">
             <label className="text-sm font-medium text-muted-foreground">
               {tr("إلى تاريخ", "To date")}
             </label>
@@ -299,7 +329,19 @@ return (
             />
           </div>
 
-          <div className="md:col-span-4">
+          <div className="xl:col-span-2">
+            <InvoiceStatusFilter
+              value={invoiceStatus}
+              disabled={isLoading}
+              onChange={(value) => {
+                setInvoiceStatus(value);
+              }}
+              includeDefault
+              className="w-full h-[38px] border border-border rounded-xl px-3 text-sm bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+            />
+          </div>
+
+          <div className="xl:col-span-2">
             <label className="text-sm font-medium text-muted-foreground">
               {tr(
                 "رقم الفاتورة أو سند القبض أو البيان أو البوليصة",
@@ -319,9 +361,9 @@ return (
 
          <button
             type="button"
-            onClick={loadLedger}
+            onClick={() => void loadLedger()}
             disabled={isSearchDisabled}
-            className="md:col-span-1 h-[38px] rounded-xl bg-primary text-primary-foreground shadow hover:bg-primary/90 transition text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+            className="xl:col-span-1 h-[38px] rounded-xl bg-primary text-primary-foreground shadow hover:bg-primary/90 transition text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isLoading ? tr("...", "...") : tr("بحث", "Search")}
           </button>
@@ -409,8 +451,10 @@ return (
         <table className="w-full text-sm">
           <thead className="sticky top-0 z-10 bg-card">
             <tr className="bg-muted/30 border-b border-border text-muted-foreground">
+              <RowNumberHead />
               <th className="p-3 text-right">{tr("التاريخ", "Date")}</th>
               <th className="p-3 text-right">{tr("النوع", "Type")}</th>
+              <th className="p-3 text-right">{tr(`${referenceLabel.ar} أو رقم السند`, `${referenceLabel.en} or Receipt No.`)}</th>
               <th className="p-3 text-right">{tr("مدين", "Debit")}</th>
               <th className="p-3 text-right">{tr("دائن", "Credit")}</th>
               <th className="p-3 text-right">{tr("الرصيد", "Balance")}</th>
@@ -424,8 +468,10 @@ return (
               return (
                 <>
                   <tr className="border-b border-border bg-muted/30">
+                    <RowNumberCell />
                     <td className="p-3 text-muted-foreground/60">—</td>
                     <td className="p-3 font-semibold">{tr("رصيد سابق", "Opening balance")}</td>
+                    <td className="p-3 text-muted-foreground">—</td>
                     <td className="p-3">{showAmounts ? formatCurrency(0, currencySymbol, lang) : hiddenAmount}</td>
                     <td className="p-3">{showAmounts ? formatCurrency(0, currencySymbol, lang) : hiddenAmount}</td>
                     <td className="p-3 font-bold text-blue-700">
@@ -433,11 +479,12 @@ return (
                     </td>
                   </tr>
 
-                  {filteredData.map((row) => {
+                  {filteredData.map((row, rowIndex) => {
                     balance += Number(row.balanceImpact ?? 0);
 
                     return (
                       <tr key={row.id} className="border-b border-border hover:bg-muted/50">
+                        <RowNumberCell value={rowIndex + 1} />
                         <td className="p-3">{row.entryDate}</td>
 
                         <td className="p-3">
@@ -449,6 +496,8 @@ return (
                             ? tr("دفعة مقدمة", "Advance payment")
                             : row.entryType}
                         </td>
+
+                        <td className="p-3 break-all">{getLedgerReferenceValue(row, invoiceReference) || "—"}</td>
 
                         <td className="p-3 font-medium">
                           {showAmounts ? formatCurrency(Number(row.debit || 0), currencySymbol, lang) : hiddenAmount}
@@ -467,7 +516,7 @@ return (
 
                   {filteredData.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="p-8 text-center text-muted-foreground">
+                      <td colSpan={7} className="p-8 text-center text-muted-foreground">
                         {tr("اختر العميل ثم اضغط بحث لعرض الحركات", "Select a client, then search to view transactions")}
                       </td>
                     </tr>

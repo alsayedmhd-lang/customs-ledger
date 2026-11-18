@@ -1,15 +1,18 @@
+import { receiptPartyName, readReceiptPartyColumn, RECEIPT_PARTY_STORAGE_KEY, type ReceiptPartyColumn } from "@/lib/receipt-party";
+import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
 import { motion } from "framer-motion";
-import { useListReceipts, useDeleteReceipt, getListReceiptsQueryKey, useListClients } from "@workspace/api-client-react";
+import { useListReceipts, useDeleteReceipt, getListReceiptsQueryKey, getListInvoicesQueryKey, getGetInvoiceQueryKey, useListClients } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth-context";
 import { useLanguage } from "@/lib/language-context";
 import {
+  ChevronDown,
   Plus,
   Search,
   Printer,
@@ -34,6 +37,17 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+
+type ReceiptAllocation = {
+  invoiceId: number;
+  invoiceNumber: string;
+  amount: number;
+  remainingAfterReversal: number;
+};
+
+function receiptAllocations(receipt: { id: number } | undefined): ReceiptAllocation[] {
+  return (receipt as { allocations?: ReceiptAllocation[] } | undefined)?.allocations ?? [];
+}
 
 const PAYMENT_METHOD_ICONS: Record<string, React.ReactNode> = {
   cash: <Banknote className="w-4 h-4" />,
@@ -60,7 +74,7 @@ export default function ReceiptsList() {
     } catch { /* Use default widths when storage is unavailable. */ }
     return defaultColumnWidths;
   });
-  const tableRef = useRef<HTMLTableElement>(null);
+  const { tableRef, tableWidth, bindTableRef } = useNumberedTableLayout();
   const columnDrag = useRef<{ index: number; x: number; width: number; widths: number[]; rtl: boolean } | null>(null);
   useEffect(() => {
     try { localStorage.setItem(columnStorageKey, JSON.stringify(columnWidths)); } catch { /* Layout remains usable without storage. */ }
@@ -75,7 +89,7 @@ export default function ReceiptsList() {
       onPointerDown={(event) => {
         if (event.button !== 0 || !tableRef.current) return;
         event.preventDefault(); event.stopPropagation();
-        columnDrag.current = { index, x: event.clientX, width: tableRef.current.getBoundingClientRect().width, widths: [...columnWidths], rtl: getComputedStyle(tableRef.current).direction === "rtl" };
+        columnDrag.current = { index, x: event.clientX, width: Math.max(1, tableRef.current.getBoundingClientRect().width - 32), widths: [...columnWidths], rtl: getComputedStyle(tableRef.current).direction === "rtl" };
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
       onPointerMove={(event) => {
@@ -109,6 +123,10 @@ export default function ReceiptsList() {
 
   const isAR = lang === "ar";
   const tr = (ar: string, en: string) => (isAR ? ar : en);
+  const [partyColumn, setPartyColumn] = useState<ReceiptPartyColumn>(readReceiptPartyColumn);
+  useEffect(() => {
+    try { localStorage.setItem(RECEIPT_PARTY_STORAGE_KEY, partyColumn); } catch {}
+  }, [partyColumn]);
   const [search, setSearch] = useState("");
   function formatDateInput(date: Date) {
   const year = date.getFullYear();
@@ -131,6 +149,7 @@ export default function ReceiptsList() {
   const [toDate, setToDate] = useState(() => getDefaultDateRange().to);
   
   const [paymentMethodFilter, setPaymentMethodFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [showAmounts, setShowAmounts] = useState(false);
   const hidden = <span className="tracking-widest opacity-35 font-mono">••••••</span>;
@@ -148,7 +167,7 @@ const paymentMethodLabel: Record<string, string> = {
 
 const receiptStatusLabel: Record<string, string> = {
   draft: tr("مسودة", "Draft"),
-  issued: tr("صادر", "Issued"),
+  issued: tr("مقبوض", "Received"),
   cancelled: tr("ملغى", "Cancelled"),
 };
 
@@ -158,41 +177,78 @@ const receiptStatusClass: Record<string, string> = {
   issued: "bg-emerald-500/10 text-emerald-400 border-emerald-500/30",
 };
 
-const getClientName = (receipt: { clientName?: string | null; clientId?: number | null }) => {
-  if (receipt.clientName && receipt.clientName.trim()) return receipt.clientName;
-
-  const client = (clients ?? []).find((c) => c.id === receipt.clientId);
-  return client?.name || tr("لا يوجد", "None");
-};
+const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
+  receiptPartyName(receipt, clients ?? [], partyColumn);
 
   const filtered = (receipts ?? []).filter((r) => {
     const q = search.toLowerCase();
     const receiptDate = String((r as any).receiptDate || (r as any).receivedAt || "").slice(0, 10);
     return (
       ((r.receiptNumber ?? "").toLowerCase().includes(q) ||
-        getClientName(r).toLowerCase().includes(q) ||
+        receiptPartyName(r, clients ?? [], "client").toLowerCase().includes(q) ||
+        receiptPartyName(r, clients ?? [], "importerExporter").toLowerCase().includes(q) ||
         (r.invoiceNumber?.toLowerCase().includes(q) ?? false) ||
         (r.notes?.toLowerCase().includes(q) ?? false)) &&
       (!fromDate || receiptDate >= fromDate) &&
       (!toDate || receiptDate <= toDate) &&
-      (!paymentMethodFilter || r.paymentMethod === paymentMethodFilter)
+      (!paymentMethodFilter || r.paymentMethod === paymentMethodFilter) &&
+      (!statusFilter || ((r as any).status || "draft") === statusFilter)
     );
   });
 
-  const issuedReceipts = filtered.filter((r) => (r as any).status === "issued");
-  const totalAmount = issuedReceipts.reduce((sum, r) => sum + r.amount, 0);
+  const receiptStatusTotals = [
+    { status: "issued", color: "text-emerald-600 dark:text-emerald-400" },
+    { status: "draft", color: "text-amber-600 dark:text-amber-400" },
+    { status: "cancelled", color: "text-rose-600 dark:text-rose-400" },
+  ].map((entry) => ({
+    ...entry,
+    total: filtered.reduce((sum, receipt) =>
+      sum + (((receipt as any).status || "draft") === entry.status ? Number(receipt.amount) || 0 : 0), 0),
+  }));
+
+  const deleteAllocations = receiptAllocations(receipts?.find((receipt) => receipt.id === deleteId));
+
+  const renderAllocatedInvoices = (allocations: ReceiptAllocation[]) => {
+    if (allocations.length === 0) return <span className="text-xs italic">{t("independentPayment")}</span>;
+    if (allocations.length === 1) {
+      return <bdi className="rounded bg-muted px-2 py-1 font-mono text-xs">{allocations[0].invoiceNumber}</bdi>;
+    }
+    return (
+      <details className="text-xs">
+        <summary className="cursor-pointer text-primary underline">{tr("عرض التوزيع", "View allocation")} ({allocations.length})</summary>
+        <ul className="mt-1 space-y-1">
+          {allocations.map((allocation) => (
+            <li key={allocation.invoiceId} className="flex flex-wrap gap-x-2">
+              <bdi className="font-mono">{allocation.invoiceNumber}</bdi>
+              <span>{showAmounts ? formatCurrency(allocation.amount, undefined, lang) : hidden}</span>
+            </li>
+          ))}
+        </ul>
+      </details>
+    );
+  };
 
   const handleDelete = async () => {
-    if (deleteId == null) return;
+    if (deleteId == null || deleteReceiptMutation.isPending) return;
 
     try {
       await deleteReceiptMutation.mutateAsync({ id: deleteId });
-      queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
-      toast({ title: t("delete"), description: t("receipts") });
-    } catch {
+      void queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
+      void queryClient.invalidateQueries({ queryKey: getListInvoicesQueryKey() });
+      void queryClient.invalidateQueries({ queryKey: ["client-statement"] });
+      void queryClient.invalidateQueries({ queryKey: ["customer-ledger-print"] });
+      void queryClient.invalidateQueries({ queryKey: ["trash-receipts"] });
+      for (const allocation of deleteAllocations) {
+        void queryClient.invalidateQueries({ queryKey: getGetInvoiceQueryKey(allocation.invoiceId) });
+      }
+      toast({ title: tr("تم حذف سند القبض", "Receipt deleted"), duration: 3000 });
+    } catch (error) {
+      const detail = (error as { data?: { error?: string; errorEn?: string } }).data;
       toast({
-        title: tr("خطأ", "Error"),
-        description: tr("فشل حذف سند القبض", "Failed to delete receipt"),
+        duration: 3000,
+        title: tr("تعذر حذف سند القبض", "Unable to delete receipt"),
+        description: (isAR ? detail?.error : detail?.errorEn ?? detail?.error)
+          || tr("فشل حذف سند القبض", "Failed to delete receipt"),
         variant: "destructive",
       });
     } finally {
@@ -233,17 +289,23 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
       <motion.div
         initial={{ opacity: 0, y: -8 }}
         animate={{ opacity: 1, y: 0 }}
-        className="bg-card rounded-2xl border border-border p-5 flex items-center gap-4"
+        className="bg-card rounded-2xl border border-border p-4 flex flex-wrap items-center gap-4"
       >
         <div className="bg-green-100 text-green-700 p-3 rounded-xl">
           <ReceiptText className="w-6 h-6" />
         </div>
 
-        <div>
-          <p className="text-sm text-muted-foreground">{t("totalCollected")}</p>
-          <p className="text-2xl font-bold text-foreground">
-            {showAmounts ? formatCurrency(totalAmount, undefined, lang) : hidden}
-          </p>
+        <div className="min-w-0 flex-1 grid grid-cols-1 sm:grid-cols-3 gap-x-5 gap-y-3">
+          {receiptStatusTotals.map(({ status, color, total }) => (
+            <div key={status} className="min-w-0">
+              <p className="text-xs text-muted-foreground mb-1">
+                {tr("إجمالي", "Total")} {receiptStatusLabel[status]}
+              </p>
+              <p className={`text-xl font-bold truncate ${color}`}>
+                {showAmounts ? formatCurrency(total, undefined, lang) : hidden}
+              </p>
+            </div>
+          ))}
         </div>
 
         <div className="ms-auto text-end">
@@ -252,7 +314,7 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
         </div>
       </motion.div>
 
-      <div className="grid grid-cols-1 md:grid-cols-[1.8fr_140px_140px_160px] gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[minmax(200px,1fr)_140px_140px_150px_130px] gap-3">
         <div className="relative">
           <Search className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground w-4 h-4" />
           <Input
@@ -274,6 +336,17 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
           <option value="transfer">{t("transfer")}</option>
           <option value="check">{t("check")}</option>
         </select>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          aria-label={tr("حالة السند", "Receipt status")}
+          className="h-10 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
+        >
+          <option value="">{tr("كل الحالات", "All statuses")}</option>
+          <option value="issued">{receiptStatusLabel.issued}</option>
+          <option value="draft">{receiptStatusLabel.draft}</option>
+          <option value="cancelled">{receiptStatusLabel.cancelled}</option>
+        </select>
       </div>
 
       {isLoading ? (
@@ -291,39 +364,53 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
       ) : (
         <div className="bg-card rounded-2xl border border-border overflow-hidden">
           <ResizableScrollArea storageKey="receipts-index" maxHeight={490}>
-            <table ref={tableRef} className="w-full table-fixed text-sm [&_th]:text-center [&_td]:text-center [&_th]:align-middle [&_td]:align-middle [&_th]:whitespace-nowrap [&_th]:px-3 [&_td]:px-3 [&_td]:overflow-hidden [&_td]:text-ellipsis [&_tr>td:nth-child(2)]:text-left">
+            <table ref={bindTableRef} className="w-full table-fixed text-sm [&_th]:text-center [&_td]:text-center [&_th]:align-middle [&_td]:align-middle [&_th]:whitespace-nowrap [&_th]:px-3 [&_td]:px-3 [&_td]:overflow-hidden [&_td]:text-ellipsis">
               <colgroup>
+                <RowNumberCol />
                 {columnWidths.map((width, index) => (
-                  <col key={index} style={{ width: `${width}%` }} />
+                  <col key={index} style={{ width: tableWidth > 32 ? `${(tableWidth - 32) * width / 100}px` : `${width}%` }} />
                 ))}
               </colgroup>
               <thead className="sticky top-0 z-10">
                 <tr className="border-b border-border bg-muted/40">
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <RowNumberHead />
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("رقم السند", "Receipt No")}
                   {columnHandle(0)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
-                    {tr("العميل", "Client")}
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
+                    <div className="relative min-w-0">
+                      <select
+                        value={partyColumn}
+                        onChange={(event) => setPartyColumn(event.target.value === "importerExporter" ? "importerExporter" : "client")}
+                        aria-label={tr("عرض العميل أو المستورد/المصدر", "Show client or importer/exporter")}
+                        dir={isAR ? "rtl" : "ltr"}
+                        className="w-full min-w-0 cursor-pointer appearance-none rounded border-0 bg-transparent py-1 ps-1 pe-4 text-center text-xs font-semibold text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      >
+                        <option className="bg-background text-foreground" value="client">{tr("العميل", "Client")}</option>
+                        <option className="bg-background text-foreground" value="importerExporter">{tr("المستورد/المصدر", "Importer/Exporter")}</option>
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute end-0 top-1/2 h-3 w-3 -translate-y-1/2" />
+                    </div>
                   {columnHandle(1)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("الفاتورة", "Invoice")}
                   {columnHandle(2)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("المبلغ", "Amount")}
                   {columnHandle(3)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("طريقة الدفع", "Payment Method")}
                   {columnHandle(4)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("الحالة", "Status")}
                   {columnHandle(5)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("المستلم", "Received By")}
                   {columnHandle(6)}</th>
-                  <th className="relative text-start px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("التاريخ", "Date")}
                   {columnHandle(7)}</th>
-                  <th className="relative text-end px-4 py-3 font-semibold text-muted-foreground">
+                  <th className="relative text-center px-4 py-3 font-semibold text-muted-foreground">
                     {tr("الإجراءات", "Actions")}
                   {columnHandle(8)}</th>
                 </tr>
@@ -338,6 +425,7 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
                     transition={{ delay: i * 0.04 }}
                     className="border-b border-border/50 last:border-0 hover:bg-muted/30 transition-colors"
                   >
+                    <RowNumberCell value={i + 1} />
                     <td className="px-4 py-3">
                       <Link
                         href={`/receipts/${receipt.id}/edit`}
@@ -348,7 +436,7 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
                     </td>
 
                     <td className="px-4 py-3 font-medium">
-                      {getClientName(receipt)}
+                      {getPartyName(receipt)}
                     </td>
 
                     <td className="px-4 py-3 text-muted-foreground">
@@ -357,7 +445,7 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
                           {receipt.invoiceNumber}
                         </span>
                       ) : (
-                        <span className="text-xs italic">{t("independentPayment")}</span>
+                        renderAllocatedInvoices(receiptAllocations(receipt))
                       )}
                     </td>
 
@@ -398,9 +486,10 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
                         <Button
                           type="button"
                           onClick={() => {
-                            (window as any).electronAPI?.openExternalPrintWindow?.(
-                              `#/receipts/${receipt.id}/print`
-                            );
+                            const route = `#/receipts/${receipt.id}/print?party=${partyColumn}`;
+                            const openPrintWindow = (window as any).electronAPI?.openExternalPrintWindow;
+                            if (openPrintWindow) openPrintWindow(route);
+                            else window.open(route, "_blank", "noopener,noreferrer");
                           }}
                           variant="ghost"
                           size="icon"
@@ -446,20 +535,41 @@ const getClientName = (receipt: { clientName?: string | null; clientId?: number 
         </div>
       )}
 
-      <AlertDialog open={deleteId !== null} onOpenChange={() => setDeleteId(null)}>
+      <AlertDialog open={deleteId !== null} onOpenChange={(open) => {
+        if (!open && !deleteReceiptMutation.isPending) setDeleteId(null);
+      }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("deleteReceiptTitle")}</AlertDialogTitle>
             <AlertDialogDescription>{tr("سيتم تحويل سند القبض إلى ملغى ثم نقله إلى سلة المحذوفات وإلغاء أثره في التحصيل. هل تريد المتابعة؟", "This receipt will be cancelled and moved to trash, removing its collection effect. Continue?")}</AlertDialogDescription>
           </AlertDialogHeader>
 
+          {deleteAllocations.length > 0 && (
+            <div className="max-h-48 overflow-y-auto rounded border p-3 text-sm">
+              <p className="mb-2 font-medium">{tr("رصيد الفواتير بعد عكس التوزيع", "Invoice balances after reversal")}</p>
+              <ul className="space-y-1">
+                {deleteAllocations.map((allocation) => (
+                  <li key={allocation.invoiceId} className="flex justify-between gap-2">
+                    <bdi className="font-mono">{allocation.invoiceNumber}</bdi>
+                    <span>{showAmounts ? formatCurrency(allocation.remainingAfterReversal, undefined, lang) : hidden}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <AlertDialogFooter className="flex-row-reverse gap-2">
-            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleteReceiptMutation.isPending}>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleDelete}
+              disabled={deleteReceiptMutation.isPending}
+              onClick={(event) => {
+                event.preventDefault();
+                void handleDelete();
+              }}
               className="bg-destructive hover:bg-destructive/90"
             >
-              {t("delete")}
+              {deleteAllocations.length
+                ? tr("عكس التوزيع ونقل إلى السلة", "Reverse allocation and move to trash")
+                : t("delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

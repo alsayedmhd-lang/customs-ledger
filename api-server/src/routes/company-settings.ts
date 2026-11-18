@@ -2,7 +2,7 @@ import { ensureSettingsAccessColumn } from "../utils/ensure-settings-access-colu
 import { parseSettingsAccess, canChangeSettingsField } from "../utils/settings-access-policy";
 import { getLocalDb } from "../utils/local-db";
 import { Router } from "express";
-import { sqlite, companySettingsTable } from "@workspace/db";
+import { sqlite, companySettingsTable, usersTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { requireAuth } from "../middleware/auth";
 import { hashPassword } from "../utils/password";
@@ -41,6 +41,19 @@ function ensureCompanySettingsPrintTitleColumns() {
     ["statement_title_en_font_size", "ALTER TABLE company_settings ADD COLUMN statement_title_en_font_size INTEGER DEFAULT 14"],
     ["customer_ledger_title_en_font_size", "ALTER TABLE company_settings ADD COLUMN customer_ledger_title_en_font_size INTEGER DEFAULT 14"],
 
+    ["invoice_stamp_size", "ALTER TABLE company_settings ADD COLUMN invoice_stamp_size INTEGER DEFAULT 150"],
+    ["invoice_logo_offset", "ALTER TABLE company_settings ADD COLUMN invoice_logo_offset INTEGER DEFAULT 0"],
+    ["receipt_logo_offset", "ALTER TABLE company_settings ADD COLUMN receipt_logo_offset INTEGER DEFAULT 0"],
+    ["statement_logo_offset", "ALTER TABLE company_settings ADD COLUMN statement_logo_offset INTEGER DEFAULT 0"],
+    ["summary_logo_offset", "ALTER TABLE company_settings ADD COLUMN summary_logo_offset INTEGER DEFAULT 0"],
+    ["invoice_logo_size_offset", "ALTER TABLE company_settings ADD COLUMN invoice_logo_size_offset INTEGER DEFAULT 0"],
+    ["invoice_stamp_size_offset", "ALTER TABLE company_settings ADD COLUMN invoice_stamp_size_offset INTEGER DEFAULT 0"],
+    ["receipt_logo_size_offset", "ALTER TABLE company_settings ADD COLUMN receipt_logo_size_offset INTEGER DEFAULT 0"],
+    ["receipt_stamp_size_offset", "ALTER TABLE company_settings ADD COLUMN receipt_stamp_size_offset INTEGER DEFAULT 0"],
+    ["statement_logo_size_offset", "ALTER TABLE company_settings ADD COLUMN statement_logo_size_offset INTEGER DEFAULT 0"],
+    ["statement_stamp_size_offset", "ALTER TABLE company_settings ADD COLUMN statement_stamp_size_offset INTEGER DEFAULT 0"],
+    ["summary_logo_size_offset", "ALTER TABLE company_settings ADD COLUMN summary_logo_size_offset INTEGER DEFAULT 0"],
+    ["summary_stamp_size_offset", "ALTER TABLE company_settings ADD COLUMN summary_stamp_size_offset INTEGER DEFAULT 0"],
     ["logo_height", "ALTER TABLE company_settings ADD COLUMN logo_height INTEGER DEFAULT 80"],
     ["invoice_title_visible", "ALTER TABLE company_settings ADD COLUMN invoice_title_visible INTEGER DEFAULT 1"],
     ["invoice_title_align", "ALTER TABLE company_settings ADD COLUMN invoice_title_align TEXT DEFAULT 'center'"],
@@ -147,6 +160,56 @@ router.get("/company-settings", async (_req, res) => {
   }
 });
 
+router.patch("/company-settings/logo-position", requireAuth, async (req, res) => {
+  const fields = Object.keys(req.body ?? {});
+  const field = fields[0];
+  const value = req.body?.[field];
+  const isStamp = field === "invoiceStampSize";
+  const isOffset = [
+    "invoiceLogoSizeOffset",
+    "invoiceStampSizeOffset",
+    "receiptLogoSizeOffset",
+    "receiptStampSizeOffset",
+    "statementLogoSizeOffset",
+    "statementStampSizeOffset",
+    "summaryLogoSizeOffset",
+    "summaryStampSizeOffset",
+    "invoiceLogoOffset", "receiptLogoOffset", "statementLogoOffset", "summaryLogoOffset"].includes(field);
+  if (fields.length !== 1 || !Number.isInteger(value) ||
+      (field === "logoHeight" || isOffset ? Math.abs(value) > 200
+        : (field !== "logoSize" && !isStamp) || value < 40 || value > 200)) {
+    return res.status(400).json({ error: "Invalid print image adjustment" });
+  }
+  const changes = { [field]: value };
+
+  try {
+    const db = getLocalDb();
+    const [actor] = await db.select({ role: usersTable.role, permissions: usersTable.permissions })
+      .from(usersTable).where(eq(usersTable.id, req.user!.userId)).limit(1);
+    const [settings] = await db.select().from(companySettingsTable).limit(1);
+    if (!actor || actor.role === "client") return res.sendStatus(403);
+    if (!settings) return res.sendStatus(404);
+
+    let allowed = actor.permissions?.canTogglePrintBranding === true;
+    if (actor.role === "admin") {
+      try {
+        allowed = canChangeSettingsField(parseSettingsAccess(settings.managerSettingsAccess), field);
+      } catch {
+        allowed = false;
+      }
+    }
+    if (!allowed) return res.sendStatus(403);
+
+    await db.update(companySettingsTable)
+      .set({ ...changes, updatedAt: new Date() })
+      .where(eq(companySettingsTable.id, settings.id));
+    return res.json(changes);
+  } catch (error) {
+    console.error("Failed to save logo position:", error);
+    return res.sendStatus(500);
+  }
+});
+
 router.put("/company-settings", requireAuth, async (req, res) => {
   try {
     ensureMasterPasswordHashColumn();
@@ -181,8 +244,18 @@ router.put("/company-settings", requireAuth, async (req, res) => {
       taxNumber: body.taxNumber,
       logoBase64: body.logoBase64 ?? null,
       logoSize: Number(body.logoSize ?? 80),
-      logoHeight: Number(body.logoHeight ?? 80),
+      ...(body.logoHeight !== undefined ? { logoHeight: Number(body.logoHeight) } : {}),
+      ...(Number.isInteger(body.invoiceLogoOffset) && Math.abs(body.invoiceLogoOffset) <= 200
+        ? { invoiceLogoOffset: body.invoiceLogoOffset } : {}),
+      ...(Number.isInteger(body.receiptLogoOffset) && Math.abs(body.receiptLogoOffset) <= 200
+        ? { receiptLogoOffset: body.receiptLogoOffset } : {}),
+      ...(Number.isInteger(body.statementLogoOffset) && Math.abs(body.statementLogoOffset) <= 200
+        ? { statementLogoOffset: body.statementLogoOffset } : {}),
+      ...(Number.isInteger(body.summaryLogoOffset) && Math.abs(body.summaryLogoOffset) <= 200
+        ? { summaryLogoOffset: body.summaryLogoOffset } : {}),
       stampBase64: body.stampBase64 ?? null,
+      ...(Number.isInteger(body.invoiceStampSize) && body.invoiceStampSize >= 40 && body.invoiceStampSize <= 200
+        ? { invoiceStampSize: body.invoiceStampSize } : {}),
       watermarkBase64: body.watermarkBase64 ?? null,
       showWatermark: body.showWatermark ?? false,
       showStampOnInvoices: body.showStampOnInvoices ?? false,

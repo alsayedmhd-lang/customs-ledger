@@ -1,10 +1,16 @@
+import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
+import { usePrintStampSize } from "@/lib/use-print-stamp-size";
+import { getPrintBrandingAccess } from "@/lib/print-branding-access";
+import { PrintInvoiceStatusMenu, PrintPreviewOptions, usePrintPreference } from "@/components/print-preview-options";
+import { InvoiceStatusCaption, readInvoiceStatus } from "@/components/InvoiceStatusFilter";
+import { getClientInvoiceReference, getInvoiceReferenceValue, invoiceReferenceLabels, readInvoiceReference } from "@/lib/client-invoice-reference";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useAuth } from "@/lib/auth-context";
 import { useState, useEffect } from "react";
 import { useParams, Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
 import { formatCurrency, formatDate, formatNumber, arabicNums, } from "@/lib/utils";
-import { Printer, ArrowRight, ArrowLeft, Stamp } from "lucide-react";
+import { ArrowRight, ArrowLeft } from "lucide-react";
 import Barcode from "react-barcode";
 import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
@@ -36,10 +42,12 @@ function getToken() {
   return sessionStorage.getItem("auth_token");
 }
 
-async function fetchClientStatement(id: number, fromDate = "", toDate = "") {
+async function fetchClientStatement(id: number, fromDate = "", toDate = "", invoiceStatus = "", asOf = "") {
   const query = new URLSearchParams();
+  if (asOf) query.set("asOf", asOf);
   if (fromDate) query.set("from", fromDate);
   if (toDate) query.set("to", toDate);
+  if (invoiceStatus) query.set("invoiceStatus", invoiceStatus);
   const queryString = query.toString();
 
   const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/clients/${id}/statement${queryString ? `?${queryString}` : ""}`, {
@@ -73,12 +81,18 @@ export default function ClientStatement() {
   const params = new URLSearchParams(
     window.location.hash.split("?")[1] || ""
   );
+  const invoiceReference = params.has("invoiceReference")
+    ? readInvoiceReference(params.get("invoiceReference"))
+    : getClientInvoiceReference();
+  const referenceLabel = invoiceReferenceLabels[invoiceReference];
+  const asOf = params.get("asOf") || "";
   const fromDate = params.get("from") || "";
   const toDate = params.get("to") || "";
+  const [invoiceStatus, setInvoiceStatus] = useState(() => readInvoiceStatus(params.get("invoiceStatus")));
 
   const { data: statement, isLoading } = useQuery({
-    queryKey: ["client-statement", clientId, fromDate, toDate],
-    queryFn: () => fetchClientStatement(clientId, fromDate, toDate),
+    queryKey: ["client-statement", clientId, fromDate, toDate, invoiceStatus, asOf],
+    queryFn: () => fetchClientStatement(clientId, fromDate, toDate, invoiceStatus, asOf),
     enabled: Number.isFinite(clientId) && clientId > 0,
   });
   const { lang, currencySymbol } = useLanguage();
@@ -89,6 +103,11 @@ export default function ClientStatement() {
   const canCustomize = user?.permissions?.canCustomizePrintContact;
   const printPhone = canCustomize && user?.phone ? user.phone : settings.phone;
   const printEmail = canCustomize && user?.email ? user.email : settings.email;
+  const brandingAccess = getPrintBrandingAccess(user, settings.managerSettingsAccess);
+  const stamp = usePrintStampSize("statement", brandingAccess.stamp, isAR);
+  const [showLogo, setShowLogo] = usePrintPreference("statement_show_logo", true);
+  const logo = usePrintLogoAdjustment("statement", brandingAccess.logo && showLogo, isAR);
+  const [showWatermark, setShowWatermark] = usePrintPreference("statement_show_watermark", true);
   const [showStamp, setShowStamp] = useState<boolean>(() => {
     try { return sessionStorage.getItem("statement_show_stamp") !== "false"; }
     catch { return true; }
@@ -137,15 +156,16 @@ export default function ClientStatement() {
     );
   });
 
-  let runningBalance = 0;
-    const rows = filteredInvoices.map((inv) => {
-      runningBalance += inv.total;
-      return { ...inv, runningBalance };
-    });
+  const rows = filteredInvoices.map((inv) => {
+    const debitAmount = Number(inv.debitAmount ?? inv.total ?? 0);
+    const paidAmount = Number(inv.paidAmount ?? inv.advancePayment ?? 0);
+    const remainingAmount = inv.status === "paid" || inv.status === "cancelled"
+      ? 0
+      : Math.max(0, Number((debitAmount - paidAmount).toFixed(2)));
+    return { ...inv, debitAmount, paidAmount, remainingAmount };
+  });
 
-    const filteredTotalDue = filteredInvoices
-    .filter((inv) => inv.status !== "cancelled")
-    .reduce((sum, inv) => sum + Number(inv.total ?? 0), 0);
+  const filteredTotalDue = Number(statement.totalDue ?? 0);
 
   const filteredTotalPaid = Number(statement.totalPaid ?? 0);
 
@@ -231,38 +251,23 @@ export default function ClientStatement() {
           `}</style>
 
       {/* Controls */}
-      <div className="print:hidden flex items-center gap-3 p-6 max-w-4xl mx-auto flex-wrap" dir={isAR ? "rtl" : "ltr"}>
-        <button
-          onClick={() => {
-            printFromPreview();
-          }}
-          className="flex items-center gap-2 px-5 py-2 bg-blue-700 text-white rounded-lg font-medium hover:bg-blue-800"
-        >
-          <Printer className="w-4 h-4" />
-          {isAR ? "طباعة " : "Print "}
-        </button>
-        {!isClient && settings.showStampOnStatements && (
-          <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-            <input
-              type="checkbox"
-              checked={stampOverAccountant}
-              onChange={e => toggleStampPosition(e.target.checked)}
-              className="w-4 h-4 accent-blue-700"
-            />
-            <span className="text-sm font-medium text-gray-700">{isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant"}</span>
-          </label>
-        )}
-        {!isClient && settings.showStampOnStatements && (
-          <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-            <input
-              type="checkbox"
-              checked={showStamp}
-              onChange={e => toggleStamp(e.target.checked)}
-              className="w-4 h-4 accent-blue-700"
-            />
-            <Stamp className="w-4 h-4 text-gray-500" />
-            <span className="text-sm font-medium text-gray-700">{isAR ? "إظهار الختم" : "Show Stamp"}</span>
-          </label>
+      <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
+        {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
+        <PrintPreviewOptions isAR={isAR} onPrint={printFromPreview} extraMenus={!asOf && (
+          <PrintInvoiceStatusMenu isAR={isAR} value={invoiceStatus} onChange={(value) => setInvoiceStatus(readInvoiceStatus(value))} />
+        )} options={isClient ? [] : [
+          ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
+          ...(brandingAccess.watermark && settings.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
+          ...(settings.showStampOnStatements ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: toggleStamp } as const] : []),
+          ...(settings.showStampOnStatements ? [{ id: "stampPosition", label: isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant", checked: stampOverAccountant, onChange: toggleStampPosition } as const] : []),
+        ]} />
+        {logo.controls}
+        {stamp.enabled && settings.showStampOnStatements && showStamp && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
+        {asOf && (
+          <p className="text-xs text-muted-foreground">
+            {isAR ? "الحركات حتى التاريخ المحدد حسب السجلات المتاحة. قد تؤثر التعديلات القديمة غير الموثّقة على الرصيد التاريخي."
+              : "Transactions through the selected date use available records. Unrecorded past changes may affect the historical balance."}
+          </p>
         )}
       </div>
         </>
@@ -272,7 +277,7 @@ export default function ClientStatement() {
       {/* ── A4 Statement Document ────────────────────────────────────────────── */}
         <main className="print-content">
         {/* ══ WATERMARK ═══════════════════════════════════════════════════ */}
-        {settings.showWatermark && (
+        {settings.showWatermark && (!brandingAccess.watermark || showWatermark) && (
           <div
             className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none select-none"
             style={{ opacity: 0.07, zIndex: 0 }}
@@ -301,7 +306,7 @@ export default function ClientStatement() {
             </div>
             {/* Center: Logo */}
             <div className="flex flex-col items-center justify-center">
-              <img src={logoSrc} alt={settings.nameAr} className="h-24 w-auto object-contain" />
+              {(!brandingAccess.logo || showLogo) && <img {...logo.logoProps} src={logoSrc} alt={settings.nameAr} className="h-24 w-auto object-contain" />}
             </div>
             {/* Left: English */}
             <div className="text-left">
@@ -360,6 +365,12 @@ export default function ClientStatement() {
               {client.email && <p className="text-sm text-gray-500">{client.email}</p>}
               {client.phone && <p className="text-sm text-gray-500">☎ {client.phone}</p>}
 
+              <InvoiceStatusCaption value={invoiceStatus} />
+              {asOf && (
+                <p className="mt-2 text-xs text-gray-600">
+                  {isAR ? "حتى تاريخ" : "Through date"} <bdi>{formatDateYMD(asOf)}</bdi>
+                </p>
+              )}
               {hasDateRange && (
                 <div className="mt-3 grid grid-cols-2 gap-3 text-xs" dir={isAR ? "rtl" : "ltr"}>
                   <div className="rounded border border-gray-200 bg-gray-50 px-3 py-2 text-center">
@@ -427,12 +438,12 @@ export default function ClientStatement() {
             <thead>
               <tr className="border-y-2 border-gray-700 bg-gray-100">
                 <th className="text-right py-2 px-2 font-bold text-gray-700 w-10">#</th>
-                <th className="text-right py-2 px-3 font-bold text-gray-700">رقم الفاتورة / Invoice No</th>
+                <th className="text-right py-2 px-3 font-bold text-gray-700">{referenceLabel.ar} / {referenceLabel.en}</th>
                 <th className="text-right py-2 px-3 font-bold text-gray-700">التاريخ / Date</th>
                 <th className="text-center py-2 px-2 font-bold text-gray-700">الحالة / Status</th>
                 <th className="text-right py-2 px-3 font-bold text-gray-700">المستورد/المصدر / Importer / Exporter</th>
                 <th className="text-left py-2 px-2 font-bold text-gray-700 w-24">مدين / Debit</th>
-                <th className="text-left py-2 px-2 font-bold text-gray-700 w-24 text-green-700">دفعة مقدمة / Advance</th>
+                <th className="text-left py-2 px-2 font-bold text-gray-700 w-24 text-green-700">المدفوع / Paid</th>
                 <th className="text-left py-2 px-2 font-bold text-gray-700 w-24">الرصيد / Balance</th>
               </tr>
             </thead>
@@ -450,7 +461,7 @@ export default function ClientStatement() {
                       {arabicNums(String(idx + 1).padStart(3, "0"), lang)}
                     </td>
                     <td className="py-2 px-3 text-gray-600">
-                        {(inv as any).invoiceNumber || (inv as any).invoiceNo || "—"}
+                        {getInvoiceReferenceValue(inv, invoiceReference) || "—"}
                       </td>
                       <td className="py-2 px-3 text-gray-600">
                         {formatDate(inv.issueDate, lang)}
@@ -466,15 +477,15 @@ export default function ClientStatement() {
                       </span>
                     </td>
                     <td className="py-2 px-2 text-left font-mono font-bold text-gray-800">
-                      {formatNumber(((inv as any).subtotal ?? 0) + ((inv as any).taxAmount ?? 0) || inv.total, 2, lang)}
+                      {formatNumber(inv.debitAmount, 2, lang)}
                     </td>
                     <td className="py-2 px-2 text-left font-mono font-bold text-green-700">
-                      {(inv as any).advancePayment > 0
-                        ? formatNumber((inv as any).advancePayment, 2, lang)
+                      {inv.paidAmount > 0
+                        ? formatNumber(inv.paidAmount, 2, lang)
                         : <span className="text-gray-300">—</span>}
                     </td>
                     <td className="py-2 px-2 text-left font-mono text-gray-700">
-                      {formatNumber(inv.runningBalance, 2, lang)}
+                      {formatNumber(inv.remainingAmount, 2, lang)}
                     </td>
                   </tr>
                 ))
@@ -537,10 +548,11 @@ export default function ClientStatement() {
               }}
             >
               <img
+                {...stamp.props}
                 src={stampSrc}
                 alt="الختم الرسمي"
                 className="w-auto object-contain"
-                style={{ height: "150px", maxWidth: "230px", opacity: 0.92 }}
+                style={{ height: stamp.size, maxWidth: stamp.size * 230 / 150, opacity: 0.92, pointerEvents: stamp.props.title ? "auto" : undefined }}
               />
             </div>
           )}

@@ -13,7 +13,7 @@ type EnqueueSyncChangeInput = {
   userId?: number | string | null;
 };
 
-export async function enqueueSyncChange({ entityType, entityId, action, payload, userId }: EnqueueSyncChangeInput): Promise<void> {
+export function enqueueSyncChangeInTransaction({ entityType, entityId, action, payload, userId }: EnqueueSyncChangeInput): void {
   if (!sqlite) throw new Error("SQLite unavailable for sync queue");
   ensureSyncQueueTable();
   const now = Date.now();
@@ -26,4 +26,8 @@ export async function enqueueSyncChange({ entityType, entityId, action, payload,
     console.error("Failed to enqueue sync change", { entityType, entityId, action, err });
     throw err;
   }
+}
+
+export async function enqueueSyncChange(input: EnqueueSyncChangeInput): Promise<void> {
+  enqueueSyncChangeInTransaction(input);
 }

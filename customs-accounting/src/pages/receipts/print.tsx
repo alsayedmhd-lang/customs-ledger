@@ -1,7 +1,12 @@
+import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
+import { usePrintStampSize } from "@/lib/use-print-stamp-size";
+import { getPrintBrandingAccess } from "@/lib/print-branding-access";
+import { PrintPreviewOptions, usePrintPreference } from "@/components/print-preview-options";
+import { receiptPartyName, receiptPrintPartyColumn } from "@/lib/receipt-party";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useEffect, useState } from "react";
 import { useParams, Link } from "wouter";
-import { Printer, ArrowRight, ArrowLeft, Stamp } from "lucide-react";
+import { ArrowRight, ArrowLeft } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
 import { PrintDocumentFooter, ReceiptPrintHeader } from "@/components/print-document-parts";
@@ -10,7 +15,6 @@ import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
 import { useAuth } from "@/lib/auth-context";
 import { useGetReceipt, useListClients } from "@workspace/api-client-react";
-import { PrintPreviewShell } from "@/components/print-preview-shell";
 
 // ── Number to English words ───────────────────────────────────────────────────
 const engOnes = [
@@ -154,6 +158,7 @@ const PAYMENT_METHOD_LABELS: Record<string, string> = {
 
 export default function ReceiptPrint() {
   const { id } = useParams<{ id: string }>();
+  const [partyColumn] = useState(receiptPrintPartyColumn);
   const { data: receipt, isLoading } = useGetReceipt(parseInt(id || "0"));
 
   console.log("PRINT RECEIPT ID:", id);
@@ -170,6 +175,15 @@ export default function ReceiptPrint() {
   const printPhone = canCustomize && user?.phone ? user.phone : settings.phone;
   const printEmail = canCustomize && user?.email ? user.email : settings.email;
 
+  const brandingAccess = getPrintBrandingAccess(user, settings.managerSettingsAccess);
+  const stamp = usePrintStampSize("receipt", brandingAccess.stamp, isAR);
+  const [showLogo, setShowLogo] = usePrintPreference("receipt_show_logo", true);
+  const logo = usePrintLogoAdjustment("receipt", brandingAccess.logo && showLogo, isAR);
+  const [showWatermark, setShowWatermark] = usePrintPreference("receipt_show_watermark", true);
+  const [showReceiverSignature, setShowReceiverSignature] = usePrintPreference("receipt_show_receiver_signature", false);
+  const [showAccountantSignature, setShowAccountantSignature] = usePrintPreference("receipt_show_accountant_signature", false);
+  const printUser = user as (typeof user & { signatureBase64?: string; receiverSignatureBase64?: string });
+  const receiverSignature = printUser?.signatureBase64 || printUser?.receiverSignatureBase64;
   const [showStamp, setShowStamp] = useState<boolean>(() => {
     try {
       return localStorage.getItem("receipt_show_stamp") !== "false";
@@ -177,7 +191,6 @@ export default function ReceiptPrint() {
       return true;
     }
   });
-  const [showSignatures, setShowSignatures] = useState(false);
 
   const [stampOverAccountant, setStampOverAccountant] = useState<boolean>(() => {
     try {
@@ -228,6 +241,10 @@ export default function ReceiptPrint() {
   const amountWords = numberToArabicWords(Number(receipt.amount));
   const amountWordsEn = numberToEnglishWords(Number(receipt.amount));
   const receiptNum = receipt.receiptNumber;
+  const allocations = (receipt as { allocations?: { invoiceNumber: string }[] }).allocations ?? [];
+  const invoiceNumbers = receipt.invoiceNumber
+    ? [receipt.invoiceNumber]
+    : [...new Set(allocations.map(({ invoiceNumber }) => invoiceNumber).filter(Boolean))];
 
   return (
     <A4PrintShell
@@ -258,70 +275,36 @@ export default function ReceiptPrint() {
           }
         `}</style>
 
-        <div className="print:hidden flex items-center gap-3 p-6 max-w-4xl mx-auto flex-wrap" dir={isAR ? "rtl" : "ltr"}>
+        <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
 
-        <button
-          onClick={() => {
+
+
+        {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
+        <PrintPreviewOptions isAR={isAR} onPrint={() => {
             const previousTitle = document.title;
             const fileName = `${receipt.receiptNumber} - ${getClientName(receipt)}`.replace(/[\/\\:*?"<>|]/g, "-");
-            void navigator.clipboard.writeText(fileName).catch(() => {});
+            void navigator.clipboard?.writeText(fileName).catch(() => {});
             document.title = fileName;
             printFromPreview();
             setTimeout(() => {
               document.title = previousTitle;
             }, 1000);
-          }}
-          className="flex h-10 items-center gap-2 px-5 bg-blue-700 text-white rounded-lg text-sm font-medium hover:bg-blue-800"
-        >
-          <Printer className="w-4 h-4" />
-          {isAR ? "طباعة السند" : "Print Receipt"}
-        </button>
-
-        {!isClient && settings.showStampOnReceipts && (
-          <label className="flex h-10 items-center gap-2 cursor-pointer px-3 border border-gray-300 rounded-lg bg-white hover:bg-gray-50 select-none">
-            <input
-              type="checkbox"
-              checked={showStamp}
-              onChange={(e) => toggleStamp(e.target.checked)}
-              className="accent-blue-700 w-4 h-4 cursor-pointer"
-            />
-            <Stamp className="w-4 h-4 text-gray-500" />
-            <span className="text-sm font-medium text-gray-700">{isAR ? "إظهار الختم" : "Show Stamp"}</span>
-          </label>
-        )}
-
-        {!isClient && settings.showStampOnReceipts && (
-          <label className="flex h-10 items-center gap-2 cursor-pointer px-3 border border-gray-300 rounded-lg bg-white hover:bg-gray-50 select-none">
-            <input
-              type="checkbox"
-              checked={stampOverAccountant}
-              onChange={(e) => toggleStampPosition(e.target.checked)}
-              className="accent-blue-700 w-4 h-4 cursor-pointer"
-            />
-
-            <span className="text-sm font-medium text-gray-700">
-              {isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant"}
-            </span>
-          </label>
-        )}
-
-        {!isClient && <label className="flex h-10 items-center gap-2 px-3 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-          <input
-            type="checkbox"
-            checked={showSignatures}
-            onChange={(e) => setShowSignatures(e.target.checked)}
-            className="w-4 h-4 accent-blue-700"
-          />
-          <span className="text-sm font-medium text-gray-700">
-            {isAR ? "إظهار التوقيع" : "Show Signatures"}
-          </span>
-        </label>}
+          }} options={isClient ? [] : [
+          ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
+          ...(brandingAccess.watermark && settings.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
+          ...(settings.showStampOnReceipts ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: toggleStamp } as const] : []),
+          ...(settings.showStampOnReceipts ? [{ id: "stampPosition", label: isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant", checked: stampOverAccountant, onChange: toggleStampPosition } as const] : []),
+          { id: "accountantSignature", label: isAR ? "توقيع المحاسب" : "Accountant Signature", checked: showAccountantSignature, onChange: setShowAccountantSignature, disabled: !(settings.showAccountantSignature && settings.accountantSignatureBase64) },
+          { id: "receiverSignature", label: isAR ? "توقيع المستلم" : "Receiver Signature", checked: showReceiverSignature, onChange: setShowReceiverSignature, disabled: !(settings.showReceiverSignature && receiverSignature) },
+        ]} />
+        {logo.controls}
+        {stamp.enabled && settings.showStampOnReceipts && showStamp && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
         </div>
         </>
       }
     >
         <main className="receipt-print-content">
-        {settings.showWatermark && (
+        {settings.showWatermark && (!brandingAccess.watermark || showWatermark) && (
           <div
             className="absolute left-0 right-0 top-40 h-1/2 flex flex-col items-center justify-center pointer-events-none select-none"
             style={{ opacity: 0.1, zIndex: 0 }}
@@ -340,7 +323,7 @@ export default function ReceiptPrint() {
 
         {/* ══ LETTERHEAD / راس السند والشعار ════════════════════════════ */}
 
-        <ReceiptPrintHeader receiptNumber={receiptNum} />
+        <ReceiptPrintHeader receiptNumber={receiptNum} showLogo={!brandingAccess.logo || showLogo} logoProps={logo.logoProps} />
         <div className="hidden">
           <div className="flex items-center justify-between">
             <div className="text-right">
@@ -355,7 +338,7 @@ export default function ReceiptPrint() {
             </div>
 
             <div className="flex flex-col items-center gap-0.5 relative top-1">
-              <img src={logoSrc} alt={settings.nameAr} className="h-10 w-auto object-contain" />
+              {(!brandingAccess.logo || showLogo) && <img src={logoSrc} alt={settings.nameAr} className="h-10 w-auto object-contain" />}
               <div className="text-center">
                 <div className="font-black text-gray-900 text-base leading-tight">سند قبض</div>
                 <div className="text-gray-400 text-[10px] font-normal">RECEIPT VOUCHER</div>
@@ -402,7 +385,7 @@ export default function ReceiptPrint() {
                   العميل
                 </td>
                 <td className="px-3 py-1.5 font-semibold text-gray-900 text-center border-l border-gray-200">
-                  {getClientName(receipt)}
+                  {receiptPartyName(receipt, clients ?? [], partyColumn)}
                 </td>
                 <td className="px-3 py-1.5 font-bold text-gray-400 text-left bg-gray-50 w-32 tracking-wide">
                   Customer
@@ -423,13 +406,19 @@ export default function ReceiptPrint() {
 
               <tr className="border-b border-gray-200">
                 <td className="px-3 py-1.5 font-bold text-gray-700 text-right bg-gray-50 border-l border-gray-200">
-                  رقم الفاتورة
+                  {invoiceNumbers.length > 1 ? "أرقام الفواتير" : "رقم الفاتورة"}
                 </td>
                 <td className="px-3 py-1.5 font-semibold text-gray-900 text-center font-mono border-l border-gray-200">
-                  {receipt.invoiceNumber ?? "—"}
+                  {invoiceNumbers.length > 0
+                    ? invoiceNumbers.map((number, index) => (
+                        <bdi key={number} className="mx-1 inline-block whitespace-nowrap leading-relaxed">
+                          {number}{index < invoiceNumbers.length - 1 ? "،" : ""}
+                        </bdi>
+                      ))
+                    : "—"}
                 </td>
                 <td className="px-3 py-1.5 font-bold text-gray-400 text-left bg-gray-50 tracking-wide">
-                  Invoice No
+                  {invoiceNumbers.length > 1 ? "Invoice Nos." : "Invoice No."}
                 </td>
               </tr>
 
@@ -507,13 +496,13 @@ export default function ReceiptPrint() {
               <p className="text-xs text-gray-400">Accountant Signature</p>
             </div>
 
-              {showSignatures &&
+              {!isClient && showReceiverSignature &&
                 settings.showReceiverSignature &&
-                ((user as any)?.signatureBase64 || (user as any)?.receiverSignatureBase64) && (
+                receiverSignature && (
                   <>
                     {/* التوقيع */}
                     <img
-                      src={(user as any)?.signatureBase64 || (user as any)?.receiverSignatureBase64}
+                      src={receiverSignature}
                       alt="Receiver Signature"
                       className="absolute bottom-10 right-[9%] h-20 w-auto object-contain bg-transparent pointer-events-none"
                       style={{ zIndex: 3, opacity: 1, mixBlendMode: "multiply",background: "transparent", }}
@@ -534,11 +523,11 @@ export default function ReceiptPrint() {
                   </>
                 )}
 
-            {showSignatures && settings.showAccountantSignature && settings.accountantSignatureBase64 && (
+            {!isClient && showAccountantSignature && settings.showAccountantSignature && settings.accountantSignatureBase64 && (
               <img
                 src={settings.accountantSignatureBase64}
                 alt="Accountant Signature"
-                className="absolute -bottom-20 left-[12%] h-14 w-auto object-contain pointer-events-none"
+                className="absolute bottom-10 left-[12%] h-20 w-auto object-contain pointer-events-none"
                 style={{ zIndex: 3, opacity: 1, mixBlendMode: "multiply",background: "transparent", }}
               />
             )}
@@ -549,12 +538,14 @@ export default function ReceiptPrint() {
                 style={{ zIndex: 50 }}
               >
                 <img
+                  {...stamp.props}
                   src={stampSrc}
                   alt="الختم الرسمي"
                   className="absolute w-auto object-contain select-none"
                   style={{
-                    height: "150px",
-                    maxWidth: "200px",
+                    height: stamp.size,
+                    maxWidth: stamp.size * 200 / 150,
+                    pointerEvents: stamp.props.title ? "auto" : undefined,
                     opacity: 0.95,
                     bottom: "-8px",
                     left: stampOverAccountant ? "22%" : "50%",

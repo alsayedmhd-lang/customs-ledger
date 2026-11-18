@@ -1,11 +1,12 @@
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { invoiceQueryId, invoiceReceiptAmount } from "@/lib/invoice-receipt-link";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useLocation, useParams, Link } from "wouter";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useListClients,
   useListInvoices,
@@ -55,7 +56,7 @@ const PAYMENT_METHOD_LABELS: Record<string, { ar: string; en: string }> = {
 
 const RECEIPT_STATUS_LABELS: Record<"draft" | "issued" | "cancelled", { ar: string; en: string }> = {
   draft: { ar: "مسودة", en: "Draft" },
-  issued: { ar: "صادر", en: "Issued" },
+  issued: { ar: "مقبوض", en: "Received" },
   cancelled: { ar: "ملغى", en: "Cancelled" },
 };
 
@@ -73,10 +74,38 @@ export default function ReceiptForm() {
   });
   const { data: existing } = useGetReceipt(receiptId);
   const queryClient = useQueryClient();
-  const { toast } = useToast();
+  const { toast: showToast } = useToast();
+  const toast = (message: Parameters<typeof showToast>[0]) =>
+    showToast({ ...message, duration: 3000 });
   const { lang } = useLanguage();
   const isAR = lang === "ar";
   const tr = (ar: string, en: string) => (isAR ? ar : en);
+
+  const [allocationDraft, setAllocationDraft] = useState<ReceiptFormValues | null>(null);
+  const [allocationSelection, setAllocationSelection] = useState<number[]>([]);
+  const allocationRequestId = useRef("");
+  const savingAllocation = useRef(false);
+  const [allocationBusy, setAllocationBusy] = useState(false);
+  const allocationClientId = allocationDraft?.clientId;
+  const available = useQuery({
+    queryKey: ["receipt-allocation-invoices", allocationClientId],
+    enabled: Boolean(allocationClientId),
+    queryFn: async () => {
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/receipts/allocation-invoices/${allocationClientId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) throw new Error("Could not load outstanding invoices");
+      return await response.json() as { id: number; number: string; date: string; remainingCents: number }[];
+    },
+    staleTime: 0,
+  });
+  let creditCents = Math.round((allocationDraft?.amount ?? 0) * 100);
+  const allocationLines = (available.data ?? []).filter(row => allocationSelection.includes(row.id)).map(row => {
+    const cents = Math.min(creditCents, row.remainingCents);
+    creditCents -= cents;
+    return { invoiceId: row.id, cents };
+  }).filter(line => line.cents > 0);
 
   const createMutation = useCreateReceipt();
   const updateMutation = useUpdateReceipt();
@@ -85,6 +114,7 @@ export default function ReceiptForm() {
     register,
     handleSubmit,
     watch,
+    getValues,
     setValue,
     reset,
     formState: { errors, isSubmitting, isDirty },
@@ -146,7 +176,11 @@ export default function ReceiptForm() {
       "",
       { shouldValidate: true }
     );
-    setValue("amount", invoiceReceiptAmount(linkedInvoice), { shouldValidate: true });
+    setValue("amount", (() => {
+      const query = new URLSearchParams(window.location.hash.split("?")[1] ?? window.location.search);
+      const remaining = Number(query.get("remaining"));
+      return Number.isFinite(remaining) && remaining > 0 ? remaining : invoiceReceiptAmount(linkedInvoice);
+    })(), { shouldValidate: true });
   }, [invoiceIdFromUrlNumber, isEdit, linkedInvoice, clients?.length, setValue, isDirty]);
 
   const selectedClientId = watch("clientId");
@@ -205,9 +239,19 @@ export default function ReceiptForm() {
       }
     }, [watch("invoiceId"), invoices?.length, setValue]);
 
-  // const onSubmit = async (data: ReceiptFormValues) => {
   const onSubmit = async (data: ReceiptFormValues) => {
-  console.log("Receipt submit fired", data);
+    if (!isEdit && data.clientId && !data.invoiceId && data.status === "issued") {
+      allocationRequestId.current = crypto.randomUUID();
+      setAllocationSelection([]);
+      setAllocationDraft(data);
+      return;
+    }
+    await saveReceipt(data);
+  };
+
+  const saveReceipt = async (data: ReceiptFormValues, lines?: typeof allocationLines) => {
+    const submittedReceiptValues = getValues();
+    const submittedReceiptSnapshot = JSON.stringify(submittedReceiptValues);
     try {
       const payload = {
         clientId: Number(data.clientId),
@@ -218,6 +262,7 @@ export default function ReceiptForm() {
         status: data.status,
         notes: data.notes?.trim() || null,
         receiptDate: data.receiptDate,
+        ...(lines?.length ? { allocation: { requestId: allocationRequestId.current, lines } } : {}),
       };
 
       let saved;
@@ -230,11 +275,19 @@ export default function ReceiptForm() {
         saved = await createMutation.mutateAsync({ data: payload });
       }
 
-      console.log("Receipt saved response", saved);
-      if (JSON.stringify(watch()) === JSON.stringify(data)) { markChangesSaved(); reset(data); }
+      setAllocationDraft(null);
+      void queryClient.invalidateQueries({
+        predicate: ({ queryKey }) => {
+          const key = queryKey[0];
+          return typeof key === "string" && /receipts|invoices|statement|ledger|wallet|payment/i.test(key);
+        },
+      });
+      window.dispatchEvent(new Event("ledger-receipt-saved"));
+      if (JSON.stringify(getValues()) === submittedReceiptSnapshot) {
+        markChangesSaved();
+        reset(submittedReceiptValues);
+      }
 
-      queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
-      queryClient.invalidateQueries({ queryKey: getListInvoicesQueryKey() });
       toast({
         title: tr("تم الحفظ", "Saved"),
         description: isEdit ? tr("تم تحديث سند القبض بنجاح", "Receipt updated successfully") : tr("تم إنشاء سند القبض بنجاح", "Receipt created successfully"),
@@ -246,9 +299,14 @@ export default function ReceiptForm() {
       } catch (printError) {
         console.error("Receipt print window error:", printError);
       }
+      if (!isEdit && lines?.length) setLocation(`/receipts/${saved.id}/edit`);
 
     } catch (err) {
   console.error("Receipt save error:", err);
+
+    if (lines?.length && (err as { status?: number })?.status === 409) {
+      void available.refetch();
+    }
 
     const errorData = (err as any)?.data;
     const conflictReceiptId = Number(errorData?.receiptId);
@@ -256,13 +314,25 @@ export default function ReceiptForm() {
     if ((err as any)?.status === 409 && conflictReceiptId > 0) {
       toast({
         title: tr("سند موجود", "Receipt already exists"),
-        description: tr(
-          "يوجد سند قبض مرتبط مسبقاً بهذه الفاتورة",
-          "A receipt is already linked to this invoice"
+        description: (
+          <>
+            {tr("يوجد سند قبض مرتبط مسبقاً بهذه الفاتورة", "A receipt is already linked to this invoice")}
+            {Number(data.invoiceId) > 0 && (
+              <>
+                {" "}
+                <Link href={`/invoices/${Number(data.invoiceId)}/edit`} className="font-medium underline underline-offset-2">
+                  <bdi>{data.invoiceNumber ||
+                    invoices?.find((invoice) => Number(invoice.id) === Number(data.invoiceId))?.invoiceNumber ||
+                    tr("فتح الفاتورة", "Open invoice")}</bdi>
+                </Link>
+              </>
+            )}
+            <Link href={`/receipts/${conflictReceiptId}/edit`} className="mt-1 block underline underline-offset-2">
+              {tr("فتح سند القبض الموجود", "Open existing receipt")}
+            </Link>
+          </>
         ),
       });
-
-      setLocation(`/receipts/${conflictReceiptId}/edit`);
       return;
     }
 
@@ -304,7 +374,9 @@ export default function ReceiptForm() {
       });
       toast({
         title: tr("تم إصدار السند", "Receipt issued"),
-        description: tr("تم تطبيق أثر سند القبض على الفاتورة", "The receipt now affects the invoice balance"),
+        description: issued.invoiceId
+          ? tr("تم تطبيق مبلغ السند على الفاتورة المرتبطة", "The receipt amount was applied to the linked invoice")
+          : undefined,
       });
     } catch (err) {
       toast({
@@ -331,6 +403,18 @@ export default function ReceiptForm() {
     )?.name ||
     "";
 
+  async function confirmAllocation(apply: boolean) {
+    if (!allocationDraft || savingAllocation.current) return;
+    savingAllocation.current = true;
+    setAllocationBusy(true);
+    try {
+      await saveReceipt(allocationDraft, apply ? allocationLines : undefined);
+    } finally {
+      savingAllocation.current = false;
+      setAllocationBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -347,6 +431,39 @@ export default function ReceiptForm() {
           </p>
         </div>
       </div>
+
+      <Dialog open={allocationDraft !== null} onOpenChange={(open) => {
+        if (!open && !allocationBusy) setAllocationDraft(null);
+      }}>
+        <DialogContent dir={isAR ? "rtl" : "ltr"} className="max-h-[85vh] overflow-auto sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>{tr("تحديد الفواتير التي يغطيها السند", "Select invoices this receipt covers")}</DialogTitle>
+            <DialogDescription>{tr("يُوزّع المبلغ على الفواتير المحددة من الأقدم، وأي فائض يبقى رصيدًا للعميل.", "Selected invoices are paid oldest first. Any excess remains as customer credit.")}</DialogDescription>
+          </DialogHeader>
+          {available.isFetching && <p role="status">{tr("جارٍ تحميل الفواتير…", "Loading invoices…")}</p>}
+          {available.isError && <p role="alert">{tr("تعذّر تحميل الفواتير.", "Could not load invoices.")}</p>}
+          {available.isSuccess && !available.data.length && <p>{tr("لا توجد فواتير صادرة غير مسددة.", "No unpaid issued invoices.")}</p>}
+          <div className="max-h-72 divide-y overflow-auto">
+            {(available.data ?? []).map(row => {
+              const applied = allocationLines.find(line => line.invoiceId === row.id)?.cents ?? 0;
+              return <label key={row.id} className="flex flex-wrap items-center gap-3 py-2">
+                <input type="checkbox" checked={allocationSelection.includes(row.id)} disabled={allocationBusy}
+                  onChange={event => setAllocationSelection(ids => event.target.checked ? [...ids, row.id] : ids.filter(id => id !== row.id))} />
+                <bdi>{row.number}</bdi>
+                <span>{tr("المتبقي", "Outstanding")} {formatCurrency(row.remainingCents / 100, undefined, lang)}</span>
+                {applied > 0 && <span>{tr("التخصيص", "Applied")} {formatCurrency(applied / 100, undefined, lang)}</span>}
+              </label>;
+            })}
+          </div>
+          <p>{tr("الرصيد غير المخصص", "Unallocated credit")} {formatCurrency(creditCents / 100, undefined, lang)}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" disabled={allocationBusy || !available.isSuccess || available.isFetching || allocationLines.length !== allocationSelection.length || !allocationLines.length}
+              onClick={() => void confirmAllocation(true)}>{tr("تأكيد وإصدار السند", "Confirm and issue")}</Button>
+            <Button type="button" variant="outline" disabled={allocationBusy}
+              onClick={() => void confirmAllocation(false)}>{tr("حفظ دون ربط", "Save without allocation")}</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <form
           onSubmit={handleSubmit(
@@ -372,15 +489,15 @@ export default function ReceiptForm() {
               onValueChange={(v) => {
                 const selectedClient = (clients ?? []).find((c) => String(c.id) === v);
 
-                setValue("clientId", Number(v), { shouldValidate: true });
+                setValue("clientId", Number(v), { shouldValidate: true, shouldDirty: true });
 
                 if (!isEdit) {
-                  setValue("clientName", selectedClient?.name || "", { shouldValidate: true });
+                  setValue("clientName", selectedClient?.name || "", { shouldValidate: true, shouldDirty: true });
                 }
 
                 if (!isEdit) {
                   setValue("invoiceId", null);
-                  setValue("invoiceNumber", "");
+                  setValue("invoiceNumber", "", { shouldDirty: true });
                 }
               }}
             >
@@ -410,22 +527,22 @@ export default function ReceiptForm() {
               onValueChange={(v) => {
                 const inv = v === "none" ? null : Number(v);
 
-                setValue("invoiceId", inv, { shouldValidate: true });
+                setValue("invoiceId", inv, { shouldValidate: true, shouldDirty: true });
 
                 if (!inv) {
-                  setValue("invoiceNumber", "");
+                  setValue("invoiceNumber", "", { shouldDirty: true });
                   return;
                 }
 
                 const invoice = (invoices ?? []).find((i) => Number(i.id) === Number(inv));
 
                 if (invoice) {
-                  setValue("invoiceNumber", invoice.invoiceNumber ?? "");
-                  setValue("clientId", Number(invoice.clientId), { shouldValidate: true });
+                  setValue("invoiceNumber", invoice.invoiceNumber ?? "", { shouldDirty: true });
+                  setValue("clientId", Number(invoice.clientId), { shouldValidate: true, shouldDirty: true });
                   setValue("clientName", invoice.clientName || watch("clientName") || "", {
                     shouldValidate: true,
                   });
-                  setValue("amount", invoiceReceiptAmount(invoice), { shouldValidate: true });
+                  setValue("amount", invoiceReceiptAmount(invoice), { shouldValidate: true, shouldDirty: true });
                 }
               }}
               disabled={!effectiveClientId && !watch("invoiceId")}
@@ -461,7 +578,7 @@ export default function ReceiptForm() {
                 step="0.01"
                 min="0"
                 placeholder="0.00"
-                {...register("amount")}
+                {...register("amount", { valueAsNumber: true })}
               />
               {errors.amount && <p className="text-destructive text-xs">{errors.amount.message}</p>}
             </div>
@@ -479,7 +596,7 @@ export default function ReceiptForm() {
               <Label>{tr("طريقة الدفع", "Payment method")} <span className="text-destructive">*</span></Label>
               <Select
                 value={watch("paymentMethod")}
-                onValueChange={(v) => setValue("paymentMethod", v as "cash" | "transfer" | "check", { shouldValidate: true })}
+                onValueChange={(v) => setValue("paymentMethod", v as "cash" | "transfer" | "check", { shouldValidate: true, shouldDirty: true })}
               >
                 <SelectTrigger>
                   <SelectValue />
@@ -499,7 +616,7 @@ export default function ReceiptForm() {
               <Label>{tr("حالة السند", "Receipt status")} <span className="text-destructive">*</span></Label>
               <Select
                 value={watch("status") || "draft"}
-                onValueChange={(v) => setValue("status", v as "draft" | "issued" | "cancelled", { shouldValidate: true })}
+                onValueChange={(v) => setValue("status", v as "draft" | "issued" | "cancelled", { shouldValidate: true, shouldDirty: true })}
               >
                 <SelectTrigger>
                   <SelectValue>

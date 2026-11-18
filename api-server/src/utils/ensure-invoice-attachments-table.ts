@@ -27,6 +27,11 @@ export function ensureInvoiceAttachmentsTable() {
   const localSqlite = sqlite;
 
   localSqlite.exec(`
+    CREATE TABLE IF NOT EXISTS invoice_attachment_layouts (
+      declaration_base_number TEXT PRIMARY KEY,
+      layout_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS invoice_attachments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sync_id TEXT,

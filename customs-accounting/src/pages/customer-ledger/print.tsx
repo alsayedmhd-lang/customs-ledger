@@ -1,8 +1,15 @@
+import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
+import { usePrintStampSize } from "@/lib/use-print-stamp-size";
+import { getPrintBrandingAccess } from "@/lib/print-branding-access";
+import { PrintInvoiceStatusMenu, PrintPreviewOptions, usePrintPreference } from "@/components/print-preview-options";
+import { InvoiceStatusCaption, readInvoiceStatus } from "@/components/InvoiceStatusFilter";
+import { getClientInvoiceReference, getLedgerReferenceValue, invoiceReferenceLabels, readInvoiceReference } from "@/lib/client-invoice-reference";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { FileDown, Printer, Stamp } from "lucide-react";
+import { toast } from "sonner";
+import { FileDown } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
 import { PrintDocumentFooter, PrintTitleBlock, StatementPrintHeader } from "@/components/print-document-parts";
@@ -28,9 +35,10 @@ function formatDateYMD(value: Date | string | null | undefined = new Date()) {
   return Number.isNaN(parsed.getTime()) ? normalized : parsed.toISOString().slice(0, 10);
 }
 
-async function fetchCustomerLedger(clientId: string, from?: string | null, to?: string | null) {
+async function fetchCustomerLedger(clientId: string, from?: string | null, to?: string | null, invoiceStatus = "") {
+  const params = new URLSearchParams({ from: from || "", to: to || "", invoiceStatus });
   const res = await fetch(
-    `${API_BASE}/api/customer-ledger/${clientId}?from=${from || ""}&to=${to || ""}`,
+    `${API_BASE}/api/customer-ledger/${clientId}?${params}`,
     {
       headers: {
         Authorization: `Bearer ${getToken()}`,
@@ -95,9 +103,19 @@ export default function CustomerLedgerPrintPage() {
   const clientId = isClient && user?.clientId ? String(user.clientId) : params.get("clientId");
   const from = params.get("from");
   const to = params.get("to");
+  const invoiceReference = params.has("invoiceReference")
+    ? readInvoiceReference(params.get("invoiceReference"))
+    : getClientInvoiceReference();
+  const referenceLabel = invoiceReferenceLabels[invoiceReference];
   const referenceSearch = params.get("q") || "";
+  const [invoiceStatus, setInvoiceStatus] = useState(() => readInvoiceStatus(params.get("invoiceStatus")));
 
-  const [showStamp, setShowStamp] = useState(true);
+  const brandingAccess = getPrintBrandingAccess(user, settings.managerSettingsAccess);
+  const stamp = usePrintStampSize("summary", brandingAccess.stamp, isAR);
+  const [showLogo, setShowLogo] = usePrintPreference("financial_summary_show_logo", true);
+  const logo = usePrintLogoAdjustment("summary", brandingAccess.logo && showLogo, isAR);
+  const [showWatermark, setShowWatermark] = usePrintPreference("financial_summary_show_watermark", true);
+  const [showStamp, setShowStamp] = usePrintPreference("financial_summary_show_stamp", true);
   const [stampOverAccountant, setStampOverAccountant] = useState<boolean>(() => {
     try {
       return sessionStorage.getItem("customer_ledger_stamp_over_accountant") === "true";
@@ -120,8 +138,8 @@ export default function CustomerLedgerPrintPage() {
   }, [isClient, user, navigate]);
 
   const { data, isLoading } = useQuery({
-    queryKey: ["customer-ledger-print", clientId, from, to, referenceSearch],
-    queryFn: () => fetchCustomerLedger(clientId || "", from, to),
+    queryKey: ["customer-ledger-print", clientId, from, to, referenceSearch, invoiceStatus],
+    queryFn: () => fetchCustomerLedger(clientId || "", from, to, invoiceStatus),
     enabled: !!clientId && (isClient || !!user?.permissions?.canViewStatements),
   });
 
@@ -190,46 +208,83 @@ export default function CustomerLedgerPrintPage() {
       maximumFractionDigits: 2,
     });
 
-  const exportExcel = () => {
-    let running = openingBalance;
-
-    const headers = isAR
-      ? ["التاريخ", "البيان", "المرجع", "مدين", "دائن", "الرصيد"]
-      : ["Date", "Description", "Reference", "Debit", "Credit", "Balance"];
-
-    const csvRows = rows.map((r: any) => {
-      running += Number(r.debit || 0) - Number(r.credit || 0);
-
-      return [
-        r.entryDate,
-        isAR ? r.descriptionAr || r.descriptionEn || "" : r.descriptionEn || r.descriptionAr || "",
-        r.referenceNumber || "",
-        Number(r.debit || 0).toFixed(2),
-        Number(r.credit || 0).toFixed(2),
-        running.toFixed(2),
-      ];
-    });
-
-    const csvContent = [headers, ...csvRows]
-      .map((row) => row.map((cell) => `"${String(cell ?? "").replace(/"/g, '""')}"`).join(","))
-      .join("\n");
-
-    const blob = new Blob(["\uFEFF" + csvContent], {
-      type: "text/csv;charset=utf-8;",
-    });
-
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    const fileName = isAR
-    ? `كشف-ملخص-الحساب-${clientName}-${fromDateText}-${toDateText}.csv`
-    : `Customer-Ledger-${clientName}-${fromDateText}-${toDateText}.csv`;
-    a.download = fileName;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
+  // Calculate balances in chronological order, then display newest entries first.
   let runningBalance = openingBalance;
+  const printRows = [...rows]
+    .sort((a: any, b: any) =>
+      String(a.entryDate || "").localeCompare(String(b.entryDate || "")) ||
+      Number(a.id || 0) - Number(b.id || 0)
+    )
+    .map((row: any) => {
+      runningBalance += Number(row.debit || 0) - Number(row.credit || 0);
+      return { ...row, printBalance: runningBalance };
+    })
+    .reverse();
+
+  const exportExcel = async () => {
+    try {
+      const ExcelJS = (await import("exceljs")).default;
+      const workbook = new ExcelJS.Workbook();
+      const totals = [
+        [isAR ? "الرصيد السابق" : "Opening Balance", openingBalance],
+        [isAR ? "إجمالي المدين" : "Total Debit", totalDebit],
+        [isAR ? "إجمالي الدائن" : "Total Credit", totalCredit],
+        [isAR ? "الرصيد النهائي" : "Closing Balance", finalBalance],
+      ] as const;
+      const headerRowNumber = totals.length + 2;
+      const sheet = workbook.addWorksheet(isAR ? "ملخص الحساب" : "Customer Ledger", {
+        views: [{ state: "frozen", ySplit: headerRowNumber, rightToLeft: isAR }],
+      });
+
+      sheet.columns = [7, 15, 45, 30, 15, 15, 15].map((width) => ({ width }));
+
+      for (const [label, amount] of totals) {
+        const row = sheet.addRow([null, null, label, amount]);
+        row.font = { bold: true };
+        row.getCell(4).numFmt = "#,##0.00";
+      }
+      sheet.addRow([]);
+      const header = sheet.addRow(isAR
+        ? ["#", "التاريخ", "البيان", `${referenceLabel.ar} أو رقم السند`, "مدين", "دائن", "الرصيد"]
+        : ["#", "Date", "Description", `${referenceLabel.en} or Receipt No.`, "Debit", "Credit", "Balance"]);
+      header.font = { bold: true };
+
+      for (const column of [5, 6, 7]) {
+        sheet.getColumn(column).numFmt = "#,##0.00";
+      }
+
+      printRows.forEach((row, index) => {
+        sheet.addRow([
+          index + 1,
+          String(row.entryDate ?? ""),
+          isAR ? row.descriptionAr || row.descriptionEn || "" : row.descriptionEn || row.descriptionAr || "",
+          String(getLedgerReferenceValue(row, invoiceReference) ?? ""),
+          Number(row.debit || 0),
+          Number(row.credit || 0),
+          row.printBalance,
+        ]);
+      });
+
+      sheet.autoFilter = `A${headerRowNumber}:G${sheet.rowCount}`;
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([new Uint8Array(buffer)], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const fileName = isAR
+        ? `كشف-ملخص-الحساب-${clientName}-${fromDateText}-${toDateText}.xlsx`
+        : `Customer-Ledger-${clientName}-${fromDateText}-${toDateText}.xlsx`;
+      link.href = url;
+      link.download = fileName.replace(/[\/\\:*?"<>|]/g, "-");
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      console.error("Customer ledger Excel export failed:", error);
+      toast.error(isAR ? "تعذر تصدير ملخص الحساب إلى Excel." : "Could not export the customer ledger to Excel.");
+    }
+  };
 
   return (
     <A4PrintShell
@@ -254,72 +309,66 @@ export default function CustomerLedgerPrintPage() {
                 display: none !important;
               }
 
-              .print-page {
+              /* Normal block flow allows Chromium to paginate long summaries. */
+              .print-page.financial-summary-page {
                 width: 185mm !important;
                 max-width: none !important;
                 min-height: 0 !important;
                 height: auto !important;
-
                 margin: 0 !important;
                 padding: 0 !important;
-
-                display: flex;
-                flex-direction: column;
-
+                display: block !important;
                 overflow: visible !important;
                 box-sizing: border-box !important;
-
-                break-after: auto !important;
-                page-break-after: auto !important;
+                break-inside: auto !important;
               }
 
-              .print-content {
-                flex: 1 1 auto !important;
-                min-height: 0 !important;
+              .financial-summary-page .print-content {
+                display: block !important;
                 height: auto !important;
-
-                margin-bottom: 0 !important;
-                padding-bottom: 0 !important;
-
+                min-height: 0 !important;
+                overflow: visible !important;
                 break-inside: auto !important;
                 page-break-inside: auto !important;
               }
-              
-              .financial-summary-page {
-                min-height: 277mm !important;
-                height: 277mm !important;
-                display: flex !important;
-                flex-direction: column !important;
-                box-sizing: border-box !important;
-                overflow: hidden !important;
+
+              .financial-summary-page thead {
+                display: table-header-group !important;
               }
 
+              .financial-summary-page tr,
+              .financial-summary-page .summary-totals,
               .financial-summary-page .print-footer {
-                margin-top: auto !important;
-              }
-
-
-              }
-              .print-footer {
-                padding-top: 0 !important;
-
                 break-inside: avoid !important;
                 page-break-inside: avoid !important;
               }
 
+              .financial-summary-page .print-footer {
+                position: relative !important;
+                inset: auto !important;
+                margin-top: 4mm !important;
+                flex: none !important;
+              }
+            }
           `}</style>
 
       {/* CONTROLS */}
-      <div className="print:hidden flex items-center gap-3 px-4 py-4 sm:px-6 max-w-4xl mx-auto flex-wrap" dir={isAR ? "rtl" : "ltr"}>
-        <button
-        onClick={() => {
-            printFromPreview();
-        }}
-        className="flex items-center gap-2 px-5 py-2 bg-blue-700 text-white rounded-lg font-medium hover:bg-blue-800"
-        >
-        <Printer className="w-4 h-4" />
-        {isAR ? "طباعة" : "Print Account Summary"}
-        </button>
+      <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
+        {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
+        <PrintPreviewOptions
+          isAR={isAR}
+          onPrint={printFromPreview}
+          extraMenus={
+            <PrintInvoiceStatusMenu isAR={isAR} value={invoiceStatus} onChange={(value) => setInvoiceStatus(readInvoiceStatus(value))} />
+          }
+          options={isClient ? [] : [
+          ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
+          ...(brandingAccess.watermark && settings.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
+          ...(settings.showStampOnStatements ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: setShowStamp } as const] : []),
+          ...(settings.showStampOnStatements ? [{ id: "stampPosition", label: isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant", checked: stampOverAccountant, onChange: toggleStampPosition } as const] : []),
+        ]} />
+        {logo.controls}
+        {stamp.enabled && settings.showStampOnStatements && showStamp && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
 
         {!isClient && (
         <button
@@ -332,34 +381,6 @@ export default function CustomerLedgerPrintPage() {
             </button>
         )}
 
-        {!isClient && settings.showStampOnStatements && (
-          <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-            <input
-              type="checkbox"
-              checked={stampOverAccountant}
-              onChange={(e) => toggleStampPosition(e.target.checked)}
-              className="w-4 h-4 accent-blue-700"
-            />
-            <span className="text-sm font-medium text-gray-700">
-              {isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant"}
-            </span>
-          </label>
-        )}
-
-        {!isClient && settings.showStampOnStatements && (
-          <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-            <input
-              type="checkbox"
-              checked={showStamp}
-              onChange={(e) => setShowStamp(e.target.checked)}
-              className="w-4 h-4 accent-blue-700"
-            />
-            <Stamp className="w-4 h-4 text-gray-500" />
-            <span className="text-sm font-medium text-gray-700">
-              {isAR ? "إظهار الختم" : "Show Stamp"}
-            </span>
-          </label>
-        )}
       </div>
         </>
       }
@@ -368,7 +389,7 @@ export default function CustomerLedgerPrintPage() {
       {/* A4 DOCUMENT */}
         <main className="print-content">
         {/* WATERMARK */}
-        {settings.showWatermark && (
+        {settings.showWatermark && (!brandingAccess.watermark || showWatermark) && (
           <div
             className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none select-none"
             style={{ opacity: 0.06, zIndex: 0 }}
@@ -385,6 +406,7 @@ export default function CustomerLedgerPrintPage() {
 
         {/* LETTERHEAD */}
         <StatementPrintHeader
+          showLogo={!brandingAccess.logo || showLogo} logoProps={logo.logoProps}
           statementRef={statementRef}
           dateText={today}
           titleAr={settings.customerLedgerTitleAr}
@@ -411,7 +433,7 @@ export default function CustomerLedgerPrintPage() {
             </div>
 
             <div className="flex flex-col items-center justify-center">
-              <img src={logoSrc} alt={settings.nameAr} className="h-24 w-auto object-contain" />
+              {(!brandingAccess.logo || showLogo) && <img src={logoSrc} alt={settings.nameAr} className="h-24 w-auto object-contain" />}
             </div>
 
             <div className="text-right">
@@ -500,6 +522,7 @@ export default function CustomerLedgerPrintPage() {
                     </div>
                 </div>
                 </div>
+                <InvoiceStatusCaption value={invoiceStatus} />
             </div>
 
             {/* ملخص الحساب (يسار) */}
@@ -551,7 +574,7 @@ export default function CustomerLedgerPrintPage() {
                 <th className="text-right py-2 px-2 font-bold text-gray-700 w-10">#</th>
                 <th className="text-right py-2 px-3 font-bold text-gray-700">التاريخ / Date</th>
                 <th className="text-right py-2 px-3 font-bold text-gray-700">البيان / Description</th>
-                <th className="text-center py-2 px-2 font-bold text-gray-700">المرجع / Ref</th>
+                <th className="text-center py-2 px-2 font-bold text-gray-700">{isAR ? `${referenceLabel.ar} أو رقم السند` : `${referenceLabel.en} or Receipt No.`}</th>
                 <th className="text-left py-2 px-2 font-bold text-gray-700 w-24">مدين / Debit</th>
                 <th className="text-left py-2 px-2 font-bold text-green-700 w-24">دائن / Credit</th>
                 <th className="text-left py-2 px-2 font-bold text-gray-700 w-24">الرصيد / Balance</th>
@@ -578,8 +601,7 @@ export default function CustomerLedgerPrintPage() {
                   </td>
                 </tr>
               ) : (
-                rows.map((row: any, idx: number) => {
-                  runningBalance += Number(row.debit || 0) - Number(row.credit || 0);
+                printRows.map((row: any, idx: number) => {
 
                   return (
                     <tr key={row.id || idx} className="border-b border-dashed border-gray-300 hover:bg-gray-50">
@@ -596,7 +618,7 @@ export default function CustomerLedgerPrintPage() {
                       </td>
 
                       <td className="py-2 px-2 text-center text-blue-800 font-semibold">
-                        {row.referenceNumber || "—"}
+                        {getLedgerReferenceValue(row, invoiceReference) || "—"}
                       </td>
 
                       <td className="py-2 px-2 text-left font-mono font-bold text-gray-800">
@@ -608,7 +630,7 @@ export default function CustomerLedgerPrintPage() {
                       </td>
 
                       <td className="py-2 px-2 text-left font-mono text-gray-700">
-                        {formatMoney(runningBalance)}
+                        {formatMoney(row.printBalance)}
                       </td>
                     </tr>
                   );
@@ -632,7 +654,7 @@ export default function CustomerLedgerPrintPage() {
         </div>
 
         {/* TOTALS */}
-        <div className="relative px-6 pb-3 pt-4 z-10">
+        <div className="summary-totals relative px-6 pb-3 pt-4 z-10">
           <div className="border-t-2 border-gray-700 pt-2 space-y-1">
             <div className="flex justify-between items-center text-sm">
               <span className="text-gray-700">إجمالي المدين / Total Debit</span>
@@ -661,22 +683,23 @@ export default function CustomerLedgerPrintPage() {
         </main>
 
         {/* FOOTER */}
-        <footer className="print-footer relative">
+        <footer className="print-footer relative z-[110]">
         {settings.showStampOnStatements && showStamp && (
           <div
             className="print-signature-stamp-area pointer-events-none absolute bottom-8"
             style={{
-              zIndex: 30,
+              zIndex: 110,
               mixBlendMode: "multiply",
               left: stampOverAccountant ? "22%" : "50%",
               transform: "translateX(-50%) rotate(-8deg)",
             }}
           >
             <img
+              {...stamp.props}
               src={stampSrc}
               alt="stamp"
               className="w-auto object-contain"
-              style={{ height: 150, maxWidth: 230, opacity: 0.92 }}
+              style={{ height: stamp.size, maxWidth: stamp.size * 230 / 150, opacity: 0.92, pointerEvents: stamp.props.title ? "auto" : undefined }}
             />
           </div>
         )}

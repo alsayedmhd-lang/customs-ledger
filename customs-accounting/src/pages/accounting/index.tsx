@@ -1,7 +1,9 @@
+import FeePaymentsReview from "./FeePaymentsReview";
+import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
 import { useListInvoices } from "@workspace/api-client-react";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
-import { useState, useRef, useMemo, useEffect, useCallback } from "react";
+import { useState, useRef, useMemo, useEffect, useLayoutEffect, useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -33,6 +35,7 @@ const API_BASE = (
 interface AccountingRow {
   id: number;
   invoiceNumber: string;
+  status: string;
   clientName: string;
   issueDate: string;
   subtotal: number;
@@ -59,6 +62,8 @@ interface RowEdit {
   laborPaid: boolean;
   otherExpensesPaid: boolean;
 }
+
+type PaidField = "transportationPaid" | "laborPaid" | "otherExpensesPaid";
 
 function getToken() {
   return sessionStorage.getItem("auth_token");
@@ -158,11 +163,13 @@ function NumInput({
   onChange,
   paid,
   visible,
+  disabled = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   paid?: boolean;
   visible: boolean;
+  disabled?: boolean;
 }) {
   if (!visible) {
     return <span className="inline-block w-20 px-1.5 py-1 text-right tracking-widest text-muted-foreground">••••••</span>;
@@ -170,6 +177,7 @@ function NumInput({
   return (
     <input
       type="number"
+      disabled={disabled}
       min="0"
       step="0.01"
       value={value}
@@ -187,16 +195,53 @@ function TxtInput({
   value,
   onChange,
   placeholder,
+  suggestions,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
+  suggestions: readonly (string | null | undefined)[];
 }) {
+  const [showCompletion, setShowCompletion] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const prefix = value.toLocaleLowerCase();
+  const activeCompletion = showCompletion && value.trim()
+    ? suggestions.find((entry) => entry && entry.length > value.length && entry.toLocaleLowerCase().startsWith(prefix))
+    : undefined;
+  const displayedValue = activeCompletion ? value + activeCompletion.slice(value.length) : value;
+
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (activeCompletion && input && document.activeElement === input) {
+      input.setSelectionRange(value.length, displayedValue.length);
+    }
+  }, [activeCompletion, value, displayedValue]);
+
   return (
     <input
+      ref={inputRef}
       type="text"
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
+      value={displayedValue}
+      onChange={(event) => {
+        const nextValue = event.currentTarget.value;
+        const inputEvent = event.nativeEvent as InputEvent;
+        setShowCompletion(!inputEvent.isComposing && inputEvent.inputType === "insertText" &&
+          event.currentTarget.selectionStart === nextValue.length);
+        onChange(nextValue);
+      }}
+      onBlur={() => setShowCompletion(false)}
+      onKeyDown={(event) => {
+        if (!activeCompletion || event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setShowCompletion(false);
+        }
+        if (event.key === "Tab" || event.key === "Enter") {
+          if (event.key === "Enter") event.preventDefault();
+          onChange(activeCompletion);
+          setShowCompletion(false);
+        }
+      }}
       placeholder={placeholder}
       className="w-24 px-1.5 py-1 rounded-md border border-border bg-background text-xs text-right
         focus:outline-none focus:ring-1 focus:ring-primary/40 focus:border-primary"
@@ -207,6 +252,26 @@ function TxtInput({
 export default function AccountingPage() {
   const { t, lang, currencySymbol } = useLanguage();
 
+  const [partyColumn, setPartyColumn] = useState<"client" | "importerExporter">(() => {
+    try {
+      return localStorage.getItem("ledger-accounting-party-column-v1") === "importerExporter"
+        ? "importerExporter" : "client";
+    } catch { return "client"; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("ledger-accounting-party-column-v1", partyColumn); } catch { /* Keep selection usable without storage. */ }
+  }, [partyColumn]);
+
+  const [referenceColumn, setReferenceColumn] = useState<"invoiceNumber" | "shipmentRef">(() => {
+    try {
+      return localStorage.getItem("ledger-accounting-reference-column-v1") === "shipmentRef"
+        ? "shipmentRef" : "invoiceNumber";
+    } catch { return "invoiceNumber"; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("ledger-accounting-reference-column-v1", referenceColumn); } catch { /* Selection remains usable without storage. */ }
+  }, [referenceColumn]);
+
   const defaultColumnWidths = [10, 8, 16, 8, 7, 7, 2, 8, 8, 5, 2, 5, 2, 7, 2, 3];
   const columnStorageKey = "ledger-accounting-column-widths-v1";
   const [columnWidths, setColumnWidths] = useState<number[]>(() => {
@@ -216,7 +281,7 @@ export default function AccountingPage() {
     } catch { /* Use default widths when storage is unavailable. */ }
     return defaultColumnWidths;
   });
-  const tableRef = useRef<HTMLTableElement>(null);
+  const { tableRef, tableWidth, bindTableRef } = useNumberedTableLayout();
   const columnDrag = useRef<{ index: number; x: number; width: number; widths: number[]; rtl: boolean } | null>(null);
   useEffect(() => {
     try { localStorage.setItem(columnStorageKey, JSON.stringify(columnWidths)); } catch { /* Layout remains usable without storage. */ }
@@ -231,7 +296,7 @@ export default function AccountingPage() {
       onPointerDown={(event) => {
         if (event.button !== 0 || !tableRef.current) return;
         event.preventDefault(); event.stopPropagation();
-        columnDrag.current = { index, x: event.clientX, width: tableRef.current.getBoundingClientRect().width, widths: [...columnWidths], rtl: getComputedStyle(tableRef.current).direction === "rtl" };
+        columnDrag.current = { index, x: event.clientX, width: Math.max(1, tableRef.current.getBoundingClientRect().width - 32), widths: [...columnWidths], rtl: getComputedStyle(tableRef.current).direction === "rtl" };
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
       onPointerMove={(event) => {
@@ -324,6 +389,17 @@ export default function AccountingPage() {
   };
 
   const [edits, setEdits] = useState<Record<number, RowEdit>>({});
+  // Track only checks added by the header, separately for each column.
+  const bulkAdded = useRef<Record<PaidField, Set<number>>>({
+    transportationPaid: new Set(),
+    laborPaid: new Set(),
+    otherExpensesPaid: new Set(),
+  });
+  const [bulkActive, setBulkActive] = useState<Record<PaidField, boolean>>({
+    transportationPaid: false,
+    laborPaid: false,
+    otherExpensesPaid: false,
+  });
   const [saving, setSaving] = useState<Record<number, boolean>>({});
   const [saved, setSaved] = useState<Record<number, boolean>>({});
   const savedTimer = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
@@ -335,6 +411,7 @@ export default function AccountingPage() {
         const next = { ...prev };
         rows.forEach((row) => {
           if (!next[row.id]) next[row.id] = rowToEdit(row);
+
         });
         return next;
       });
@@ -371,6 +448,10 @@ export default function AccountingPage() {
     field: keyof RowEdit,
     value: string | boolean,
   ) => {
+    // An explicit row toggle takes ownership away from the header.
+    if (field === "transportationPaid" || field === "laborPaid" || field === "otherExpensesPaid") {
+      bulkAdded.current[field].delete(row.id);
+    }
     setEdits((prev) => ({
       ...prev,
       [row.id]: {
@@ -397,6 +478,10 @@ export default function AccountingPage() {
           laborPaid: e.laborPaid,
           otherExpensesPaid: e.otherExpensesPaid,
         });
+        // Once saved successfully, these checks must survive a header undo.
+        for (const field of ["transportationPaid", "laborPaid", "otherExpensesPaid"] as const) {
+          bulkAdded.current[field].delete(row.id);
+        }
         await queryClient.invalidateQueries({ queryKey: ["accounting"] });
         setSaved((prev) => ({ ...prev, [row.id]: true }));
         if (savedTimer.current[row.id])
@@ -497,8 +582,61 @@ export default function AccountingPage() {
     ],
   );
 
+  const togglePaidColumn = (field: PaidField) => {
+    if (Object.values(saving).some(Boolean)) return;
+    const undo = bulkActive[field];
+    const owned = bulkAdded.current[field];
+    const next = { ...edits };
+    const changed: number[] = [];
+    // Undo the original batch even if the filters have changed since selection.
+    for (const row of undo ? rows : filtered) {
+      const current = next[row.id] ?? rowToEdit(row);
+      if (undo) {
+        if (owned.has(row.id) && current[field] && !row[field]) {
+          next[row.id] = { ...current, [field]: false };
+          changed.push(row.id);
+        }
+      } else if (!current[field]) {
+        next[row.id] = { ...current, [field]: true };
+        owned.add(row.id);
+        changed.push(row.id);
+      }
+    }
+    if (undo) owned.clear();
+    setEdits(next);
+    setSaved((previous) => {
+      const result = { ...previous };
+      changed.forEach((id) => { result[id] = false; });
+      return result;
+    });
+    setBulkActive((previous) => ({ ...previous, [field]: !undo }));
+  };
+
+  const paidColumnButton = (field: PaidField, label: string) => {
+    const title = lang === "ar"
+      ? `${label}: ${bulkActive[field] ? "إلغاء العلامات المضافة جماعيًا فقط" : "تحديد كل الصفوف المعروضة"}`
+      : `${label}: ${bulkActive[field] ? "Undo only checks added by select all" : "Select all displayed rows"}`;
+    return (
+      <button
+        type="button"
+        aria-label={title}
+        title={title}
+        aria-pressed={bulkActive[field]}
+        disabled={Object.values(saving).some(Boolean)}
+        onClick={() => togglePaidColumn(field)}
+        className={`relative z-10 inline-flex items-center justify-center w-5 h-6 rounded transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40 disabled:cursor-wait ${bulkActive[field] ? "bg-primary/15 ring-1 ring-primary/40" : ""}`}
+      >
+        ✓
+      </button>
+    );
+  };
+
   const totalInvoices = useMemo(
     () => filtered.reduce((s, r) => s + r.total, 0),
+    [filtered],
+  );
+  const unpaidInvoicesTotal = useMemo(
+    () => filtered.reduce((sum, row) => sum + (row.status === "issued" ? row.total : 0), 0),
     [filtered],
   );
   const totalPayments = useMemo(
@@ -558,15 +696,15 @@ export default function AccountingPage() {
 
   const summaryCards = [
     {
-      label: t("totalInvoices"),
-      value: totalInvoices,
+      label: lang === "ar" ? "إجمالي الفواتير غير المدفوعة" : "Unpaid invoices total",
+      value: unpaidInvoicesTotal,
       color: "text-foreground",
       bg: "bg-muted/40",
       icon: "📋",
     },
     {
       label: t("payments"),
-      value: totalPayments,
+      value: filtered.reduce((sum, row) => sum + (row.status === "paid" ? 0 : p(getEdit(row).payments)), 0),
       color: "text-blue-500",
       bg: "bg-blue-50/60 dark:bg-blue-900/15",
       icon: "💳",
@@ -594,15 +732,24 @@ export default function AccountingPage() {
     },
     {
       label: t("netIncome"),
-      value: totalIncome,
-      color: totalIncome >= 0 ? "text-green-600" : "text-red-500",
+      value: (totalIncome - totalTransportation - totalLabor - totalOther),
+      color: (totalIncome - totalTransportation - totalLabor - totalOther) >= 0 ? "text-green-600" : "text-red-500",
       bg:
-        totalIncome >= 0
+        (totalIncome - totalTransportation - totalLabor - totalOther) >= 0
           ? "bg-green-50/60 dark:bg-green-900/15"
           : "bg-red-50/60 dark:bg-red-900/15",
       icon: "💰",
     },
   ];
+
+  const tableTotal = (value: number, label: string) => {
+    const amount = showAmounts ? formatCurrency(value, currencySymbol, lang) : "••••••";
+    return (
+      <div className="truncate whitespace-nowrap font-semibold tabular-nums" title={`${label}: ${amount}`}>
+        {amount}
+      </div>
+    );
+  };
 
   if (user?.role !== "admin" && !can("canViewAccounting")) {
     return (
@@ -872,22 +1019,40 @@ export default function AccountingPage() {
                 box-shadow: none;
               }
               .ledger-accounting-table thead td { border-color: transparent; }
+              .ledger-accounting-table thead .ledger-accounting-totals td {
+                height: 23px; padding-block: 4px; line-height: 15px;
+                white-space: nowrap; overflow: hidden;
+              }
               .ledger-accounting-table input { width: 100%; min-width: 0; padding-inline: 2px; text-align: center; }
               .ledger-accounting-table td > span { max-width: 100%; width: auto; padding-inline: 0; text-align: center; }
               .ledger-accounting-table td button { width: 20px; height: 22px; }
               .ledger-accounting-table td button[role="checkbox"] { width: 18px; height: 18px; }
             `}</style>
-            <table ref={tableRef} className="ledger-accounting-table w-full text-xs">
+            <table ref={bindTableRef} className="ledger-accounting-table w-full text-xs">
               <colgroup>
+                <RowNumberCol />
                 {columnWidths.map((width, index) => (
-                  <col key={index} style={{ width: `${width}%` }} />
+                  <col key={index} style={{ width: tableWidth > 32 ? `${(tableWidth - 32) * width / 100}px` : `${width}%` }} />
                 ))}
               </colgroup>
               <thead className="sticky top-0 z-20">
                 <tr className="border-b-2 border-border bg-muted/50 text-[11px]">
+                  <RowNumberHead />
                   {/* ─ static cols ─ */}
-                  <th className="px-3 py-2.5 text-right font-semibold text-muted-foreground whitespace-nowrap sticky right-0 top-0 bg-muted/50 z-30 shadow-[inset_-1px_0_0_0_hsl(var(--border))]">
-                    {t("invoiceNumber")}
+                  <th className="px-3 py-2.5 text-right font-semibold text-muted-foreground whitespace-nowrap">
+                    <div className="relative min-w-0">
+                      <select
+                        value={referenceColumn}
+                        onChange={(event) => setReferenceColumn(event.target.value === "shipmentRef" ? "shipmentRef" : "invoiceNumber")}
+                        aria-label={lang === "ar" ? "عرض رقم الفاتورة أو رقم البيان" : "Show invoice or declaration number"}
+                        dir={lang === "ar" ? "rtl" : "ltr"}
+                        className="w-full min-w-0 cursor-pointer appearance-none rounded border-0 bg-transparent py-1 ps-1 pe-4 text-center text-[10px] font-semibold text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      >
+                        <option className="bg-background text-foreground" value="invoiceNumber">{t("invoiceNumber")}</option>
+                        <option className="bg-background text-foreground" value="shipmentRef">{lang === "ar" ? "رقم البيان" : "Declaration number"}</option>
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute end-0 top-1/2 h-3 w-3 -translate-y-1/2" />
+                    </div>
                     {columnHandle(0)}
                   </th>
                   <th className="px-3 py-2.5 text-right font-semibold text-muted-foreground whitespace-nowrap">
@@ -895,7 +1060,19 @@ export default function AccountingPage() {
                     {columnHandle(1)}
                   </th>
                   <th className="px-3 py-2.5 text-right font-semibold text-muted-foreground whitespace-nowrap">
-                    {t("client")}
+                    <div className="relative min-w-0">
+                      <select
+                        value={partyColumn}
+                        onChange={(event) => setPartyColumn(event.target.value === "importerExporter" ? "importerExporter" : "client")}
+                        aria-label={lang === "ar" ? "عرض العميل أو المستورد/المصدر" : "Show client or importer/exporter"}
+                        dir={lang === "ar" ? "rtl" : "ltr"}
+                        className="w-full min-w-0 cursor-pointer appearance-none rounded border-0 bg-transparent py-1 ps-1 pe-4 text-center text-[10px] font-semibold text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      >
+                        <option className="bg-background text-foreground" value="client">{t("client")}</option>
+                        <option className="bg-background text-foreground" value="importerExporter">{lang === "ar" ? "المستورد/المصدر" : "Importer/Exporter"}</option>
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute end-0 top-1/2 h-3 w-3 -translate-y-1/2" />
+                    </div>
                     {columnHandle(2)}
                   </th>
                   <th className="px-3 py-2.5 text-right font-semibold text-muted-foreground whitespace-nowrap">
@@ -916,7 +1093,7 @@ export default function AccountingPage() {
                     className="px-2 py-2.5 text-center font-semibold text-orange-400 whitespace-nowrap"
                     title={t("markTransportationPaid")}
                   >
-                    ✓
+                    {paidColumnButton("transportationPaid", t("transportation"))}
                     {columnHandle(6)}
                   </th>
                   <th className="px-2 py-2.5 text-right font-semibold text-sky-500 whitespace-nowrap">
@@ -936,7 +1113,7 @@ export default function AccountingPage() {
                     className="px-2 py-2.5 text-center font-semibold text-purple-400 whitespace-nowrap"
                     title={t("markLaborPaid")}
                   >
-                    ✓
+                    {paidColumnButton("laborPaid", t("labor"))}
                     {columnHandle(10)}
                   </th>
                   {/* ─ other group ─ */}
@@ -948,7 +1125,7 @@ export default function AccountingPage() {
                     className="px-2 py-2.5 text-center font-semibold text-red-400 whitespace-nowrap"
                     title={t("markOtherExpensesPaid")}
                   >
-                    ✓
+                    {paidColumnButton("otherExpensesPaid", t("otherExpenses"))}
                     {columnHandle(12)}
                   </th>
                   {/* ─ income + save ─ */}
@@ -965,36 +1142,45 @@ export default function AccountingPage() {
                     {columnHandle(15)}
                   </th>
                 </tr>
-                {/* ─ column group labels ─ */}
-                <tr className="text-[10px] bg-muted/20 border-b border-border/40 sticky top-[33px] z-20">
-                  <td colSpan={4} />
-                  <td className="px-2 py-1 text-blue-400 text-center border-r border-border/40">
-                    {t("myPayments")}
+                {/* Compact totals stay aligned with their numeric columns. */}
+                <tr className="ledger-accounting-totals h-[23px] text-[10px] bg-muted/20 border-b border-border/40">
+                  <RowNumberCell />
+                  <td className="text-muted-foreground">
+                    <div className="truncate whitespace-nowrap" title={`${t("total")} (${filtered.length})`}>
+                      {t("total")} ({filtered.length})
+                    </div>
+                  </td>
+                  <td className="text-foreground">
+                    {tableTotal(totalInvoices, t("invoiceAmount"))}
                   </td>
                   <td colSpan={2} />
-                  <td
-                    colSpan={2}
-                    className="px-2 py-1 text-orange-400 text-center border-r border-border/40"
-                  >
-                    {t("transportationGroup")}
+                  <td className="text-blue-500 border-r border-border/40">
+                    {tableTotal(totalPayments, t("payments"))}
                   </td>
-                  <td
-                    colSpan={2}
-                    className="px-2 py-1 text-purple-400 text-center border-r border-border/40"
-                  >
-                    {t("laborGroup")}
-                  </td>
-                  <td
-                    colSpan={2}
-                    className="px-2 py-1 text-red-400 text-center border-r border-border/40"
-                  >
-                    {t("otherExpensesGroup")}
+                  <td className="text-orange-500 border-r border-border/40">
+                    {tableTotal(totalTransportation, t("transportation"))}
                   </td>
                   <td colSpan={3} />
+                  <td className="text-purple-500 border-r border-border/40">
+                    {tableTotal(totalLabor, t("labor"))}
+                  </td>
+                  <td />
+                  <td className="text-red-500 border-r border-border/40">
+                    {tableTotal(totalOther, t("otherExpenses"))}
+                  </td>
+                  <td />
+                  <td className={totalIncome >= 0 ? "text-green-600" : "text-red-500"}>
+                    {tableTotal(totalIncome, t("income"))}
+                  </td>
+                  <td colSpan={2} />
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((row, idx) => {
+                  const invoiceParty = invoiceSearchFields.get(row.id) as { importerExporterName?: string | null } | undefined;
+                  const partyName = partyColumn === "client"
+                    ? row.clientName
+                    : invoiceParty?.importerExporterName?.trim() || "—";
                   const e = getEdit(row);
                   const rowAmountsVisible = rowAmountVisibility[row.id] ?? showAmounts;
                   const income = calcIncome(row, e);
@@ -1016,11 +1202,12 @@ export default function AccountingPage() {
                             : "bg-muted/10 hover:bg-muted/25"
                       } ${dirty ? "ring-1 ring-inset ring-amber-400/50" : ""}`}
                     >
+                      <RowNumberCell value={idx + 1} />
                       {/* invoiceNumber رقم الفاتورة – sticky */}
-                      <td className="px-3 py-1.5 whitespace-nowrap sticky right-0 bg-inherit z-10 shadow-[inset_-1px_0_0_0_hsl(var(--border))]">
+                      <td className="px-3 py-1.5 whitespace-nowrap">
                         <Link href={`/invoices/${row.id}/edit`}>
                           <span className="font-mono text-primary font-semibold hover:underline cursor-pointer text-xs">
-                            {row.invoiceNumber}
+                            {referenceColumn === "invoiceNumber" ? row.invoiceNumber : (String(invoiceSearchFields.get(row.id)?.shipmentRef ?? "").trim() || "—")}
                           </span>
                         </Link>
                       </td>
@@ -1031,10 +1218,10 @@ export default function AccountingPage() {
                         <div
                           className="w-full min-w-0 whitespace-normal [overflow-wrap:anywhere] leading-relaxed"
                           dir="auto"
-                          title={row.clientName}
-                          aria-label={row.clientName}
+                          title={partyName}
+                          aria-label={partyName}
                         >
-                          {row.clientName}
+                          {partyName}
                         </div>
                       </td>
                       <td className="px-3 py-1.5 whitespace-nowrap text-muted-foreground">
@@ -1045,11 +1232,22 @@ export default function AccountingPage() {
 
                       {/* payments المدفوعات */}
                       <td className="px-1.5 py-1.5 border-r border-border/40">
-                        <NumInput
-                          visible={rowAmountsVisible}
-                          value={e.payments}
-                          onChange={(v) => setField(row, "payments", v)}
-                        />
+                        <div className="flex min-w-0 items-center justify-center gap-0.5">
+                          <div className="min-w-0 flex-1">
+                            <NumInput
+                              visible={rowAmountsVisible}
+                              value={e.payments}
+                              onChange={(v) => setField(row, "payments", v)}
+                            />
+                          </div>
+                          <FeePaymentsReview
+                            invoiceId={row.id}
+                            invoiceNumber={row.invoiceNumber}
+                            currentPayments={e.payments}
+                            disabled={!!isSaving}
+                            onApply={(amount) => setField(row, "payments", amount)}
+                          />
+                        </div>
                       </td>
 
                       {/* transportation النقليات */}
@@ -1078,6 +1276,7 @@ export default function AccountingPage() {
                       <td className="px-1.5 py-1.5">
                         <TxtInput
                           value={e.driverName}
+                          suggestions={drivers}
                           onChange={(v) => setField(row, "driverName", v)}
                           placeholder={t("driver")}
                         />
@@ -1085,6 +1284,7 @@ export default function AccountingPage() {
                       <td className="px-1.5 py-1.5">
                         <TxtInput
                           value={e.unloadLocation}
+                          suggestions={locations}
                           onChange={(v) =>
                             setField(row, "unloadLocation", v)
                           }
@@ -1179,38 +1379,6 @@ export default function AccountingPage() {
                   );
                 })}
               </tbody>
-              <tfoot>
-                <tr className="border-t-2 border-border bg-muted/60 font-bold text-xs">
-                  <td className="px-3 py-2.5 text-muted-foreground sticky right-0 bg-muted/60 z-10">
-                    {t("total")} ({filtered.length})
-                  </td>
-                  <td className="px-3 py-2.5 text-foreground">
-                    {showAmounts ? formatCurrency(totalInvoices, currencySymbol, lang) : "••••••"}
-                  </td>
-                  <td colSpan={2} />
-                  <td className="px-2 py-2.5 text-blue-500 border-r border-border/40">
-                    {showAmounts ? formatCurrency(totalPayments, currencySymbol, lang) : "••••••"}
-                  </td>
-                  <td className="px-2 py-2.5 text-orange-500 border-r border-border/40">
-                    {showAmounts ? formatCurrency(totalTransportation, currencySymbol, lang) : "••••••"}
-                  </td>
-                  <td colSpan={3} />
-                  <td className="px-2 py-2.5 text-purple-500 border-r border-border/40">
-                    {showAmounts ? formatCurrency(totalLabor, currencySymbol, lang) : "••••••"}
-                  </td>
-                  <td />
-                  <td className="px-2 py-2.5 text-red-500 border-r border-border/40">
-                    {showAmounts ? formatCurrency(totalOther, currencySymbol, lang) : "••••••"}
-                  </td>
-                  <td />
-                  <td
-                    className={`px-3 py-2.5 bg-green-50/30 dark:bg-green-900/10 ${totalIncome >= 0 ? "text-green-600" : "text-red-500"}`}
-                  >
-                    {showAmounts ? formatCurrency(totalIncome, currencySymbol, lang) : "••••••"}
-                  </td>
-                  <td colSpan={2} />
-                </tr>
-              </tfoot>
             </table>
           </ResizableScrollArea>
         )}

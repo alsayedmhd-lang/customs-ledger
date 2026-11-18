@@ -1,3 +1,4 @@
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -293,6 +294,7 @@ export default function TrashPage() {
               <table className="w-full text-sm">
                 <thead className="sticky top-0 z-10">
                   <tr className="bg-muted/40 text-start border-b border-border/60">
+                    <RowNumberHead />
                     <th className={thCls}>{t("invoiceNumber")}</th>
                     <th className={thCls}>{t("client")}</th>
                     <th className={thCls}>{t("date")}</th>
@@ -303,8 +305,9 @@ export default function TrashPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/50">
-                  {trashedInvoices.map((inv) => (
+                  {trashedInvoices.map((inv, rowIndex) => (
                     <tr key={inv.id} className="hover:bg-muted/20 transition-colors">
+                      <RowNumberCell value={rowIndex + 1} />
                       <td className={`${tdCls} font-mono font-bold text-primary`}>{inv.invoiceNumber}</td>
                       <td className={`${tdCls} font-medium`}>{inv.clientName}</td>
                       <td className={`${tdCls} text-muted-foreground`}>{formatDate(inv.issueDate, lang)}</td>
@@ -357,6 +360,7 @@ export default function TrashPage() {
               <table className="w-full text-sm">
                 <thead className="sticky top-0 z-10">
                   <tr className="bg-muted/40 text-start border-b border-border/60">
+                    <RowNumberHead />
                     <th className={thCls}>{t("receiptNumber")}</th>
                     <th className={thCls}>{t("client")}</th>
                     <th className={thCls}>{t("date")}</th>
@@ -368,14 +372,15 @@ export default function TrashPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/50">
-                  {trashedReceipts.map((rec) => (
+                  {trashedReceipts.map((rec, rowIndex) => (
                     <tr key={rec.id} className="hover:bg-muted/20 transition-colors">
+                      <RowNumberCell value={rowIndex + 1} />
                       <td className={`${tdCls} font-mono font-bold text-primary`}>{rec.receiptNumber}</td>
                       <td className={`${tdCls} font-medium`}>{rec.clientName}</td>
                       <td className={`${tdCls} text-muted-foreground`}>{formatDate(rec.receivedAt, lang)}</td>
                       <td className={`${tdCls} font-semibold`}>{formatCurrency(rec.amount, undefined, lang)}</td>
                       <td className={`${tdCls} text-muted-foreground`}>{methodLabels[rec.paymentMethod] ?? rec.paymentMethod}</td>
-                      <td className={tdCls}>{rec.status === "cancelled" ? (lang === "ar" ? "ملغى" : "Cancelled") : rec.status === "issued" ? (lang === "ar" ? "صادر" : "Issued") : (lang === "ar" ? "مسودة" : "Draft")}</td>
+                      <td className={tdCls}>{rec.status === "cancelled" ? (lang === "ar" ? "ملغى" : "Cancelled") : rec.status === "issued" ? (lang === "ar" ? "مقبوض" : "Received") : (lang === "ar" ? "مسودة" : "Draft")}</td>
                       <td className={`${tdCls} text-muted-foreground text-xs`}>{timeSince(rec.deletedAt)}</td>
                       <td className={tdCls}>
                         <div className="flex items-center justify-center gap-2">

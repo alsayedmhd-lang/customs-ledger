@@ -1,13 +1,20 @@
+import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
+import { usePrintStampSize } from "@/lib/use-print-stamp-size";
+import { getPrintBrandingAccess } from "@/lib/print-branding-access";
+import { PrintPreviewOptions, usePrintPreference } from "@/components/print-preview-options";
+import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
 import { getInvoicePrintNetTotal } from "@/lib/invoice-print-totals";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useState, useEffect } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useParams, Link } from "wouter";
 import { useGetInvoice } from "@workspace/api-client-react";
-import { Printer, ArrowRight, ArrowLeft, Stamp, Calculator } from "lucide-react";
+import { ArrowRight, ArrowLeft, Calculator } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
 import InvoicePrintHeader from "@/components/invoice-print-header";
 import { PrintDocumentFooter } from "@/components/print-document-parts";
+import { fetchPrintAdvancePayments, getInvoicePaymentNoteGroups } from "@/lib/invoice-payment-notes";
 import { arabicNums, formatNumber } from "@/lib/utils";
 import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
@@ -153,7 +160,22 @@ function numberToArabicWords(amount: number): string {
 
 export default function InvoiceReceipt() {
   const { id } = useParams<{ id: string }>();
-  const { data: invoice, isLoading } = useGetInvoice(parseInt(id || "0"));
+  const invoiceId = Number(id || "0");
+  return <InvoicePrintPreview key={invoiceId} invoiceId={invoiceId} />;
+}
+
+function InvoicePrintPreview({ invoiceId }: { invoiceId: number }) {
+  const { isFetching: invoicePreviewFetching, isError: invoicePreviewFailed, data: invoice, isLoading } = useGetInvoice(invoiceId);
+  const [showPaymentDetails, setShowPaymentDetails] = useState(true);
+  const [editedPrintNotes, setEditedPrintNotes] = useState<string | null>(null);
+  const { data: advancePayments, isFetching: loadingAdvancePayments, isError: advancePaymentsFailed } = useQuery({
+    queryKey: ["invoice-print-advance-payments", invoiceId],
+    queryFn: ({ signal }) => fetchPrintAdvancePayments(invoiceId, signal),
+    enabled: Number.isSafeInteger(invoiceId) && invoiceId > 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
   const { currencySymbol, lang } = useLanguage();
   const { settings: company, logoSrc, stampSrc, watermarkSrc } = useCompanySettings();
   const isAR = lang === "ar";
@@ -165,6 +187,15 @@ export default function InvoiceReceipt() {
   const printPhone = canCustomize && user?.phone ? user.phone : company.phone;
   const printEmail = canCustomize && user?.email ? user.email : company.email;
 
+  const brandingAccess = getPrintBrandingAccess(user, company.managerSettingsAccess);
+  const [showLogo, setShowLogo] = usePrintPreference("invoice_show_logo", true);
+  const logo = usePrintLogoAdjustment("invoice", brandingAccess.logo && showLogo, isAR);
+  const stamp = usePrintStampSize("invoice", brandingAccess.stamp, isAR);
+  const [showWatermark, setShowWatermark] = usePrintPreference("invoice_show_watermark", true);
+  const [showReceiverSignature, setShowReceiverSignature] = usePrintPreference("invoice_show_receiver_signature", false);
+  const [showAccountantSignature, setShowAccountantSignature] = usePrintPreference("invoice_show_accountant_signature", false);
+  const printUser = user as (typeof user & { signatureBase64?: string; receiverSignatureBase64?: string });
+  const receiverSignature = printUser?.signatureBase64 || printUser?.receiverSignatureBase64;
   const [showStamp, setShowStamp] = useState<boolean>(() => {
     try {
       return localStorage.getItem("invoice_show_stamp") !== "false";
@@ -172,8 +203,6 @@ export default function InvoiceReceipt() {
       return true;
     }
   });
-
-  const [showSignatures, setShowSignatures] = useState(false);
 
   const [stampOverAccountant, setStampOverAccountant] = useState<boolean>(() => {
     try {
@@ -214,8 +243,16 @@ export default function InvoiceReceipt() {
     return <div className="p-8 text-center text-red-600">{isAR ? "ال غير موجودة" : "Invoice not found"}</div>;
   }
 
+  const paymentRows = getInvoicePaymentNoteGroups(invoice.status === "paid" && advancePayments
+    ? { ...advancePayments, direct: null }
+    : advancePayments, lang, currencySymbol);
+  const printNotes = editedPrintNotes ?? invoice.notes ?? "";
+  const hasInvoiceAdvance = invoice.status !== "paid" && Number(invoice.advancePayment ?? 0) > 0;
+  const printedAdvance = showPaymentDetails && hasInvoiceAdvance ? Number(invoice.advancePayment) : 0;
+
+  const printRestriction = invoicePrintRestriction(invoice.status, isAR);
   const invNum = invoice.invoiceNumber;
-  const printedGrandTotal = getInvoicePrintNetTotal(invoice);
+  const printedGrandTotal = getInvoicePrintNetTotal({ ...invoice, advancePayment: printedAdvance });
   const amountWords = numberToArabicWords(printedGrandTotal);
   const amountWordsEn = numberToEnglishWords(printedGrandTotal);
 
@@ -247,12 +284,34 @@ const impExpValue =
     }
   };
 
+  if (window.electronAPI?.openExternalPrintWindow) {
+    if (invoicePreviewFetching) return <div className="print:hidden p-8 text-center" role="status">{isAR ? "جارٍ تحميل الفاتورة..." : "Loading invoice..."}</div>;
+    if (invoicePreviewFailed) return <div className="print:hidden p-8 text-center" role="alert">{isAR ? "تعذّر تحميل الفاتورة" : "Unable to load the invoice"}</div>;
+    if (invoice?.status === "draft") {
+      return (
+        <div className="print:hidden p-8 text-center" dir={isAR ? "rtl" : "ltr"}
+          data-invoice-output="blocked"
+          data-output-reason={isAR ? "أصدر الفاتورة للطباعة" : "Issue the invoice to print"}>
+          <p>{isAR ? "أصدر الفاتورة للطباعة" : "Issue the invoice to print"}</p>
+          {window.name === "external-print-window" && (
+            <button type="button" className="mt-3 underline" onClick={() => window.close()}>
+              {isAR ? "إغلاق" : "Close"}
+            </button>
+          )}
+        </div>
+      );
+    }
+  }
+
   return (
     <A4PrintShell
       dir="rtl"
+      className={printRestriction ? "invoice-output-blocked" : undefined}
       pageClassName="invoice-print-page max-w-4xl shadow-xl"
       controls={
         <>
+      <span hidden data-invoice-output={printRestriction || loadingAdvancePayments ? "blocked" : "allowed"} data-output-reason={printRestriction} />
+      {printRestriction && <style>{`@media print { .invoice-output-blocked { display: none !important; } }`}</style>}
       <style>{`
         @media print {
           @page {
@@ -341,18 +400,36 @@ const impExpValue =
           }
 
           .invoice-print-page .invoice-signature-stamp-area {
-            margin-top: 4mm !important;
+            margin-top: 1mm !important;
+            padding-bottom: 0 !important;
             break-inside: avoid !important;
             page-break-inside: avoid !important;
+          }
+
+          .invoice-print-page .invoice-signature-stamp-area .invoice-signature-grid {
+            padding-block: 0;
+          }
+
+          .invoice-print-page .invoice-signature-space {
+            height: 13mm;
+          }
+
+          .invoice-print-page .invoice-signature-image {
+            bottom: 7mm;
+            height: 14mm;
           }
 
           .invoice-print-page .print-document-footer {
             position: static !important;
             inset: auto !important;
             width: auto !important;
-            margin-top: 4mm !important;
+            margin-top: 1mm !important;
             break-inside: avoid !important;
             page-break-inside: avoid !important;
+          }
+
+          .invoice-print-page .print-document-footer > :first-child {
+            padding-block: 1.5mm;
           }
 
           .invoice-print-page table {
@@ -372,7 +449,24 @@ const impExpValue =
       `}</style>
 
       {/* Controls - hidden on print */}
-      <div className="print:hidden flex items-center gap-3 p-6 max-w-4xl mx-auto flex-wrap" dir={isAR ? "rtl" : "ltr"}>
+      <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
+        <PrintPreviewOptions isAR={isAR} outputDisabled={Boolean(printRestriction) || loadingAdvancePayments} onPrint={() => {
+              if (printRestriction || loadingAdvancePayments) return;
+              const fileName = `${invoice.invoiceNumber || "invoice"} - ${invoice.clientName || "client"}`.replace(/[\/\\:*?"<>|]/g, "-");
+              void navigator.clipboard?.writeText(fileName).catch(() => {});
+              printFromPreview();
+            }} options={isClient ? [...(((paymentRows.length > 0 || hasInvoiceAdvance)) ? [{ id: "advanceAndRemaining", label: isAR ? "إظهار الدفعة والمتبقي" : "Show payment and balance due", checked: showPaymentDetails, onChange: (checked: boolean) => setShowPaymentDetails(checked) } as const] : [])] : [
+          ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
+          ...(brandingAccess.watermark && company.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
+          ...(company.showStampOnInvoices ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: toggleStamp } as const] : []),
+          ...(company.showStampOnInvoices ? [{ id: "stampPosition", label: isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant", checked: stampOverAccountant, onChange: toggleStampPosition } as const] : []),
+          { id: "accountantSignature", label: isAR ? "توقيع المحاسب" : "Accountant Signature", checked: showAccountantSignature, onChange: setShowAccountantSignature, disabled: !(company.showAccountantSignature && company.accountantSignatureBase64) },
+          { id: "receiverSignature", label: isAR ? "توقيع المستلم" : "Receiver Signature", checked: showReceiverSignature, onChange: setShowReceiverSignature, disabled: !(receiverSignature) },
+          ...(((paymentRows.length > 0 || hasInvoiceAdvance)) ? [{ id: "advanceAndRemaining", label: isAR ? "إظهار الدفعة والمتبقي" : "Show payment and balance due", checked: showPaymentDetails, onChange: (checked: boolean) => setShowPaymentDetails(checked) } as const] : []),
+        ]} />
+        {logo.controls}
+        {stamp.enabled && company.showStampOnInvoices && showStamp && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
+        {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
         <Link href={`/invoices/${invoice.id}/edit`}>
           <button className={`${isClient || isExternalPrintWindow ? "hidden" : ""} flex items-center gap-2 px-4 py-2 border border-gray-300 rounded-lg bg-white text-gray-700 hover:bg-gray-50 font-medium`}>
             {isAR ? <ArrowRight className="w-4 h-4" /> : <ArrowLeft className="w-4 h-4" />}
@@ -380,19 +474,8 @@ const impExpValue =
           </button>
         </Link>
 
-          <button
-            onClick={() => {
-              const fileName = `${invoice.invoiceNumber || "invoice"} - ${invoice.clientName || "client"}`.replace(/[\/\\:*?"<>|]/g, "-");
-              void navigator.clipboard.writeText(fileName).catch(() => {});
-              setTimeout(() => {
-                printFromPreview();
-              }, 300);
-            }}
-            className="flex items-center gap-2 px-5 py-2 bg-blue-700 text-white rounded-lg font-medium hover:bg-blue-800"
-          >
-          <Printer className="w-4 h-4" />
-          {isAR ? "الطباعة" : "Print Invoice"}
-        </button>
+
+        {printRestriction && <p role="status" className="text-sm text-amber-800">{printRestriction}</p>}
 
         <Link href={`/accounting?invoice=${encodeURIComponent(invoice.invoiceNumber)}`}>
           <button className={`${isClient || isExternalPrintWindow ? "hidden" : ""} flex items-center gap-2 px-4 py-2 border border-emerald-400 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-medium`}>
@@ -401,47 +484,6 @@ const impExpValue =
           </button>
         </Link>
 
-        {!isClient && company.showStampOnInvoices && (
-          <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-            <input
-              type="checkbox"
-              checked={showStamp}
-              onChange={(e) => toggleStamp(e.target.checked)}
-              className="w-4 h-4 accent-blue-700"
-            />
-            <Stamp className="w-4 h-4 text-gray-500" />
-            <span className="text-sm font-medium text-gray-700">
-              {isAR ? "إظهار الختم" : "Show Stamp"}
-            </span>
-          </label>
-        )}
-
-        {!isClient && company.showStampOnInvoices && (
-          <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-            <input
-              type="checkbox"
-              checked={stampOverAccountant}
-              onChange={(e) => toggleStampPosition(e.target.checked)}
-              className="w-4 h-4 accent-blue-700"
-            />
-
-            <span className="text-sm font-medium text-gray-700">
-              {isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant"}
-            </span>
-          </label>
-        )}
-
-        {!isClient && <label className="flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg bg-white cursor-pointer select-none hover:bg-gray-50">
-          <input
-            type="checkbox"
-            checked={showSignatures}
-            onChange={(e) => setShowSignatures(e.target.checked)}
-            className="w-4 h-4 accent-blue-700"
-          />
-          <span className="text-sm font-medium text-gray-700">
-            {isAR ? "إظهار التوقيع" : "Show Signatures"}
-          </span>
-        </label>}
       </div>
         </>
       }
@@ -450,7 +492,7 @@ const impExpValue =
       {/* ── A4 Invoice ────────────────────────────────────────────────────── */}
         <div className="print-content">
         {/* ══ WATERMARK ═══════════════════════════════════════════════════ */}
-        {company.showWatermark && (
+        {company.showWatermark && (!brandingAccess.watermark || showWatermark) && (
           <div
             className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none select-none"
             style={{ opacity: 0.07, zIndex: 0 }}
@@ -473,8 +515,10 @@ const impExpValue =
 
         {/* ══ LETTERHEAD / راس الفاتورة والشعار ════════════════════════════ */}
         <InvoicePrintHeader
-          company={{ ...company, phone: printPhone, email: printEmail }}
+          company={{ ...company, logoSize: logo.size, phone: printPhone, email: printEmail }}
           logoSrc={logoSrc}
+          showLogo={!brandingAccess.logo || showLogo}
+          resizeLogoHint={logo.logoProps.title}
           isAR={isAR}
           invoiceNumber={invNum}
         />
@@ -670,8 +714,8 @@ const impExpValue =
             {invoice.taxRate > 0 && (
               <TotalRow label={`ضريبة / Tax (${arabicNums(invoice.taxRate, lang)}%)`} value={invoice.taxAmount} lang={lang} />
             )}
-            {(invoice as any).advancePayment > 0 && (
-              <TotalRow label="الدفعة المقدمة / Advance Payment" value={(invoice as any).advancePayment} negative lang={lang} />
+            {printedAdvance > 0 && (
+              <TotalRow label="الدفعة المقدمة / Advance Payment" value={printedAdvance} negative lang={lang} />
             )}
 
             <div className="flex justify-between items-center border-t border-slate-700 pt-2 mt-1 px-2">
@@ -693,44 +737,97 @@ const impExpValue =
             </div>
           </div>
 
-          {invoice.notes && (
-            <div className="mt-3 text-xs text-gray-500 border-t border-dashed border-slate-300 pt-2">
-              <span className="font-bold">ملاحظات: </span>
-              {invoice.notes}
+          <div className="relative z-10 mt-3 border-t border-dashed border-slate-300 pt-2 print:hidden">
+            <label htmlFor="invoice-preview-notes" className="mb-1 block text-xs font-bold text-gray-700">
+              {isAR ? "ملاحظات الطباعة (قابلة للتعديل)" : "Print notes (editable)"}
+            </label>
+            <textarea
+              id="invoice-preview-notes"
+              className="block w-full resize-y rounded border border-slate-300 bg-white p-2 text-xs text-gray-800"
+              dir={isAR ? "rtl" : "ltr"}
+              rows={Math.min(8, Math.max(2, printNotes.split("\n").length))}
+              value={printNotes}
+              onChange={(event) => setEditedPrintNotes(event.target.value)}
+            />
+            {loadingAdvancePayments && (
+              <p role="status" className="mt-1 text-xs text-gray-500">
+                {isAR ? "جارٍ تحميل تفاصيل الدفعات…" : "Loading payment details…"}
+              </p>
+            )}
+            {advancePaymentsFailed && (
+              <p role="status" className="mt-1 text-xs text-amber-800">
+                {isAR ? "تعذّر تحميل تفاصيل الدفعات." : "Could not load payment details."}
+              </p>
+            )}
+          </div>
+
+          {printNotes.trim() && (
+            <div className="hidden print:block mt-3 text-xs text-gray-500 border-t border-dashed border-slate-300 pt-2">
+              <div className="font-bold">{isAR ? "ملاحظات" : "Notes"}</div>
+              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]" dir={isAR ? "rtl" : "ltr"}>
+                {printNotes}
+              </div>
             </div>
+          )}
+          {showPaymentDetails && paymentRows.length > 0 && (
+            <table
+              data-invoice-print-payment-rows
+              aria-label={isAR ? "تفاصيل الدفعات والمتبقي" : "Payments and balance due"}
+              dir={isAR ? "rtl" : "ltr"}
+              className="mt-2 w-full table-fixed text-xs text-gray-700"
+              style={{ borderCollapse: "collapse" }}
+            >
+              <colgroup>
+                <col style={{ width: "42%" }} />
+                <col style={{ width: "30%" }} />
+                <col style={{ width: "28%" }} />
+              </colgroup>
+              <tbody>
+                {paymentRows.map((row, rowIndex) => (
+                  <tr key={rowIndex} style={{ breakInside: "avoid", pageBreakInside: "avoid" }}>
+                    {row.map((cell, cellIndex) => (
+                      <td key={cellIndex} colSpan={row.length === 1 ? 3 : 1}
+                        className="px-2 py-1 align-top text-start [overflow-wrap:anywhere]">
+                        {cell}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </div>
         </div>
 
         {/* ══ SIGNATURES / STAMP ══════════════════════════════════════════ */}
         <div className="invoice-signature-stamp-area relative">
-        <div className="relative grid grid-cols-[1fr_0.8fr_1fr] items-end gap-8 px-12 pb-3 pt-6" style={{ zIndex: 30, direction: "ltr" }}>
+        <div className="invoice-signature-grid relative grid grid-cols-[1fr_0.8fr_1fr] items-end gap-8 px-12 pb-3 pt-6" style={{ zIndex: 30, direction: "ltr" }}>
           <div className="order-3 relative z-10 text-center">
-            <div className="h-24 border-b-2 border-gray-400" />
+            <div className="invoice-signature-space h-24 border-b-2 border-gray-400" />
             <p className="text-xs text-gray-500 mt-1 font-bold">توقيع المستلم</p>
             <p className="text-xs text-gray-400">Received By</p>
           </div>
 
           <div className="order-1 relative z-10 text-center">
-            <div className="h-24 border-b-2 border-gray-400" />
+            <div className="invoice-signature-space h-24 border-b-2 border-gray-400" />
             <p className="text-xs text-gray-500 mt-1 font-bold">توقيع المحاسب</p>
             <p className="text-xs text-gray-400">Accountant</p>
           </div>
 
-          {showSignatures && ((user as any)?.signatureBase64 || (user as any)?.receiverSignatureBase64) && (
+          {!isClient && showReceiverSignature && receiverSignature && (
             <img
-              src={(user as any)?.signatureBase64 || (user as any)?.receiverSignatureBase64}
+              src={receiverSignature}
               alt="Receiver Signature"
-              className="absolute bottom-12 right-[10%] h-24 max-w-[220px] object-contain pointer-events-none"
+              className="invoice-signature-image absolute bottom-12 right-[10%] h-24 max-w-[220px] object-contain pointer-events-none"
               style={{ zIndex: 3, opacity: 0.9, mixBlendMode: "multiply" }}
             />
           )}
 
-          {showSignatures && company.showAccountantSignature && company.accountantSignatureBase64 && (
+          {!isClient && showAccountantSignature && company.showAccountantSignature && company.accountantSignatureBase64 && (
             <img
               src={company.accountantSignatureBase64}
               alt="Accountant Signature"
-              className="absolute bottom-12 left-[10%] h-24 max-w-[220px] object-contain pointer-events-none"
+              className="invoice-signature-image absolute bottom-12 left-[10%] h-24 max-w-[220px] object-contain pointer-events-none"
               style={{
                 zIndex: 3,
                 opacity: 0.9,
@@ -741,16 +838,18 @@ const impExpValue =
           )}
 
           <div
-            className="order-2 relative flex min-h-32 items-center justify-center pointer-events-none overflow-visible"
+            className={`order-2 relative flex items-center justify-center pointer-events-none overflow-visible min-h-32 ${company.showStampOnInvoices && showStamp ? "" : "print:min-h-0"}`}
           >
             {company.showStampOnInvoices && showStamp && (
               <img
+                {...stamp.props}
                 src={stampSrc}
                 alt="الختم الرسمي"
                 className="absolute object-contain select-none"
                 style={{
-                  height: "150px",
-                  maxWidth: "200px",
+                  height: `${stamp.size}px`,
+                  pointerEvents: stamp.enabled ? "auto" : undefined,
+                  maxWidth: `${(stamp.size) * 4 / 3}px`,
                   width: "auto",
                   opacity: 0.55,
                   zIndex: 60,

@@ -1,3 +1,6 @@
+import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
+import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
+import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useState } from "react";
@@ -32,6 +35,7 @@ export default function StatementsIndex() {
       [id]: !(prev[id] ?? showAmounts),
     }));
   };
+  const [invoiceStatus, setInvoiceStatus] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [fromDate, setFromDate] = useState(() => {
     const today = new Date();
@@ -49,22 +53,11 @@ export default function StatementsIndex() {
   const { data: allInvoices, isLoading: loadingInvoices } = useListInvoices();
   const { data: receipts = [], isLoading: loadingReceipts } = useListReceipts();
 
-  const receivedByInvoice = new Map<number, number>();
-    for (const receipt of receipts) {
-      if (receipt.status !== "issued" || receipt.invoiceId == null) continue;
-
-      const invoiceId = Number(receipt.invoiceId);
-      receivedByInvoice.set(
-        invoiceId,
-        (receivedByInvoice.get(invoiceId) ?? 0) + Number(receipt.amount || 0),
-      );
-    }
-
   const loading = loadingClients || loadingInvoices || loadingReceipts;
 
   const clientSummaries: ClientSummary[] = (clients?.map((client: Client) => {
     const invoices = allInvoices?.filter((inv: Invoice) => {
-    if (inv.clientId !== client.id) return false;
+    if (inv.clientId !== client.id || (invoiceStatus && inv.status !== invoiceStatus)) return false;
 
     const issueDate = String(inv.issueDate || "").slice(0, 10);
 
@@ -84,15 +77,7 @@ export default function StatementsIndex() {
     );
     }) || [];
 
-    const totalInvoiced = invoices.reduce((sum, inv) => sum + inv.total, 0);
-    const totalPaid = invoices.reduce(
-        (sum, inv) =>
-          sum +
-          Number((inv as Invoice & { advancePayment?: number }).advancePayment ?? 0) +
-          (receivedByInvoice.get(inv.id) ?? 0),
-          0,
-          );
-    const balance = totalInvoiced - totalPaid;
+    const { totalInvoiced, totalPaid, balance } = statementReceiptTotals(invoices, receipts.filter(receipt => Number(receipt.clientId) === Number(client.id)), fromDate, toDate, invoiceStatus);
 
     const lastInvoice = [...invoices].sort(
       (a, b) =>
@@ -189,6 +174,11 @@ export default function StatementsIndex() {
                 value={fromDate} onChange={(e) => setFromDate(e.target.value)}
                 className="h-8 w-[140px] px-2 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20" />
             </label>
+            <InvoiceStatusFilter
+              value={invoiceStatus}
+              onChange={setInvoiceStatus}
+              className="h-8 px-2 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
+            />
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span>{isAR ? "إلى" : "To"}</span>
               <input type="date" dir="ltr" aria-label={isAR ? "إلى" : "To"}
@@ -209,6 +199,7 @@ export default function StatementsIndex() {
           <table className="w-full text-sm [&_th]:text-center [&_td]:text-center [&_th]:align-middle [&_td]:align-middle [&_th]:whitespace-nowrap [&_th]:px-3 [&_td]:px-3">
             <thead className="bg-muted/40 text-muted-foreground font-semibold border-b border-border/50 text-xs uppercase tracking-wider sticky top-0 z-10">
               <tr>
+                <RowNumberHead />
                 <th className="px-5 py-3.5 text-start">{t("clientName")}</th>
                 <th className="px-5 py-3.5 text-start">{t("invoiceCount")}</th>
                 <th className="px-5 py-3.5 text-start">{t("lastInvoiceCol")}</th>
@@ -222,6 +213,7 @@ export default function StatementsIndex() {
               {loading ? (
                 Array(5).fill(0).map((_, i) => (
                   <tr key={i} className="border-b border-border/50">
+                    <RowNumberCell />
                     {Array(7).fill(0).map((_, j) => (
                       <td key={j} className="px-5 py-4">
                         <div className="h-4 bg-muted rounded-md animate-pulse" />
@@ -231,7 +223,7 @@ export default function StatementsIndex() {
                 ))
               ) : clientSummaries.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="text-center py-16 text-muted-foreground">
+                  <td colSpan={8} className="text-center py-16 text-muted-foreground">
                     <User className="w-10 h-10 mx-auto mb-3 opacity-25" />
                     <p className="text-sm">{t("noClientsStatements")}</p>
                   </td>
@@ -244,8 +236,9 @@ export default function StatementsIndex() {
                   balance,
                   invoiceCount,
                   lastInvoice,
-                }: ClientSummary) => (
+                }: ClientSummary, rowIndex: number) => (
                   <tr key={client.id} className="border-b border-border/50 last:border-0 hover:bg-muted/20 transition-colors">
+                    <RowNumberCell value={rowIndex + 1} />
                     <td className="px-5 py-4">
                       <Link href={`/clients/${client.id}`}>
                         <p className="font-semibold text-primary hover:underline cursor-pointer">
@@ -297,7 +290,11 @@ export default function StatementsIndex() {
                       <button
                       onClick={() => {
                           window.electronAPI?.openExternalPrintWindow?.(
-                            `#/clients/${client.id}/statement?from=${fromDate}&to=${toDate}`
+                            `#/clients/${client.id}/statement?${new URLSearchParams({
+                              from: fromDate,
+                              to: toDate,
+                              invoiceStatus,
+                            })}`
                           );
                         }}
                       type="button" title={t("print")} aria-label={`${t("print")} — ${client.name}`} className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg bg-violet-50 dark:bg-violet-950/30 text-violet-600 dark:text-violet-400 hover:bg-violet-100 dark:hover:bg-violet-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
@@ -314,7 +311,7 @@ export default function StatementsIndex() {
             {clientSummaries.length > 0 && (
               <tfoot className="border-t-2 border-border bg-muted/30">
                 <tr>
-                  <td colSpan={3} className="px-5 py-4 font-bold text-foreground">{t("grandTotal")}</td>
+                  <td colSpan={4} className="px-5 py-4 font-bold text-foreground">{t("grandTotal")}</td>
                   <td className="px-5 py-4 font-mono font-bold">
                     {showAmounts ? formatCurrency(clientSummaries.reduce((s, c) => s + c.totalInvoiced, 0), currencySymbol, lang) : hidden}
                   </td>

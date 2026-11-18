@@ -1,3 +1,7 @@
+import { refreshAndQueueInvoicePaymentStatus } from "./invoice-payment-state";
+import { ensureAdvanceAllocationTables } from "./advance-payment-sqlite";
+import {createHash} from 'node:crypto';
+import {receiptNumberBase,onlineReceiptLink,localReceiptLink,rememberReceiptLink,uniqueLocalReceiptNumber,uniqueOnlineReceiptNumber,sharedReceiptNumber,normalizeOnlineReceiptNumber} from './receipt-sync-identity';
 import { syncOnlineAccounting } from "./online-accounting-sync";
 import { ensureLocalTemplateUpdates, ensurePgTemplateUpdates } from "./template-update-tracking";
 import { pullWebInvoices, pullWebReceipts } from "./web-draft-sync";
@@ -372,40 +376,17 @@ function getLocalReceipt(entityId: string) {
     .get(Number(entityId)) as LocalReceiptRow | undefined;
 }
 
-function findLocalReceiptIdForOnlineReceipt(
-  localClientId: number,
-  localInvoiceId: number | null,
-  amount: number
-) {
-  if (!sqlite) {
-    throw new Error("SQLite database is not available");
-  }
-
-  const rows = sqlite
-    .prepare(`
-      SELECT id
-      FROM receipts
-      WHERE created_source <> 'web' AND client_id = ?
-        AND invoice_id IS ?
-        AND amount = ?
-      ORDER BY id
-      LIMIT 2
-    `)
-    .all(
-      localClientId,
-      localInvoiceId,
-      amount
-    ) as Array<{ id: number }>;
-
-  if (rows.length > 1) {
-    throw new Error(
-      `Ambiguous local receipt match: clientId=${localClientId}, invoiceId=${localInvoiceId}, amount=${amount}`
-    );
-  }
-
-  return rows[0]?.id
-    ? Number(rows[0].id)
-    : null;
+function findLocalReceiptIdForOnlineReceipt(localClientId: number, localInvoiceId: number | null, amount: number, receiptNumber: string) {
+  if (!sqlite) throw new Error("SQLite database is not available");
+  const byNumber = sqlite.prepare(`SELECT id FROM receipts
+    WHERE COALESCE(created_source,'desktop') <> 'web' AND client_id=? AND invoice_id IS ? AND receipt_number=? ORDER BY id LIMIT 2`).all(localClientId,localInvoiceId,receiptNumber) as Array<{id:number}>;
+  if(byNumber.length>1)throw Error(`AMBIGUOUS_RECEIPT: duplicate number and invoice: ${receiptNumber}`);
+  if(byNumber.length===1)return Number(byNumber[0].id);
+  const rows=sqlite.prepare(`SELECT id FROM receipts
+    WHERE COALESCE(created_source,'desktop') <> 'web' AND client_id=? AND invoice_id IS ? AND amount=?
+      AND (receipt_number=? OR substr(receipt_number,1,length(?)+1)=?||'-') ORDER BY id LIMIT 2`).all(localClientId,localInvoiceId,amount,receiptNumberBase(receiptNumber),receiptNumberBase(receiptNumber),receiptNumberBase(receiptNumber)) as Array<{id:number}>;
+  if(rows.length>1)throw Error(`AMBIGUOUS_RECEIPT: duplicate client/invoice/amount: ${receiptNumber}`);
+  return rows[0]?.id ? Number(rows[0].id) : null;
 }
 
 function getLocalAccountingEntry(entityId: string) {
@@ -630,33 +611,25 @@ async function pullTemplatesFromOnline(client: any) {
     const description = String(template.description || "").trim();
     if (!code || !description) throw new Error("Online template has no code or description");
 
-    const byCode = local.find((row) => row.itemCode === code);
-    if (byCode) {
-      const localTime = Number(byCode.updatedAt ?? 0);
+    const byDescription = local.filter(
+      row => normalizeText(row.description) === normalizeText(description)
+    );
+    if (byDescription.length > 1) throw new Error(`AMBIGUOUS_LOCAL_TEMPLATE_DESCRIPTION: ${description}`);
+    if (byDescription.length === 1) {
+      const matched = byDescription[0];
+      const localTime = Number(matched.updatedAt ?? 0);
       const onlineTime = toSqliteTimestamp(template.updated_at) ?? 0;
       if (localTime === 0 || onlineTime > localTime) {
-        sqlite.prepare(`UPDATE invoice_item_templates
-          SET description=?, default_unit_price=?, updated_at=?
+        sqlite.prepare(`UPDATE invoice_item_templates SET default_unit_price=?, updated_at=?
           WHERE id=? AND COALESCE(updated_at,0)=?`).run(
-          description, Number(template.default_unit_price ?? 0),
-          onlineTime || null, byCode.id, localTime
+          Number(template.default_unit_price ?? 0), onlineTime || null, matched.id, localTime
         );
       }
+      // Do not replace the local code with a different Online code.
       continue;
     }
-
-    const byDescription = local.find(
-      (row) => normalizeText(row.description) === normalizeText(description)
-    );
-    if (byDescription) {
-      if (byDescription.itemCode && byDescription.itemCode !== code) {
-        throw new Error(`Template code conflict: ${description}`);
-      }
-      sqlite.prepare(
-        "UPDATE invoice_item_templates SET item_code = ? WHERE id = ?"
-      ).run(code, byDescription.id);
-      byDescription.itemCode = code;
-      continue;
+    if (local.some(row => row.itemCode === code)) {
+      throw new Error(`TEMPLATE_DESCRIPTION_CONFLICT: ${code}: ${description}`);
     }
 
     const insertedRow = sqlite.prepare(`
@@ -831,6 +804,20 @@ async function getOnlineClientColumns(client: any) {
   return new Set((result.rows || []).map((row) => row.column_name));
 }
 
+
+function matchClientNameFallback(rows: any[], source: { name: string; taxId?: string | null; email?: string | null; phone?: string | null }): number | null {
+  if (rows.length > 1) throw new Error(`AMBIGUOUS_CLIENT_NAME: ${source.name}`);
+  const row = rows[0];
+  if (!row) return null;
+  const cleanPhone = (v: unknown) => String(v || "").replace(/[^0-9+]/g, "");
+  for (const [local, online] of [
+    [String(source.taxId || "").trim(), String(row.tax_id || "").trim()],
+    [normalizeText(source.email), normalizeText(row.email)],
+    [cleanPhone(source.phone), cleanPhone(row.phone)],
+  ]) if (local && online && local !== online) throw new Error(`CLIENT_IDENTITY_CONFLICT: same name, different identifiers: ${source.name}`);
+  return Number(row.id);
+}
+
 async function findOnlineClientId(client: any, localClient: LocalClientRow) {
   const taxId = String(localClient.taxId || "").trim();
   const email = String(localClient.email || "").trim().toLowerCase();
@@ -912,7 +899,15 @@ async function findOnlineClientId(client: any, localClient: LocalClientRow) {
     );
   }
 
-  const onlineClientId = Array.from(matchedIds)[0] ?? null;
+  let onlineClientId = Array.from(matchedIds)[0] ?? null;
+  if (!onlineClientId && normalizeText(localClient.name)) {
+    const candidates = await client.query(
+      `SELECT id,name,email,phone,tax_id FROM clients
+       WHERE lower(regexp_replace(trim(name), '\\s+', ' ', 'g')) = $1 LIMIT 2`,
+      [normalizeText(localClient.name)]
+    );
+    onlineClientId = matchClientNameFallback(candidates.rows || [], localClient);
+  }
 
   if (onlineClientId) {
     console.log("[SYNC][CLIENT_MAPPING]", {
@@ -1013,7 +1008,13 @@ function findLocalClientIdForOnlineClient(onlineClient: OnlineClientRow) {
     );
   }
 
-  const localClientId = Array.from(matchedIds)[0] ?? null;
+  let localClientId = Array.from(matchedIds)[0] ?? null;
+  if (!localClientId && normalizeText(onlineClient.name)) {
+    const candidates = (getLocalClients() || []).filter(row => normalizeText(row.name) === normalizeText(onlineClient.name));
+    localClientId = matchClientNameFallback(candidates.map(row => ({ ...row, tax_id: row.taxId })), {
+      name: onlineClient.name, taxId: onlineClient.tax_id, email: onlineClient.email, phone: onlineClient.phone,
+    });
+  }
 
   if (localClientId) {
     console.log("[SYNC][CLIENT_MAPPING][ONLINE_TO_LOCAL]", {
@@ -1720,17 +1721,21 @@ async function pullReceiptsFromOnline(
       onlineReceipt.created_by
     );
 
-    const existingLocalId =
-      findLocalReceiptIdForOnlineReceipt(
-        localClientId,
-        localInvoiceId,
-        amount
-      );
+    const key = receiptSyncTargetKey();
+    const linkedId = localReceiptLink(sqlite, key, Number(onlineReceipt.id));
+    if(linkedId && !sqlite.prepare('SELECT id FROM receipts WHERE id=?').get(linkedId))
+      throw Error('RECEIPT_IDENTITY_CONFLICT: linked local receipt is missing');
+    const existingLocalId = linkedId || findLocalReceiptIdForOnlineReceipt(
+      localClientId, localInvoiceId, amount, String(onlineReceipt.receipt_number || '')
+    );
+    if(existingLocalId) rememberReceiptLink(sqlite,key,existingLocalId,Number(onlineReceipt.id));
 
     if (blocksDocumentPull("receipt", onlineReceipt, existingLocalId, localClientId, localInvoiceId, restoreMarkers.get(Number(onlineReceipt.id)))) {
       skipped += 1;
       continue;
     }
+    onlineReceipt.receipt_number = await normalizeOnlineReceiptNumber(client,onlineReceipt,sqlite,existingLocalId);
+    const synchronizedNumber = uniqueLocalReceiptNumber(sqlite,String(onlineReceipt.receipt_number || ''),existingLocalId);
     if (existingLocalId) {
       sqlite
         .prepare(`
@@ -1750,7 +1755,7 @@ async function pullReceiptsFromOnline(
           WHERE id = ?
         `)
         .run(
-          String(onlineReceipt.receipt_number || ""),
+          synchronizedNumber,
           localClientId,
           localInvoiceId,
           amount,
@@ -1764,11 +1769,12 @@ async function pullReceiptsFromOnline(
           existingLocalId
         );
 
+      sqlite.prepare("UPDATE customer_ledger SET reference_number=?, invoice_id=? WHERE receipt_id=? AND reference_type='receipt'").run(synchronizedNumber,localInvoiceId,existingLocalId);
       updated += 1;
       continue;
     }
 
-    sqlite
+    const insertedReceipt = sqlite
       .prepare(`
         INSERT INTO receipts (
           receipt_number,
@@ -1786,7 +1792,7 @@ async function pullReceiptsFromOnline(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        String(onlineReceipt.receipt_number || ""),
+        synchronizedNumber,
         localClientId,
         localInvoiceId,
         amount,
@@ -1799,6 +1805,7 @@ async function pullReceiptsFromOnline(
         toSqliteTimestamp(onlineReceipt.created_at)
       );
 
+    rememberReceiptLink(sqlite,key,Number(insertedReceipt.lastInsertRowid),Number(onlineReceipt.id));
     inserted += 1;
   }
 
@@ -1943,6 +1950,8 @@ async function unlockedOnlineToLocalSyncOnce(): Promise<{
     receiptsResult.updated += webReceipts.updated;
     receiptsResult.skipped += webReceipts.skipped;
 
+    await pullAdvanceAllocations(client, invoicesResult.invoiceIdMap);
+
     const attachmentsResult = await pullOnlineAttachmentMetadata(client);
 
     console.log("[SYNC][PULL][DONE]", {
@@ -2012,40 +2021,40 @@ async function syncTemplatesBeforeQueue(client: any) {
   ) as { rows?: Array<{ item_code: string | null; description: string; updated_at?: string | Date | null }> };
   const onlineRows = online.rows || [];
 
-  for (const template of getLocalTemplates() || []) {
+  const templateErrors: string[] = [];
+  const localTemplates = getLocalTemplates() || [];
+  for (const template of localTemplates) {
+    try {
     const code = String(template.itemCode || "").trim();
     const description = String(template.description || "").trim();
     if (!code || !description) {
       throw new Error(`Local template ${template.id} has no code or description`);
     }
 
-    const byCode = onlineRows.find((row) => row.item_code === code);
-    if (byCode) {
+    if (localTemplates.filter(row => normalizeText(row.description) === normalizeText(description)).length > 1) {
+      throw new Error(`AMBIGUOUS_LOCAL_TEMPLATE_DESCRIPTION: ${description}`);
+    }
+    const byDescription = onlineRows.filter(
+      (row) => normalizeText(row.description) === normalizeText(description)
+    );
+    if (byDescription.length > 1) throw new Error(`AMBIGUOUS_TEMPLATE_DESCRIPTION: ${description}`);
+    if (byDescription.length === 1) {
+      // Match the description, retaining the existing Online code/ID.
+      const matched = byDescription[0];
       const modifiedAt = toPgTimestamp(template.updatedAt);
-      const onlineTime = toSqliteTimestamp(byCode.updated_at) ?? 0;
-      if (modifiedAt && Number.isFinite(modifiedAt.getTime()) && modifiedAt.getTime() > onlineTime) {
+      const onlineTime = toSqliteTimestamp(matched.updated_at) ?? 0;
+      if (matched.item_code && modifiedAt && modifiedAt.getTime() > onlineTime) {
         await client.query(
-          `UPDATE invoice_item_templates SET description=$1, default_unit_price=$2, updated_at=$3
-           WHERE item_code=$4 AND (updated_at IS NULL OR updated_at < $3)`,
-          [description, Number(template.defaultUnitPrice ?? 0), modifiedAt, code]
+          `UPDATE invoice_item_templates SET default_unit_price=$1, updated_at=$2
+           WHERE item_code=$3 AND (updated_at IS NULL OR updated_at < $2)`,
+          [Number(template.defaultUnitPrice ?? 0), modifiedAt, matched.item_code]
         );
       }
       continue;
     }
-
-    const byDescription = onlineRows.find(
-      (row) => normalizeText(row.description) === normalizeText(description)
-    );
-    if (byDescription) {
-      if (byDescription.item_code && byDescription.item_code !== code) {
-        throw new Error(`Template code conflict: ${description}`);
-      }
-      await client.query(
-        "UPDATE invoice_item_templates SET item_code = $1 WHERE item_code IS NULL AND description = $2",
-        [code, byDescription.description]
-      );
-      byDescription.item_code = code;
-      continue;
+    // An equal code with a different description is a conflict, never a rename.
+    if (onlineRows.some(row => row.item_code === code)) {
+      throw new Error(`TEMPLATE_DESCRIPTION_CONFLICT: ${code}: ${description}`);
     }
 
     await client.query(
@@ -2056,16 +2065,18 @@ async function syncTemplatesBeforeQueue(client: any) {
     );
     await client.query("UPDATE invoice_item_templates SET updated_at=$1 WHERE item_code=$2 AND updated_at IS NULL", [toPgTimestamp(template.updatedAt), code]);
     onlineRows.push({ item_code: code, description });
+    } catch (error) { templateErrors.push(errorMessage(error)); }
   }
   await ensurePgTemplateNumbers(client, true);
   await pullAllocatedTemplateNumbers(client);
+  if (templateErrors.length) throw new Error(templateErrors.join("; "));
 }
 
 // Every invoice and receipt refers to a client, so create missing clients first.
 // PostgreSQL IDENTITY generates the online ID; later references resolve it by
 // the same business-field matching already used by this worker.
-async function syncClientsBeforeQueue(client: any) {
-  for (const localClient of getLocalClients() || []) {
+async function syncClientsBeforeQueue(client: any, clients: LocalClientRow[] = getLocalClients() || []) {
+  for (const localClient of clients) {
     const name = String(localClient.name || "").trim();
     if (!name) throw new Error(`Local client ${localClient.id} has no name`);
     const existingOnlineId = await findOnlineClientId(client, localClient);
@@ -2112,11 +2123,12 @@ async function resolveOnlineClientIdForLocalClientId(client: any, localClientId:
     throw new Error(`Local client not found for local clientId: ${localClientId}`);
   }
 
-  const onlineClientId = await findOnlineClientId(client, localClient);
+  let onlineClientId = await findOnlineClientId(client, localClient);
   if (!onlineClientId) {
-    throw new Error(`Online client mapping not found for local clientId: ${localClientId}`);
+    await syncClientsBeforeQueue(client, [localClient]);
+    onlineClientId = await findOnlineClientId(client, localClient);
   }
-
+  if (!onlineClientId) throw new Error(`Online client mapping not found for local clientId: ${localClientId}`);
   return onlineClientId;
 }
 
@@ -2160,7 +2172,8 @@ async function pushInvoiceCreate(client: any, invoice: LocalInvoiceRow, onlineCl
             shipment_ref = $5,
             status = $6,
             total = $7,
-            updated_at = $8
+            updated_at = $8,
+            importer_exporter_name = $10
         WHERE id = $9
       `,
       [
@@ -2173,6 +2186,7 @@ async function pushInvoiceCreate(client: any, invoice: LocalInvoiceRow, onlineCl
         Number(invoice.total ?? 0),
         toPgTimestamp(invoice.updatedAt) ?? new Date(),
         Number(existing.rows[0].id),
+        invoice.importerExporterName ?? null,
       ]
     );
     return;
@@ -2269,7 +2283,12 @@ async function pushInvoiceUpdate(client: any, invoice: LocalInvoiceRow, onlineCl
           shipment_ref = $4,
           status = $5,
           total = $6,
-          updated_at = $7
+          updated_at = $7,
+          importer_exporter_name = $9,
+          advance_payment = $10,
+          subtotal = $11,
+          tax_rate = $12,
+          tax_amount = $13
       WHERE invoice_number = $8
     `,
     [
@@ -2281,6 +2300,11 @@ async function pushInvoiceUpdate(client: any, invoice: LocalInvoiceRow, onlineCl
       Number(invoice.total ?? 0),
       toPgTimestamp(invoice.updatedAt) ?? new Date(),
       String(invoice.invoiceNumber || ""),
+      invoice.importerExporterName ?? null,
+      Number(invoice.advancePayment ?? 0),
+      Number(invoice.subtotal ?? 0),
+      Number(invoice.taxRate ?? 0),
+      Number(invoice.taxAmount ?? 0),
     ]
   );
 
@@ -2334,12 +2358,13 @@ async function hasOnlineInvoice(client: any, invoiceNumber: string) {
 
 async function getOnlineReceiptId(client: any, receiptNumber: string, localReceipt?: LocalReceiptRow | null) {
   let result: { rows?: Array<{ id: number }> };
+  if(localReceipt){const linked=onlineReceiptLink(sqlite,receiptSyncTargetKey(),localReceipt.id);if(linked)return linked;}
   if (localReceipt && !receiptNumber.startsWith("REC-W-")) {
     const mapping = await resolveReceiptOnlineMapping(client, localReceipt);
     result = await client.query(
       `SELECT id FROM receipts WHERE client_id = $1
-         AND invoice_id IS NOT DISTINCT FROM $2 AND amount = $3 LIMIT 2`,
-      [mapping.onlineClientId, mapping.onlineInvoiceId, Number(localReceipt.amount ?? 0)]
+         AND invoice_id IS NOT DISTINCT FROM $2 AND receipt_number = $3 LIMIT 2`,
+      [mapping.onlineClientId, mapping.onlineInvoiceId, String(localReceipt.receiptNumber)]
     );
   } else {
     result = await client.query(
@@ -2513,20 +2538,236 @@ async function resolveOnlineUserId(
   return Number(onlineUserId);
 }
 
+type AdvanceSyncRow = {
+  request_id: string;
+  source_invoice_id: number;
+  receipt_id: number;
+  amount_cents: number;
+  customer_credit_cents: number;
+  prior_ledger_id: number | null;
+  payment_method: string;
+  plan_json: string;
+  importer_exporter_name: string | null;
+};
+
+async function pushAdvanceAllocation(
+  client: any,
+  receipt: LocalReceiptRow,
+  onlineReceiptId: number,
+  onlineClientId: number,
+  onlineCreatedBy: number | null,
+  receiptNumber: string,
+) {
+  if (!sqlite) throw new Error("SQLite unavailable");
+  ensureAdvanceAllocationTables(sqlite);
+  const conversion = sqlite.prepare("SELECT * FROM advance_receipt_conversions WHERE receipt_id = ?")
+    .get(receipt.id) as AdvanceSyncRow | undefined;
+  if (!conversion) return;
+
+  const mapInvoice = async (id: number) => {
+    const local = getLocalInvoice(String(id));
+    if (!local || local.clientId !== receipt.clientId) throw new Error("Advance invoice mapping not found locally");
+    const matches = await client.query(
+      "SELECT id FROM invoices WHERE invoice_number = $1 AND client_id = $2 AND deleted_at IS NULL LIMIT 2",
+      [local.invoiceNumber, onlineClientId],
+    );
+    if (matches.rows.length !== 1) throw new Error("Advance invoice mapping is missing or ambiguous Online");
+    return Number(matches.rows[0].id);
+  };
+  const sourceId = await mapInvoice(conversion.source_invoice_id);
+  const allocations = sqlite.prepare("SELECT invoice_id, amount_cents FROM advance_receipt_allocations WHERE receipt_id = ? ORDER BY invoice_id")
+    .all(receipt.id) as { invoice_id: number; amount_cents: number }[];
+  const onlineAllocations = [];
+  for (const row of allocations) {
+    onlineAllocations.push({ invoiceId: await mapInvoice(row.invoice_id), amountCents: row.amount_cents });
+  }
+
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS ledger_advance_receipt_distributions (
+      receipt_id INTEGER PRIMARY KEY REFERENCES receipts(id),
+      request_id TEXT NOT NULL UNIQUE,
+      source_invoice_id INTEGER NOT NULL REFERENCES invoices(id),
+      amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+      customer_credit_cents BIGINT NOT NULL CHECK (customer_credit_cents >= 0),
+      historical BOOLEAN NOT NULL,
+      allocations JSONB NOT NULL,
+      importer_exporter_name TEXT
+    )
+  `);
+  await client.query("ALTER TABLE ledger_advance_receipt_distributions ADD COLUMN IF NOT EXISTS importer_exporter_name TEXT");
+  const historical = conversion.prior_ledger_id !== null;
+  if (historical) {
+    const old = await client.query(`
+      SELECT id, credit, entry_date::text AS date FROM customer_ledger
+      WHERE invoice_id = $1 AND client_id = $2 AND receipt_id IS NULL AND entry_type = 'advance_payment'
+      FOR UPDATE
+    `, [sourceId, onlineClientId]);
+    if (old.rows.length > 1 || (old.rows.length === 1 && (
+      Math.round(Number(old.rows[0].credit) * 100) !== conversion.amount_cents ||
+      String(old.rows[0].date).slice(0, 10) !== receipt.receiptDate
+    ))) throw new Error("Historical advance credit is ambiguous Online");
+    if (old.rows.length) await client.query("DELETE FROM customer_ledger WHERE id = $1", [old.rows[0].id]);
+  }
+
+  const entry = await client.query("SELECT id FROM customer_ledger WHERE receipt_id = $1 AND entry_type = 'receipt' FOR UPDATE", [onlineReceiptId]);
+  if (entry.rows.length > 1) throw new Error("Duplicate advance receipt ledger entries Online");
+  const amount = conversion.amount_cents / 100;
+  if (entry.rows.length === 0) {
+    await client.query(`
+      INSERT INTO customer_ledger
+        (client_id, invoice_id, receipt_id, entry_date, entry_type, description_ar, description_en,
+         reference_type, reference_number, debit, credit, balance_impact, created_by)
+      VALUES ($1, NULL, $2, $3, 'receipt', $4, $5, 'receipt', $6, 0, $7, $8, $9)
+    `, [onlineClientId, onlineReceiptId, receipt.receiptDate, `سند قبض رقم ${receiptNumber}`,
+      `Receipt ${receiptNumber}`, receiptNumber, amount, -amount, onlineCreatedBy]);
+  } else {
+    await client.query("UPDATE customer_ledger SET invoice_id = NULL, credit = $1, balance_impact = $2 WHERE id = $3", [amount, -amount, entry.rows[0].id]);
+  }
+
+  const saved = await client.query(`
+    INSERT INTO ledger_advance_receipt_distributions
+      (receipt_id, request_id, source_invoice_id, amount_cents, customer_credit_cents, historical, allocations, importer_exporter_name)
+    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+    ON CONFLICT (receipt_id) DO UPDATE SET allocations = EXCLUDED.allocations,
+      customer_credit_cents = EXCLUDED.customer_credit_cents,
+      importer_exporter_name = COALESCE(EXCLUDED.importer_exporter_name, ledger_advance_receipt_distributions.importer_exporter_name)
+    WHERE ledger_advance_receipt_distributions.request_id = EXCLUDED.request_id
+    RETURNING receipt_id
+  `, [onlineReceiptId, conversion.request_id, sourceId, conversion.amount_cents,
+    conversion.customer_credit_cents, historical, JSON.stringify(onlineAllocations), conversion.importer_exporter_name]);
+  if (saved.rows.length !== 1) throw new Error("Conflicting advance receipt identity Online");
+}
+
+async function pullAdvanceAllocations(client: any, invoiceIds: Map<number, number>) {
+  if (!sqlite || !(await hasOnlineTable(client, "ledger_advance_receipt_distributions"))) return;
+  const db = sqlite;
+  ensureAdvanceAllocationTables(db);
+  const rows = await client.query("SELECT * FROM ledger_advance_receipt_distributions ORDER BY receipt_id");
+  for (const row of rows.rows) {
+    const receiptId = localReceiptLink(db, receiptSyncTargetKey(), Number(row.receipt_id));
+    const sourceId = invoiceIds.get(Number(row.source_invoice_id));
+    if (!receiptId || !sourceId) continue;
+    const receipt = getLocalReceipt(String(receiptId));
+    if (!receipt || receipt.deletedAt != null || receipt.status !== "issued" || receipt.invoiceId != null) continue;
+    const mapped = (row.allocations as { invoiceId: number; amountCents: number }[]).map((line) => ({
+      invoiceId: invoiceIds.get(Number(line.invoiceId)),
+      amountCents: Number(line.amountCents),
+    }));
+    if (mapped.some((line) => !line.invoiceId)) continue;
+    const source = getLocalInvoice(String(sourceId));
+    const amountCents = Number(row.amount_cents);
+    const credit = Number(row.customer_credit_cents);
+    if (
+      !source || source.clientId !== receipt.clientId ||
+      !Number.isSafeInteger(amountCents) || amountCents !== Math.round(Number(receipt.amount) * 100) ||
+      !Number.isSafeInteger(credit) || credit < 0 ||
+      mapped.some((line) => !Number.isSafeInteger(line.amountCents) || line.amountCents <= 0 ||
+        getLocalInvoice(String(line.invoiceId))?.clientId !== receipt.clientId) ||
+      mapped.reduce((sum, line) => sum + line.amountCents, credit) !== amountCents
+    ) throw new Error("Invalid Online advance distribution");
+
+    db.transaction(() => {
+      const conversion = db.prepare("SELECT request_id FROM advance_receipt_conversions WHERE receipt_id = ?").get(receiptId) as { request_id: string } | undefined;
+      if (conversion) {
+        if (conversion.request_id !== row.request_id) throw new Error("Conflicting local advance receipt identity");
+        if (typeof row.importer_exporter_name === "string" && row.importer_exporter_name) {
+          db.prepare("UPDATE advance_receipt_conversions SET importer_exporter_name = ? WHERE receipt_id = ? AND importer_exporter_name IS NULL")
+            .run(row.importer_exporter_name, receiptId);
+        }
+        const pending = db.prepare(`
+          SELECT 1 FROM sync_queue WHERE entity_type = 'receipt' AND entity_id = ?
+            AND status IN ('pending', 'retrying', 'failed') LIMIT 1
+        `).get(String(receiptId));
+        if (pending) return;
+        const previous = db.prepare("SELECT invoice_id FROM advance_receipt_allocations WHERE receipt_id = ?")
+          .all(receiptId) as { invoice_id: number }[];
+        db.prepare("DELETE FROM advance_receipt_allocations WHERE receipt_id = ?").run(receiptId);
+        const insert = db.prepare("INSERT INTO advance_receipt_allocations (receipt_id, invoice_id, amount_cents) VALUES (?, ?, ?)");
+        for (const line of mapped) insert.run(receiptId, line.invoiceId, line.amountCents);
+        db.prepare("UPDATE advance_receipt_conversions SET customer_credit_cents = ? WHERE receipt_id = ?").run(credit, receiptId);
+        for (const id of new Set([...previous.map((line) => line.invoice_id), ...mapped.map((line) => line.invoiceId!)])) {
+          refreshAndQueueInvoicePaymentStatus(id);
+        }
+        return;
+      }
+      const old = row.historical ? db.prepare(`
+        SELECT id, credit, entry_date FROM customer_ledger
+        WHERE invoice_id = ? AND client_id = ? AND receipt_id IS NULL AND entry_type = 'advance_payment'
+      `).all(sourceId, receipt.clientId) as { id: number; credit: number; entry_date: string }[] : [];
+      if (old.length > 1 || (old.length === 1 && (
+        Math.round(old[0].credit * 100) !== amountCents || old[0].entry_date.slice(0, 10) !== receipt.receiptDate
+      ))) throw new Error("Historical advance credit is ambiguous locally");
+      const existingEntry = db.prepare("SELECT id FROM customer_ledger WHERE receipt_id = ? AND entry_type = 'receipt'")
+        .all(receiptId) as { id: number }[];
+      if (existingEntry.length > 1) throw new Error("Duplicate local advance receipt ledger entries");
+      const amount = amountCents / 100;
+      const ar = `سند قبض رقم ${receipt.receiptNumber}`;
+      const en = `Receipt ${receipt.receiptNumber}`;
+      if (old.length && !existingEntry.length) {
+        db.prepare(`UPDATE customer_ledger
+          SET invoice_id = NULL, receipt_id = ?, entry_type = 'receipt', reference_type = 'receipt',
+            reference_number = ?, description_ar = ?, description_en = ?, debit = 0, credit = ?, balance_impact = ?
+          WHERE id = ?`).run(receiptId, receipt.receiptNumber, ar, en, amount, -amount, old[0].id);
+      } else {
+        if (old.length) db.prepare("DELETE FROM customer_ledger WHERE id = ?").run(old[0].id);
+        if (!existingEntry.length) db.prepare(`
+          INSERT INTO customer_ledger
+            (client_id, invoice_id, receipt_id, entry_date, entry_type, description_ar, description_en,
+             reference_type, reference_number, debit, credit, balance_impact, created_by)
+          VALUES (?, NULL, ?, ?, 'receipt', ?, ?, 'receipt', ?, 0, ?, ?, ?)
+        `).run(receipt.clientId, receiptId, receipt.receiptDate, ar, en, receipt.receiptNumber, amount, -amount, receipt.createdBy);
+      }
+      db.prepare(`
+        INSERT INTO advance_receipt_conversions
+          (request_id, source_invoice_id, receipt_id, amount_cents, customer_credit_cents, prior_ledger_id, payment_method, plan_json, importer_exporter_name)
+        VALUES (?, ?, ?, ?, ?, NULL, ?, '{}', ?)
+      `).run(row.request_id, sourceId, receiptId, amountCents, credit, receipt.paymentMethod, row.importer_exporter_name ?? null);
+      for (const line of mapped) db.prepare(`
+        INSERT INTO advance_receipt_allocations (receipt_id, invoice_id, amount_cents) VALUES (?, ?, ?)
+      `).run(receiptId, line.invoiceId, line.amountCents);
+    }).immediate();
+  }
+}
+
 async function pushReceipt(client: any, receipt: LocalReceiptRow, operation: string, stats: SyncRunStats) {
   logReceiptSync(operation, receipt);
   const mapping = await resolveReceiptOnlineMapping(client, receipt);
   const onlineCreatedBy = await resolveOnlineUserId(client, receipt.createdBy);
   const amount = Number(receipt.amount ?? 0);
-  // A receipt number can repeat. The accounting identity requested here is
-  // client + invoice (including a null invoice) + amount.
-  const existing = await client.query(
+  const key=receiptSyncTargetKey();
+  const linkedId=onlineReceiptLink(sqlite,key,receipt.id);
+  const walletSource = receipt.invoiceId == null
+    ? sqlite!.prepare("SELECT source_invoice_id FROM advance_receipt_conversions WHERE receipt_id = ? AND request_id LIKE 'wallet:%'").get(receipt.id) as { source_invoice_id: number } | undefined
+    : undefined;
+  const walletSourceInvoice = walletSource ? getLocalInvoice(String(walletSource.source_invoice_id)) : null;
+  const walletSourceMapping = !linkedId && walletSourceInvoice
+    ? await getOnlineInvoiceMapping(client, walletSourceInvoice.invoiceNumber)
+    : null;
+  const localDuplicates=sqlite!.prepare(`SELECT id FROM receipts WHERE id<>? AND client_id=?
+    AND invoice_id IS ? AND receipt_number=? AND deleted_at IS NULL LIMIT 1`).get(receipt.id,receipt.clientId,receipt.invoiceId,receipt.receiptNumber);
+  if(localDuplicates)throw Error('AMBIGUOUS_RECEIPT: duplicate local receipt number for the same invoice; review existing records first');
+  await client.query('BEGIN');
+  let onlineId: number | null=null;
+  let finalNumber=String(receipt.receiptNumber || '');
+  try {
+  await client.query('SELECT pg_advisory_xact_lock(68291306)');
+  if(operation==='restore' && mapping.onlineInvoiceId!==null){
+    const parent=await client.query('SELECT id,deleted_at FROM invoices WHERE id=$1 FOR UPDATE',[mapping.onlineInvoiceId]);
+    if(!parent.rows?.[0]||parent.rows[0].deleted_at!=null)throw Error('RESTORE_INVOICE_FIRST');
+  }
+  const existing = linkedId ? await client.query(
+    "SELECT id,receipt_number,deleted_at FROM receipts WHERE id=$1 FOR UPDATE",[linkedId]
+  ) : await client.query(
     `SELECT id, receipt_number, deleted_at FROM receipts
      WHERE ($4 LIKE 'REC-W-%' AND receipt_number = $4)
        OR ($4 NOT LIKE 'REC-W-%' AND COALESCE(to_jsonb(receipts)->>'created_source','desktop') <> 'web'
-         AND client_id = $1 AND invoice_id IS NOT DISTINCT FROM $2 AND amount = $3)
+         AND client_id = $1 AND ((invoice_id = $7 AND receipt_number = $4 AND amount = $3 AND receipt_date = $5)
+         OR (invoice_id IS NOT DISTINCT FROM $2
+         AND (receipt_number=$4 OR (amount=$3 AND receipt_date=$5
+           AND (receipt_number=$6 OR left(receipt_number,length($6)+1)=$6||'-') AND NOT EXISTS (
+           SELECT 1 FROM receipts n WHERE n.client_id=$1 AND n.invoice_id IS NOT DISTINCT FROM $2 AND n.receipt_number=$4)) ))))
      ORDER BY id LIMIT 2`,
-    [mapping.onlineClientId, mapping.onlineInvoiceId, amount, String(receipt.receiptNumber || "")]
+    [mapping.onlineClientId, mapping.onlineInvoiceId, amount, String(receipt.receiptNumber || ""),String(receipt.receiptDate || ''),receiptNumberBase(receipt.receiptNumber), walletSourceMapping?.onlineInvoiceId ?? null]
   ) as { rows?: Array<{ id: number; receipt_number: string; deleted_at: unknown }> };
   if ((existing.rows?.length ?? 0) > 1) {
     throw new Error(`Ambiguous online receipt match for local receiptId: ${receipt.id}`);
@@ -2537,14 +2778,18 @@ async function pushReceipt(client: any, receipt: LocalReceiptRow, operation: str
   }
 
   if (row) {
-    if (keepOnlineReceiptDeletion(row, receipt)) return false;
+    if (operation !== 'restore' && keepOnlineReceiptDeletion(row, receipt)) { await client.query('COMMIT'); return false; }
+    onlineId=Number(row.id);
+    const owner=localReceiptLink(sqlite,key,onlineId);
+    if(owner!==null&&owner!==receipt.id)throw Error('RECEIPT_IDENTITY_CONFLICT: Online receipt already belongs to another local record');
+    finalNumber=await sharedReceiptNumber(sqlite,client,finalNumber,receipt.id,onlineId);
     await client.query(
       `UPDATE receipts SET receipt_number = $1, client_id = $2,
         invoice_id = $3, amount = $4, payment_method = $5,
         status = $6, notes = $7, receipt_date = $8,
         created_by = $9 WHERE id = $10`,
       [
-        String(receipt.receiptNumber || ""),
+        finalNumber,
         mapping.onlineClientId,
         mapping.onlineInvoiceId,
         amount,
@@ -2556,15 +2801,16 @@ async function pushReceipt(client: any, receipt: LocalReceiptRow, operation: str
         Number(row.id),
       ]
     );
-    return;
-  }
-  await client.query(
+  } else {
+  if(linkedId && operation!=='restore')throw Error('RECEIPT_IDENTITY_CONFLICT: linked Online receipt is missing');
+  finalNumber=await sharedReceiptNumber(sqlite,client,finalNumber,receipt.id,null);
+  const inserted=await client.query(
     `INSERT INTO receipts (
       receipt_number, client_id, invoice_id, amount,
       payment_method, status, notes, receipt_date, created_by, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
     [
-      String(receipt.receiptNumber || ""),
+      finalNumber,
       mapping.onlineClientId,
       mapping.onlineInvoiceId,
       amount,
@@ -2576,6 +2822,21 @@ async function pushReceipt(client: any, receipt: LocalReceiptRow, operation: str
       toPgTimestamp(receipt.createdAt) ?? new Date()
     ]
   );
+  onlineId=Number(inserted.rows?.[0]?.id);
+  }
+  if(!onlineId)throw Error('Receipt sync did not return an Online ID');
+  await pushAdvanceAllocation(client, receipt, onlineId, mapping.onlineClientId, onlineCreatedBy, finalNumber);
+  await client.query("UPDATE customer_ledger SET reference_number=$1 WHERE receipt_id=$2 AND reference_type='receipt'",[finalNumber,onlineId]);
+  await client.query('COMMIT');
+  } catch(error) { await client.query('ROLLBACK').catch(()=>{});throw error; }
+  sqlite!.transaction(()=>{
+    if(linkedId && linkedId!==onlineId && operation==='restore')sqlite!.prepare('DELETE FROM ledger_online_receipt_links WHERE target_key=? AND local_id=? AND online_id=?').run(key,receipt.id,linkedId);
+    rememberReceiptLink(sqlite,key,receipt.id,onlineId!);
+    const localNumber=uniqueLocalReceiptNumber(sqlite,finalNumber,receipt.id);
+    sqlite!.prepare('UPDATE receipts SET receipt_number=? WHERE id=?').run(localNumber,receipt.id);
+    sqlite!.prepare("UPDATE customer_ledger SET reference_number=? WHERE receipt_id=? AND reference_type='receipt'").run(localNumber,receipt.id);
+    receipt.receiptNumber=localNumber;
+  })();
 }
 
 async function hasOnlineTable(client: any, tableName: string) {
@@ -2811,11 +3072,18 @@ async function unlockedSyncWorkerOnce(): Promise<{
     try {
       try {
         // A failed prerequisite keeps the queue untouched so it can be retried.
-        await syncTemplatesBeforeQueue(client);
-        await syncClientsBeforeQueue(client);
+        // Clients come first. A bad record is reported without blocking unrelated documents.
+        for (const localClient of getLocalClients() || []) {
+          try { await syncClientsBeforeQueue(client, [localClient]); }
+          catch (error) { lastError ||= errorMessage(error); console.error("[SYNC][CLIENT_PREREQUISITE]", errorMessage(error)); }
+        }
+        try { await syncTemplatesBeforeQueue(client); }
+        catch (error) { lastError ||= errorMessage(error); console.error("[SYNC][TEMPLATE_PREREQUISITE]", errorMessage(error)); }
         await syncUsersBeforeQueue(client);
-        const attachments = await pushOnlineAttachmentMetadata(client);
-        processedCount += attachments.processed;
+        try { const attachments = await pushOnlineAttachmentMetadata(client); processedCount += attachments.processed; }
+        catch (error) { lastError ||= errorMessage(error); console.error("[SYNC][ATTACHMENTS]", errorMessage(error)); }
+        try { await backfillMissingOnlineImporterNames(); }
+        catch (error) { lastError ||= errorMessage(error); console.error("[SYNC][IMPORTER_NAMES]", errorMessage(error)); }
       } catch (err) {
         lastError = errorMessage(err);
         console.error("[SYNC][PREREQUISITES][ERROR]", err);
@@ -2833,7 +3101,17 @@ async function unlockedSyncWorkerOnce(): Promise<{
           if (row.entityType === "invoice" || row.entityType === "receipt") {
             const change = currentDocumentDeletion(row.entityType, Number(row.entityId));
             if (change) {
-              const result = await pushDocumentDeletion(client, change, resolveOnlineClientIdForLocalClientId);
+              let result;
+              const receiptLinkId = row.entityType==='receipt' ? onlineReceiptLink(sqlite,receiptSyncTargetKey(),Number(row.entityId)) : null;
+              try { result = await pushDocumentDeletion(client, change, resolveOnlineClientIdForLocalClientId, receiptLinkId); }
+              catch(error) {
+                if(row.entityType!=='receipt'||change.operation!=='restore'||errorMessage(error)!=='Online document not found for explicit restore')throw error;
+                const restored=getLocalReceipt(row.entityId);
+                if(!restored||restored.deletedAt!=null||restored.status!=='draft'||restored.receiptNumber.startsWith('REC-W-'))throw error;
+                await pushReceipt(client,restored,'restore',stats);
+                const freshChange={...change,document:{...change.document,receipt_number:restored.receiptNumber}};
+                result=await pushDocumentDeletion(client,freshChange,resolveOnlineClientIdForLocalClientId,onlineReceiptLink(sqlite,receiptSyncTargetKey(),restored.id));
+              }
               if (result.restored) stats.autoRestoredCount += 1;
               markSynced(row.id);
               processedCount += 1;
@@ -2954,6 +3232,34 @@ async function runAccountingSync(mode: string) {
   } finally { await client.end().catch(() => {}); }
 }
 
+// Repair names omitted by older push updates before an outbound/bidirectional sync.
+async function backfillMissingOnlineImporterNames() {
+  if (!sqlite) return;
+  const rows = sqlite.prepare(`SELECT id FROM invoices
+    WHERE deleted_at IS NULL AND trim(COALESCE(importer_exporter_name,'')) NOT IN ('','-','—')`).all() as Array<{ id: number }>;
+  if (!rows.length) return;
+  const client = await createOnlineClient(getOnlineConnectionString());
+  let repaired = 0;
+  try {
+    for (const row of rows) {
+      const invoice = getLocalInvoice(String(row.id));
+      if (!invoice) continue;
+      const existing = await getOnlineInvoiceMapping(client, invoice.invoiceNumber);
+      if (!existing) continue; // New invoices will carry the importer in the normal push.
+      let onlineClientId: number;
+      try { onlineClientId = await resolveOnlineClientId(client, invoice); }
+      catch (error) { console.error("[SYNC][IMPORTER_NAMES][CLIENT_ERROR]", errorMessage(error)); continue; }
+      const result = await client.query(`UPDATE invoices SET importer_exporter_name=$1,updated_at=clock_timestamp()
+        WHERE invoice_number=$2 AND client_id=$3 AND deleted_at IS NULL
+          AND trim(COALESCE(importer_exporter_name,'')) IN ('','-','—')
+          AND (SELECT count(*) FROM invoices WHERE invoice_number=$2 AND client_id=$3 AND deleted_at IS NULL)=1`,
+        [invoice.importerExporterName, invoice.invoiceNumber, onlineClientId]);
+      repaired += result.rowCount || 0;
+    }
+    console.log("[SYNC][IMPORTER_NAMES]", { repaired });
+  } finally { await client.end().catch(() => {}); }
+}
+
 async function performConfiguredSync(mode: string): Promise<ConfiguredSyncResult> {
   const syncMode = ["local-to-online", "online-to-local", "bidirectional"].includes(mode)
     ? mode : "local-to-online";
@@ -3022,3 +3328,5 @@ export function runSyncWorkerOnce() {
 export function runOnlineToLocalSyncOnce() {
   return withSyncLock("online", getOnlineConnectionString(), () => unlockedOnlineToLocalSyncOnce());
 }
+
+function receiptSyncTargetKey() { return createHash("sha256").update(getOnlineConnectionString()).digest("hex"); }

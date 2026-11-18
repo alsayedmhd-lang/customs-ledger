@@ -1,3 +1,4 @@
+import type { PrintLogoProps } from "@/components/print-logo-adjustment";
 import Barcode from "react-barcode";
 import { useCompanySettings, type CompanySettings } from "@/lib/company-settings-context";
 import { useLanguage } from "@/lib/language-context";
@@ -114,9 +115,13 @@ export function PrintWatermark({
 
 export function ReceiptPrintHeader({
   receiptNumber,
+  showLogo = true,
+  logoProps,
   override,
 }: {
   receiptNumber: string;
+  showLogo?: boolean;
+  logoProps?: PrintLogoProps;
   override?: SettingsOverride;
 }) {
   const { settings, logoSrc } = usePrintSettings(override);
@@ -132,11 +137,13 @@ export function ReceiptPrintHeader({
         </div>
 
         <div className="flex flex-col items-center gap-1 relative -top-2">
-          <img
+          {showLogo && <img
+            style={{ height: settings.logoSize ?? 80, transform: `translateY(${(settings.logoHeight ?? 0) - (settings.receiptLogoOffset ?? 0)}px)` }}
+            {...logoProps}
             src={logoSrc}
             alt={settings.nameAr}
             className="h-20 w-auto object-contain"
-          />
+          />}
 
           <PrintTitleBlock
             visible={settings.receiptTitleVisible ?? true}
@@ -170,7 +177,7 @@ export function ReceiptPrintHeader({
         </div>
       </div>
 
-      <div className="flex items-center justify-between -mt-3 pt-1 border-t border-gray-200">
+      <div className="flex items-center justify-between mt-1 pt-1 border-t border-gray-200">
         <div className="text-right">
           <span className="text-xs font-bold text-gray-500">رقم السند / No: </span>
           <span className="font-mono text-blue-800 font-bold text-sm">{receiptNumber}</span>
@@ -194,6 +201,9 @@ export function StatementPrintHeader({
   subtitleAr,
   subtitleEn,
   subtitleFontSize,
+  showLogo = true,
+  logoOffsetField = "statementLogoOffset",
+  logoProps,
   override,
 }: {
   statementRef: string;
@@ -207,6 +217,9 @@ export function StatementPrintHeader({
   subtitleAr?: string;
   subtitleEn?: string;
   subtitleFontSize?: number;
+  showLogo?: boolean;
+  logoOffsetField?: "statementLogoOffset" | "summaryLogoOffset";
+  logoProps?: PrintLogoProps;
   override?: SettingsOverride;
 }) {
   const { settings, logoSrc } = usePrintSettings(override);
@@ -242,7 +255,7 @@ export function StatementPrintHeader({
           </div>
 
           <div className="flex flex-col items-center justify-center">
-            <img src={logoSrc} alt={settings.nameAr} className="h-24 w-auto object-contain" />
+            {showLogo && <img style={{ height: settings.logoSize ?? 80, transform: `translateY(${(settings.logoHeight ?? 0) - (settings[logoOffsetField] ?? 0)}px)` }} {...logoProps} src={logoSrc} alt={settings.nameAr} className="h-24 w-auto object-contain" />}
           </div>
 
           <div className="text-right">
