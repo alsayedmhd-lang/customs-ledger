@@ -216,11 +216,13 @@ function TxtInput({
   onChange,
   placeholder,
   suggestions,
+  fullWidth = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
   suggestions: readonly (string | null | undefined)[];
+  fullWidth?: boolean;
 }) {
   const [showCompletion, setShowCompletion] = useState(false);
   const prefix = normalizeFilterText(value);
@@ -234,7 +236,7 @@ function TxtInput({
     : undefined;
 
   return (
-    <div className="relative w-24">
+    <div className={fullWidth ? "relative w-full min-w-0" : "relative w-24"}>
       <input
         type="text"
         value={value}
@@ -263,7 +265,7 @@ function TxtInput({
           }
         }}
         placeholder={placeholder}
-        className="w-24 px-1.5 py-1 rounded-md border border-border bg-background text-xs text-right
+        className="w-full min-w-0 px-1.5 py-1 rounded-md border border-border bg-background text-xs text-right
           focus:outline-none focus:ring-1 focus:ring-primary/40 focus:border-primary"
       />
 
@@ -276,7 +278,7 @@ function TxtInput({
             onChange(activeCompletion);
             setShowCompletion(false);
           }}
-          className="absolute start-0 top-full z-30 mt-1 max-w-56 min-w-full truncate rounded-md border border-border bg-background px-2 py-1.5 text-left text-xs shadow-lg"
+          className={`absolute start-0 top-full z-30 mt-1 ${fullWidth ? "w-full" : "max-w-56 min-w-full"} truncate rounded-md border border-border bg-background px-2 py-1.5 text-left text-xs shadow-lg`}
           title={activeCompletion}
         >
           {activeCompletion}
@@ -1341,6 +1343,7 @@ export default function AccountingPage() {
                       <td className="px-1.5 py-1.5">
                         <TxtInput
                           value={e.Notes}
+                          fullWidth
                           suggestions={locations}
                           onChange={(v) =>
                             setField(row, "Notes", v)
