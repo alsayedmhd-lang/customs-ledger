@@ -3,7 +3,7 @@ import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } fr
 import { useListInvoices } from "@workspace/api-client-react";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
-import { useState, useRef, useMemo, useEffect, useLayoutEffect, useCallback } from "react";
+import { useState, useRef, useMemo, useEffect, useCallback } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -43,7 +43,7 @@ interface AccountingRow {
   payments: number;
   transportation: number;
   driverName: string;
-  unloadLocation: string;
+  Notes: string;
   labor: number;
   otherExpenses: number;
   transportationPaid: boolean;
@@ -55,13 +55,20 @@ interface RowEdit {
   payments: string;
   transportation: string;
   driverName: string;
-  unloadLocation: string;
+  Notes: string;
   labor: string;
   otherExpenses: string;
   transportationPaid: boolean;
   laborPaid: boolean;
   otherExpensesPaid: boolean;
 }
+
+const invoiceStatuses = [
+  { value: "paid", badgeClass: "bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300" },
+  { value: "issued", badgeClass: "bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300" },
+  { value: "draft", badgeClass: "bg-yellow-100 text-yellow-800 dark:bg-yellow-950 dark:text-yellow-300" },
+  { value: "cancelled", badgeClass: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300" },
+] as const;
 
 type PaidField = "transportationPaid" | "laborPaid" | "otherExpensesPaid";
 
@@ -95,7 +102,7 @@ function rowToEdit(row: AccountingRow): RowEdit {
     payments: row.payments === 0 ? "" : String(row.payments),
     transportation: row.transportation === 0 ? "" : String(row.transportation),
     driverName: row.driverName ?? "",
-    unloadLocation: row.unloadLocation ?? "",
+    Notes: row.Notes ?? "",
     labor: row.labor === 0 ? "" : String(row.labor),
     otherExpenses: row.otherExpenses === 0 ? "" : String(row.otherExpenses),
     transportationPaid: row.transportationPaid ?? false,
@@ -124,7 +131,7 @@ function isDirty(row: AccountingRow, e: RowEdit) {
     p(e.payments) !== row.payments ||
     p(e.transportation) !== row.transportation ||
     (e.driverName ?? "") !== (row.driverName ?? "") ||
-    (e.unloadLocation ?? "") !== (row.unloadLocation ?? "") ||
+    (e.Notes ?? "") !== (row.Notes ?? "") ||
     p(e.labor) !== row.labor ||
     p(e.otherExpenses) !== row.otherExpenses ||
     e.transportationPaid !== (row.transportationPaid ?? false) ||
@@ -191,6 +198,19 @@ function NumInput({
 }
 
 /* ── compact text input ──────────────────────── */
+function normalizeFilterText(value: unknown): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+}
+
+function uniqueTextOptions(values: readonly (string | null | undefined)[]): string[] {
+  const unique = new Map<string, string>();
+  values.forEach((entry) => {
+    if (entry == null) return;
+    const key = normalizeFilterText(entry);
+    if (key && !unique.has(key)) unique.set(key, entry);
+  });
+  return Array.from(unique.values()).sort((a, b) => a.localeCompare(b));
+}
 function TxtInput({
   value,
   onChange,
@@ -203,52 +223,68 @@ function TxtInput({
   suggestions: readonly (string | null | undefined)[];
 }) {
   const [showCompletion, setShowCompletion] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const prefix = value.toLocaleLowerCase();
-  const activeCompletion = showCompletion && value.trim()
-    ? suggestions.find((entry) => entry && entry.length > value.length && entry.toLocaleLowerCase().startsWith(prefix))
-    : undefined;
-  const displayedValue = activeCompletion ? value + activeCompletion.slice(value.length) : value;
+  const prefix = normalizeFilterText(value);
 
-  useLayoutEffect(() => {
-    const input = inputRef.current;
-    if (activeCompletion && input && document.activeElement === input) {
-      input.setSelectionRange(value.length, displayedValue.length);
-    }
-  }, [activeCompletion, value, displayedValue]);
+  const activeCompletion = showCompletion && prefix
+    ? suggestions.find((entry) => {
+        const normalizedEntry = normalizeFilterText(entry);
+        return entry && normalizedEntry.startsWith(prefix) &&
+          normalizedEntry.length > prefix.length;
+      })
+    : undefined;
 
   return (
-    <input
-      ref={inputRef}
-      type="text"
-      value={displayedValue}
-      onChange={(event) => {
-        const nextValue = event.currentTarget.value;
-        const inputEvent = event.nativeEvent as InputEvent;
-        setShowCompletion(!inputEvent.isComposing && inputEvent.inputType === "insertText" &&
-          event.currentTarget.selectionStart === nextValue.length);
-        onChange(nextValue);
-      }}
-      onBlur={() => setShowCompletion(false)}
-      onKeyDown={(event) => {
-        if (!activeCompletion || event.nativeEvent.isComposing) return;
-        if (event.key === "Escape") {
-          event.preventDefault();
-          setShowCompletion(false);
-        }
-        if (event.key === "Tab" || event.key === "Enter") {
-          if (event.key === "Enter") event.preventDefault();
-          onChange(activeCompletion);
-          setShowCompletion(false);
-        }
-      }}
-      placeholder={placeholder}
-      className="w-24 px-1.5 py-1 rounded-md border border-border bg-background text-xs text-right
-        focus:outline-none focus:ring-1 focus:ring-primary/40 focus:border-primary"
-    />
+    <div className="relative w-24">
+      <input
+        type="text"
+        value={value}
+        onChange={(event) => {
+          const inputEvent = event.nativeEvent as InputEvent;
+          setShowCompletion(
+            !inputEvent.isComposing &&
+            inputEvent.inputType === "insertText" &&
+            event.currentTarget.selectionStart === event.currentTarget.value.length
+          );
+          onChange(event.currentTarget.value);
+        }}
+        onBlur={() => setShowCompletion(false)}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+
+          if (event.key === "Escape") {
+            setShowCompletion(false);
+            return;
+          }
+
+          if (activeCompletion && (event.key === "Tab" || event.key === "Enter")) {
+            if (event.key === "Enter") event.preventDefault();
+            onChange(activeCompletion);
+            setShowCompletion(false);
+          }
+        }}
+        placeholder={placeholder}
+        className="w-24 px-1.5 py-1 rounded-md border border-border bg-background text-xs text-right
+          focus:outline-none focus:ring-1 focus:ring-primary/40 focus:border-primary"
+      />
+
+      {activeCompletion && (
+        <button
+          type="button"
+          tabIndex={-1}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            onChange(activeCompletion);
+            setShowCompletion(false);
+          }}
+          className="absolute start-0 top-full z-30 mt-1 max-w-56 min-w-full truncate rounded-md border border-border bg-background px-2 py-1.5 text-left text-xs shadow-lg"
+          title={activeCompletion}
+        >
+          {activeCompletion}
+        </button>
+      )}
+    </div>
   );
 }
-
 export default function AccountingPage() {
   const { t, lang, currencySymbol } = useLanguage();
 
@@ -355,6 +391,7 @@ export default function AccountingPage() {
   const [clientFilter, setClientFilter] = useState("");
   const [driverFilter, setDriverFilter] = useState("");
   const [locationFilter, setLocationFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
   // نطاق التاريخ الافتراضي: من اول أشهر حتى اليوم
   const [dateFrom, setDateFrom] = useState(() => {
     const date = new Date();
@@ -471,7 +508,7 @@ export default function AccountingPage() {
           payments: p(e.payments),
           transportation: p(e.transportation),
           driverName: e.driverName,
-          unloadLocation: e.unloadLocation,
+          Notes: e.Notes,
           labor: p(e.labor),
           otherExpenses: p(e.otherExpenses),
           transportationPaid: e.transportationPaid,
@@ -515,43 +552,37 @@ export default function AccountingPage() {
   }, [rows, edits, saveRow, toast]);
 
   const clients = useMemo(
-    () => Array.from(new Set(rows.map((r) => r.clientName))).sort(),
+    () => uniqueTextOptions(rows.map((r) => r.clientName)),
     [rows],
   );
   const drivers = useMemo(
-    () =>
-      Array.from(new Set(rows.map((r) => r.driverName).filter(Boolean))).sort(),
+    () => uniqueTextOptions(rows.map((r) => r.driverName)),
     [rows],
   );
   const locations = useMemo(
-    () =>
-      Array.from(
-        new Set(rows.map((r) => r.unloadLocation).filter(Boolean)),
-      ).sort(),
+    () => uniqueTextOptions(rows.map((r) => r.Notes)),
     [rows],
   );
-
   const filtered = useMemo(
     () =>
       rows.filter((r) => {
         const e = edits[r.id] ?? rowToEdit(r);
 
-        const invoiceNumber = String(r.invoiceNumber ?? "").toLowerCase();
-        const clientName = String(r.clientName ?? "").toLowerCase();
-        const searchValue = String(search ?? "").trim().toLowerCase();
+        const invoiceNumber = normalizeFilterText(r.invoiceNumber);
+        const clientName = normalizeFilterText(r.clientName);
+        const searchValue = normalizeFilterText(search);
         const invoice = invoiceSearchFields.get(r.id);
-        const shipmentRef = String(invoice?.shipmentRef ?? "").toLowerCase();
-        const billOfLading = String(invoice?.billOfLading ?? "").toLowerCase();
-        const importerExporterName = String((invoice as { importerExporterName?: string | null } | undefined)?.importerExporterName ?? "").toLowerCase();
+        const shipmentRef = normalizeFilterText(invoice?.shipmentRef);
+        const billOfLading = normalizeFilterText(invoice?.billOfLading);
+        const importerExporterName = normalizeFilterText((invoice as { importerExporterName?: string | null } | undefined)?.importerExporterName);
         const declarationBase = shipmentRef.replace(/[^a-z0-9]/g, "").slice(0, 14);
         const searchBase = searchValue.replace(/[^a-z0-9]/g, "").slice(0, 14);
 
-        const driverName = String(e.driverName ?? "");
-        const unloadLocation = String(e.unloadLocation ?? "");
+        const driverName = normalizeFilterText(e.driverName);
+        const Notes = normalizeFilterText(e.Notes);
         const issueDate = String(r.issueDate ?? "");
 
-        if (
-          search &&
+        if (searchValue &&
           !invoiceNumber.includes(searchValue) &&
           !clientName.includes(searchValue) &&
           !importerExporterName.includes(searchValue) &&
@@ -560,10 +591,11 @@ export default function AccountingPage() {
           !(searchBase && declarationBase.startsWith(searchBase))
         )
           return false;
-        if (clientFilter && String(r.clientName ?? "") !== clientFilter)
+        if (clientFilter && normalizeFilterText(r.clientName) !== normalizeFilterText(clientFilter))
           return false;
-        if (driverFilter && driverName !== driverFilter) return false;
-        if (locationFilter && unloadLocation !== locationFilter) return false;
+        if (driverFilter && driverName !== normalizeFilterText(driverFilter)) return false;
+        if (locationFilter && Notes !== normalizeFilterText(locationFilter)) return false;
+        if (statusFilter && r.status !== statusFilter) return false;
         if (dateFrom && issueDate < dateFrom) return false;
         if (dateTo && issueDate > dateTo) return false;
 
@@ -576,6 +608,7 @@ export default function AccountingPage() {
       clientFilter,
       driverFilter,
       locationFilter,
+      statusFilter,
       dateFrom,
       dateTo,
       edits,
@@ -681,6 +714,7 @@ export default function AccountingPage() {
     clientFilter ||
     driverFilter ||
     locationFilter ||
+    statusFilter ||
     dateFrom ||
     dateTo;
   const clearFilters = () => {
@@ -688,6 +722,7 @@ export default function AccountingPage() {
     setClientFilter("");
     setDriverFilter("");
     setLocationFilter("");
+    setStatusFilter("");
     const now = new Date();
     const localDate = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
     setDateFrom(localDate(new Date(now.getFullYear(), now.getMonth(), 1)));
@@ -869,7 +904,7 @@ export default function AccountingPage() {
           >
             <Filter className="h-4 w-4 text-primary" />
             <span>{lang === "ar" ? "البحث" : "Search"}</span>
-            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, dateFrom, dateTo].filter(Boolean).length}</span>}
+            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo].filter(Boolean).length}</span>}
           </button>
 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2"><div className="relative min-w-[220px] flex-1 sm:min-w-[280px]">
               <Search className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
@@ -920,7 +955,7 @@ export default function AccountingPage() {
               transition={{ duration: 0.2 }}
               className="overflow-hidden border-t border-border/60"
             >
-              <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                 {/* العملاء */}
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-muted-foreground flex items-center gap-1">
@@ -965,10 +1000,10 @@ export default function AccountingPage() {
                   </div>
                 </div>
 
-                {/* Location الموقع */}
+                {/* Location  المندوب/الموقع */}
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-muted-foreground flex items-center gap-1">
-                    <MapPin className="w-3 h-3" /> {t("unloadLocation")}
+                    <MapPin className="w-3 h-3" /> {t("Notes")}
                   </label>
                   <div className="relative">
                     <select
@@ -984,6 +1019,25 @@ export default function AccountingPage() {
                       ))}
                     </select>
                     <ChevronDown className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="accounting-invoice-status" className="text-xs font-medium text-muted-foreground flex items-center gap-1">
+                    {lang === "ar" ? "حالة الفاتورة" : "Invoice status"}
+                  </label>
+                  <div className="relative">
+                    <select
+                      id="accounting-invoice-status"
+                      value={statusFilter}
+                      onChange={(e) => setStatusFilter(e.target.value)}
+                      className={selCls.replace("rounded-xl", "rounded-full pe-8")}
+                    >
+                      <option value="">{lang === "ar" ? "جميع الحالات" : "All statuses"}</option>
+                      {invoiceStatuses.map(({ value }) => (
+                        <option key={value} value={value}>{t(value)}</option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
                   </div>
                 </div>
               </div>
@@ -1101,7 +1155,7 @@ export default function AccountingPage() {
                     {columnHandle(7)}
                   </th>
                   <th className="px-2 py-2.5 text-right font-semibold text-teal-500 whitespace-nowrap">
-                    {t("unloadLocation")}
+                    {t("Notes")}
                     {columnHandle(8)}
                   </th>
                   {/* ─ labor group ─ */}
@@ -1138,7 +1192,7 @@ export default function AccountingPage() {
                     {columnHandle(14)}
                   </th>
                   <th className="px-2 py-2.5 text-center text-muted-foreground whitespace-nowrap">
-                    {lang === "ar" ? "المبالغ" : "Amounts"}
+                    {<Eye className="h-4 w-4" />}
                     {columnHandle(15)}
                   </th>
                 </tr>
@@ -1190,23 +1244,26 @@ export default function AccountingPage() {
                   const isHighlighted =
                     linkedInvoice && row.invoiceNumber === linkedInvoice;
 
+                  const invoiceStatus = invoiceStatuses.find(({ value }) => value === row.status);
+                  const rowColor = idx % 2 === 0 ? "hover:bg-muted/20" : "bg-muted/10 hover:bg-muted/25";
+
                   return (
                     <tr
                       key={row.id}
                       ref={isHighlighted ? highlightRef : undefined}
-                      className={`border-b border-border/40 transition-colors group ${
-                        isHighlighted
-                          ? "bg-primary/10 ring-2 ring-inset ring-primary/40"
-                          : idx % 2 === 0
-                            ? "hover:bg-muted/20"
-                            : "bg-muted/10 hover:bg-muted/25"
-                      } ${dirty ? "ring-1 ring-inset ring-amber-400/50" : ""}`}
+                      className={`border-b border-border/40 transition-colors group ${rowColor} ${
+                        isHighlighted ? "ring-2 ring-inset ring-primary/40"
+                          : dirty ? "ring-1 ring-inset ring-amber-400/50" : ""
+                      }`}
                     >
                       <RowNumberCell value={idx + 1} />
                       {/* invoiceNumber رقم الفاتورة – sticky */}
                       <td className="px-3 py-1.5 whitespace-nowrap">
                         <Link href={`/invoices/${row.id}/edit`}>
-                          <span className="font-mono text-primary font-semibold hover:underline cursor-pointer text-xs">
+                          <span
+                            title={invoiceStatus ? t(invoiceStatus.value) : undefined}
+                            className={`inline-block max-w-full truncate rounded-full px-1.5 py-0.5 align-middle font-mono font-semibold hover:underline cursor-pointer text-xs ${invoiceStatus?.badgeClass ?? "text-primary"}`}
+                          >
                             {referenceColumn === "invoiceNumber" ? row.invoiceNumber : (String(invoiceSearchFields.get(row.id)?.shipmentRef ?? "").trim() || "—")}
                           </span>
                         </Link>
@@ -1283,10 +1340,10 @@ export default function AccountingPage() {
                       </td>
                       <td className="px-1.5 py-1.5">
                         <TxtInput
-                          value={e.unloadLocation}
+                          value={e.Notes}
                           suggestions={locations}
                           onChange={(v) =>
-                            setField(row, "unloadLocation", v)
+                            setField(row, "Notes", v)
                           }
                           placeholder={t("Location")}
                         />
@@ -1335,7 +1392,7 @@ export default function AccountingPage() {
 
                       {/* income الدخل */}
                       <td
-                        className={`px-3 py-1.5 whitespace-nowrap font-bold bg-green-50/30 dark:bg-green-900/10 border-r border-border/40 ${income >= 0 ? "text-green-600" : "text-red-500"}`}
+                        className={`px-3 py-1.5 whitespace-nowrap font-bold border-r border-border/40 ${income >= 0 ? "text-green-600" : "text-red-500"}`}
                       >
                         {rowAmountsVisible ? formatCurrency(income, currencySymbol, lang) : "••••••"}
                       </td>

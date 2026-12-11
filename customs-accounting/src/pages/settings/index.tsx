@@ -270,7 +270,7 @@ function SettingsPrintPreviews({
               {[
                 ["Customer / العميل", isAR ? "عميل تجريبي" : "Sample Client", "Inv. Date", today],
                 ["Sales Man / المندوب", isAR ? "المحاسب" : "Accountant", "B.L / M AWB", "BL-2026-001"],
-                ["منفذ الدخول / Port", isAR ? "ميناء حمد" : "Hamad Port", "Weight / الوزن", "1,250 Kg"],
+                ["Port / منفذالدخول", isAR ? "ميناء حمد" : "Hamad Port", "Weight / الوزن", "1,250 Kg"],
               ].map((row) => (
                 <div key={row.join("-")} className="grid grid-cols-2 border-b border-dashed border-gray-200 last:border-b-0">
                   <div className="px-5 py-1.5 border-r border-dashed border-gray-200">
@@ -290,9 +290,9 @@ function SettingsPrintPreviews({
                   <tr className="border-y-2 border-gray-700">
                     <th className="text-right py-2 px-2 font-bold text-gray-700 w-10">#</th>
                     <th className="text-right py-2 px-3 font-bold text-gray-700">Description / الوصف</th>
-                    <th className="text-center py-2 px-2 font-bold text-gray-700 w-16">الكمية</th>
-                    <th className="text-center py-2 px-2 font-bold text-gray-700 w-24">سعر الوحدة</th>
-                    <th className="text-left py-2 px-3 font-bold text-gray-700 w-32">Total Amount</th>
+                    <th className="text-center py-2 px-2 font-bold text-gray-700 w-16">Quantity / الكمية</th>
+                    <th className="text-center py-2 px-2 font-bold text-gray-700 w-24">Unit Price / سعر الوحدة</th>
+                    <th className="text-left py-2 px-3 font-bold text-gray-700 w-32">Total Amount / المبلغ الإجمالي</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1453,6 +1453,23 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       setActiveTab(visibleTabs[0].id);
     }
   }, [activeTab, visibleTabIds]);
+
+  useEffect(() => {
+    function openHealthSettings() {
+      const target = sessionStorage.getItem("ledger-health-settings-tab");
+      if (!target || !visibleTabIds) return;
+      sessionStorage.removeItem("ledger-health-settings-tab");
+      if ((target === "branding" || target === "backup") && visibleTabIds.split("|").includes(target)) {
+        setActiveTab(target);
+        if (target === "branding") requestAnimationFrame(() => {
+          document.getElementById("ledger-health-stamp-settings")?.scrollIntoView({ block: "center" });
+        });
+      }
+    }
+    openHealthSettings();
+    window.addEventListener("ledger-health-settings", openHealthSettings);
+    return () => window.removeEventListener("ledger-health-settings", openHealthSettings);
+  }, [visibleTabIds]);
 
   if (visibleTabs.length === 0) {
     return (
@@ -2839,7 +2856,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
                 <div className="flex flex-col items-center justify-center gap-2.5 p-3 border-2 border-dashed border-border rounded-xl bg-muted/20 hover:bg-muted/30 transition-colors min-h-[112px]">
                   <img src={currentStampSrc} alt="stamp" className="h-16 w-auto object-contain" onError={(e) => { e.currentTarget.style.display = "none"; }} />
                   <div className="flex gap-2 flex-wrap justify-center">
-                    <button type="button" onClick={() => stampRef.current?.click()} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition">
+                    <button id="ledger-health-stamp-settings" type="button" onClick={() => stampRef.current?.click()} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition">
                       <Upload className="w-3.5 h-3.5" /> {isAR ? "رفع ختم" : "Upload"}
                     </button>
                     {stampPreview && (

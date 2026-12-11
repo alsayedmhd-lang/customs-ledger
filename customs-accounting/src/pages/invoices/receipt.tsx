@@ -1,3 +1,4 @@
+import { reportLedgerHealth } from "@/lib/ledger-health";
 import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
 import { usePrintStampSize } from "@/lib/use-print-stamp-size";
 import { getPrintBrandingAccess } from "@/lib/print-branding-access";
@@ -454,7 +455,7 @@ const impExpValue =
               if (printRestriction || loadingAdvancePayments) return;
               const fileName = `${invoice.invoiceNumber || "invoice"} - ${invoice.clientName || "client"}`.replace(/[\/\\:*?"<>|]/g, "-");
               void navigator.clipboard?.writeText(fileName).catch(() => {});
-              printFromPreview();
+              printFromPreview(isAR);
             }} options={isClient ? [...(((paymentRows.length > 0 || hasInvoiceAdvance)) ? [{ id: "advanceAndRemaining", label: isAR ? "إظهار الدفعة والمتبقي" : "Show payment and balance due", checked: showPaymentDetails, onChange: (checked: boolean) => setShowPaymentDetails(checked) } as const] : [])] : [
           ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
           ...(brandingAccess.watermark && company.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
@@ -559,7 +560,7 @@ const impExpValue =
         {/* ══ INVOICE META ════════════════════════════════════════════════ */}
         <div className="hidden" dir="ltr">
           <div className="flex flex-col justify-center px-6 py-2.5" style={{ width: "40%", borderRight: "1px solid #d1d5db" }}>
-            <div className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1">Invoice No</div>
+            <div className="text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1">Invoice No/رقم الفاتورة</div>
             <div className="font-mono font-black text-blue-800 text-xl leading-none">{invNum}</div>
             <div className="mt-1.5">
               <Barcode value={invNum} format="CODE128" width={1.2} height={28} fontSize={0} margin={0} displayValue={false} />
@@ -591,14 +592,14 @@ const impExpValue =
           {([
             [
               { label: "Customer / العميل", value: invoice.clientName, mono: false },
-              { label: "Inv. Date", value: invoice.issueDate, mono: true },
+              { label: "Inv. Date / تاريخ الفاتورة", value: invoice.issueDate, mono: true },
             ],
             [
               { label: "Sales Man / المندوب", value: salesManName, mono: false },
-              { label: "B.L / M AWB", value: invoice.billOfLading ?? "—", mono: true },
+              { label: "B.L / M AWB / رقم البوليصة", value: invoice.billOfLading ?? "—", mono: true },
             ],
             [
-              { label: "منفذ الدخول / Port", value: invoice.portOfEntry ?? "—", mono: false },
+              { label: "Port / منفذالدخول", value: invoice.portOfEntry ?? "—", mono: false },
               {
                 label: "Wight / الوزن",
                 value: invoice.shipmentWeight != null ? `${invoice.shipmentWeight} Kg` : "—",
@@ -632,7 +633,7 @@ const impExpValue =
           <div className="grid grid-cols-2">
             <div className="px-5 py-1.5 border-r border-dashed border-gray-200">
               <div className="text-[9px] font-bold text-gray-400 uppercase tracking-wider mb-0 leading-tight">
-                IMP / EXP
+                IMP / EXP - المستورد / المصدر
               </div>
               <div className="text-[13px] leading-tight font-bold text-gray-900">
                 {impExpValue}
@@ -670,10 +671,10 @@ const impExpValue =
             <thead>
               <tr className="border-y border-slate-700">
                 <th className="text-right py-1 px-2 font-bold text-gray-700 w-10">#</th>
-                <th className="text-right py-1 px-2 font-bold text-gray-700">Description / الوصف</th>
-                <th className="text-center py-1 px-2 font-bold text-gray-700 w-16">الكمية</th>
-                <th className="text-center py-1 px-2 font-bold text-gray-700 w-24">سعر الوحدة</th>
-                <th className="text-left py-1 px-2 font-bold text-gray-700 w-32">Total Amount</th>
+                <th className="text-right py-1 px-2 font-bold text-gray-700">الوصف Description</th>
+                <th className="text-center py-1 px-2 font-bold text-gray-700 w-16">الكمية  Quantity</th>
+                <th className="text-center py-1 px-2 font-bold text-gray-700 w-24">سعر الوحدة  Unit Price</th>
+                <th className="text-left py-1 px-2 font-bold text-gray-700 w-32">المبلغ الإجمالي  Total Amount</th>
               </tr>
             </thead>
             <tbody>
@@ -804,14 +805,12 @@ const impExpValue =
         <div className="invoice-signature-grid relative grid grid-cols-[1fr_0.8fr_1fr] items-end gap-8 px-12 pb-3 pt-6" style={{ zIndex: 30, direction: "ltr" }}>
           <div className="order-3 relative z-10 text-center">
             <div className="invoice-signature-space h-24 border-b-2 border-gray-400" />
-            <p className="text-xs text-gray-500 mt-1 font-bold">توقيع المستلم</p>
-            <p className="text-xs text-gray-400">Received By</p>
+            <p className="text-xs text-gray-500 mt-1 font-bold">Received By / المستلم </p>
           </div>
 
           <div className="order-1 relative z-10 text-center">
             <div className="invoice-signature-space h-24 border-b-2 border-gray-400" />
-            <p className="text-xs text-gray-500 mt-1 font-bold">توقيع المحاسب</p>
-            <p className="text-xs text-gray-400">Accountant</p>
+            <p className="text-xs text-gray-500 mt-1 font-bold">Accountant / المحاسب</p>
           </div>
 
           {!isClient && showReceiverSignature && receiverSignature && (
@@ -843,7 +842,7 @@ const impExpValue =
             {company.showStampOnInvoices && showStamp && (
               <img
                 {...stamp.props}
-                src={stampSrc}
+                src={stampSrc} data-ledger-print-asset="stamp" onError={() => reportLedgerHealth("print-stamp", "print")}
                 alt="الختم الرسمي"
                 className="absolute object-contain select-none"
                 style={{

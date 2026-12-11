@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, Menu, shell, clipboard } = require("electron");
+app.commandLine.appendSwitch('force-device-scale-factor', '1');
 // Acquire the lock before update handling, IPC registration or backend startup.
 const ledgerHasInstanceLock = app.requestSingleInstanceLock();
 if (!ledgerHasInstanceLock) {
@@ -478,6 +479,7 @@ function createLedgerBackendSupervisor({ launch, probe, log, setTimer = setTimeo
   function launchOne() {
     if (stopping || child) return;
     startedAt = clock();
+    lastHealth = null;
     try {
       const proc = launch();
       child = proc;
@@ -521,6 +523,7 @@ function createLedgerBackendSupervisor({ launch, probe, log, setTimer = setTimeo
   return {
     start() { launchOne(); void check('startup'); },
     check,
+    status: () => checking ? "checking" : !child ? "recovering" : lastHealth ? "healthy" : "unreachable",
     stop() {
       stopping = true;
       if (timer) clearTimer(timer);
@@ -1142,20 +1145,25 @@ function createWindow() {
 
   startLedgerBackendRecovery({ apiPath, serverFile, appDataDbPath });
 
-  mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 900,
-    autoHideMenuBar: true,
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      preload: path.join(
-  app.isPackaged ? process.resourcesPath : __dirname,
-  "preload.js"
-),
-    },
-  });
+    mainWindow = new BrowserWindow({
+      width: 1400,
+      height: 900,
+      minWidth: 800,   // تمنع تشوه العناصر والخطوط عند تصغير النافذة جداً
+      minHeight: 600,  // تمنع تشوه العناصر والخطوط عند تصغير النافذة جداً
+      autoHideMenuBar: true,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        zoomFactor: 1.0, // 👈 تثبيت نسبة الخط والعرض على 100% ويمنع ارتداد الويندوز
+        preload: path.join(
+          app.isPackaged ? process.resourcesPath : __dirname,
+          "preload.js"
+        ),
+      },
+    });
 
+
+  mainWindow.on("minimize", () => mainWindow.webContents.send("ledger-health:window-minimized"));
   mainWindow.on('restore', () => void ledgerBackendSupervisor.check('restore'));
   mainWindow.on('focus', () => void ledgerBackendSupervisor.check('focus'));
   mainWindow.on('closed', () => ledgerBackendSupervisor.stop());
@@ -2062,6 +2070,51 @@ async function tryTrustedPeerAttachment(payload, root) {
 }
 
 ipcMain.handle("app:get-version", () => app.getVersion());
+function healthReportWindow(event, report) {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (!window || window.isDestroyed() ||
+      (window !== mainWindow && !printPreviewWindows.has(window)) ||
+      event.senderFrame !== event.sender.mainFrame ||
+      typeof report !== "string" || !report.startsWith("Ledger Desktop ") ||
+      Buffer.byteLength(report, "utf8") > 16 * 1024) return null;
+  return window;
+}
+
+ipcMain.handle("ledger-health:copy-report", (event, report) => {
+  if (!healthReportWindow(event, report)) return false;
+  clipboard.writeText(report);
+  return true;
+});
+
+ipcMain.handle("ledger-health:save-report", async (event, report) => {
+  const window = healthReportWindow(event, report);
+  if (!window) return "failed";
+  try {
+    const date = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    const selection = await dialog.showSaveDialog(window, {
+      defaultPath: path.join(app.getPath("desktop"), `Ledger-Diagnostic-${date}.txt`),
+      filters: [{ name: "Text file", extensions: ["txt"] }],
+    });
+    if (selection.canceled || !selection.filePath) return "canceled";
+    const file = selection.filePath;
+    if (path.extname(file).toLowerCase() !== ".txt") return "failed";
+    await fs.promises.writeFile(file, "\uFEFF" + report.replace(/\r?\n/g, "\r\n"), "utf8");
+    try {
+      return (await shell.openPath(file)) === "" ? "opened" : "saved";
+    } catch {
+      return "saved";
+    }
+  } catch {
+    return "failed";
+  }
+});
+
+ipcMain.handle("ledger-health:check", async (event) => {
+  if (!ledgerBackendSupervisor || !mainWindow || mainWindow.isDestroyed() ||
+      event.sender !== mainWindow.webContents) return "unavailable";
+  await ledgerBackendSupervisor.check("health-assistant");
+  return ledgerBackendSupervisor.status();
+});
 
 console.log("Electron app.getVersion():", app.getVersion());
 
@@ -2158,10 +2211,52 @@ ipcMain.handle("backup:create-manifest", async () => {
   }
 });
 
+let lastHealthBackupFailed = false;
+
+ipcMain.handle("ledger-health:backup-status", async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== event.sender.mainFrame) return null;
+  let lastSuccessfulAt = null;
+  let folderUnavailable = false;
+  let lowSpace = false;
+  try {
+    const report = analyzeBackupReadiness();
+    folderUnavailable = !report.backupsRootWritable;
+    if (report.backupsRootExists) {
+      const space = await fs.promises.statfs(report.backupsRoot);
+      lowSpace = space.bavail * space.bsize < report.databaseSizeBytes;
+      const candidates = await fs.promises.readdir(report.backupsRoot, { withFileTypes: true });
+      const directories = candidates.filter(entry => entry.isDirectory() && /^backup-\d{4}-/.test(entry.name))
+        .sort((a, b) => b.name.localeCompare(a.name));
+      for (const entry of directories) {
+        const folder = path.join(report.backupsRoot, entry.name);
+        try {
+          const metadata = await fs.promises.stat(path.join(folder, "manifest.json"));
+          if (!metadata.isFile() || metadata.size > 65536) continue;
+          const manifest = JSON.parse(await fs.promises.readFile(path.join(folder, "manifest.json"), "utf8"));
+          const database = await fs.promises.stat(path.join(folder, "local.db"));
+          if (manifest.backup?.type === "database-only" && manifest.database?.backupFile === "local.db" &&
+              database.isFile() && database.size > 0 && database.size === manifest.database.backupSizeBytes &&
+              typeof manifest.createdAt === "string" && Number.isFinite(Date.parse(manifest.createdAt))) {
+            lastSuccessfulAt = manifest.createdAt;
+            break;
+          }
+        } catch {}
+      }
+    }
+  } catch {
+    folderUnavailable = true;
+  }
+  return { lastSuccessfulAt, folderUnavailable, lowSpace, lastAttemptFailed: lastHealthBackupFailed };
+});
+
 ipcMain.handle("backup:create-directory", async () => {
   try {
-    return await createBackupDirectory();
+    const result = await createBackupDirectory();
+    lastHealthBackupFailed = false;
+    return result;
   } catch (error) {
+    lastHealthBackupFailed = true;
     return {
       ok: false,
       error: error?.message || String(error),
@@ -3021,6 +3116,7 @@ ipcMain.handle("print-preview:open-external-window", async (_event, url) => {
 
     console.log("[PRINT PREVIEW] Window created:", printWindowWebContentsId);
 
+    printWindow.on("minimize", () => printWindow.webContents.send("ledger-health:window-minimized"));
     printPreviewWindows.add(printWindow);
     printPreviewWebContentsIds.add(printWindowWebContentsId);
     keepPrintPreviewOpenUntilFinished(printWindow);
@@ -3063,6 +3159,7 @@ ipcMain.handle("print-preview:open-external-window", async (_event, url) => {
     return { success: true };
   } catch (error) {
     console.error("[PRINT PREVIEW WINDOW] Failed to open:", error);
+    if (!_event.sender.isDestroyed()) _event.sender.send("ledger-health:print-failed");
     return {
       success: false,
       error: error?.message || "Failed to open print preview window",

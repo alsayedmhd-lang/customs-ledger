@@ -1,3 +1,4 @@
+import { reportLedgerHealth } from "@/lib/ledger-health";
 import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import {
@@ -69,10 +70,27 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 
+type ClosingReceipt = {
+  id: number;
+  number: string;
+  cents: number;
+  status: "draft" | "issued";
+  method: string;
+  notes: string | null;
+};
+
+type ClosingPayment = {
+  paymentMethod: "cash" | "transfer" | "check";
+  notes: string;
+  remainingCents: number;
+  receiptId: number | null;
+  expectedReceiptCents: number | null;
+};
+
 const itemSchema = z.object({
-  description: z.string().min(1, "الوصف مطلوب"),
+  description: z.string().trim().min(1, "وصف البند فارغ"),
   quantity: z.coerce.number().min(0.01),
-  unitPrice: z.coerce.number().min(0),
+  unitPrice: z.coerce.number().min(0.01, "مبلغ البند يجب أن يكون أكبر من صفر"),
 });
 
 const formSchema = z.object({
@@ -837,8 +855,29 @@ export default function InvoiceForm() {
     showToast({ ...options, duration: options.duration === Infinity ? Infinity : 10000 });
   const isDesktop = Boolean(window.electronAPI?.openExternalPrintWindow);
   const canIssueForPrint = user?.role !== "client" && can("canEditInvoices");
+  const [closingInvoice, setClosingInvoice] = useState<InvoiceFormValues | null>(null);
+  const [closingReceiptId, setClosingReceiptId] = useState<number | null>(null);
+  const [closingMethod, setClosingMethod] = useState<ClosingPayment["paymentMethod"]>("cash");
+  const [closingNotes, setClosingNotes] = useState("");
+  const [closingError, setClosingError] = useState("");
+  const [checkingClosingReferences, setCheckingClosingReferences] = useState(false);
+  const closingInvoiceId = isEdit ? invoiceId : savedAttachmentContextRef.current?.invoiceId;
+  const closingQuery = useQuery({
+    queryKey: ["invoice-closing-payment", closingInvoiceId],
+    enabled: closingInvoice !== null && Boolean(closingInvoiceId),
+    staleTime: 0,
+    queryFn: async ({ signal }) => {
+      const token = sessionStorage.getItem("auth_token");
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL ?? ""}/api/invoices/${closingInvoiceId}/closing-payment`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal,
+      });
+      if (!response.ok) throw new Error("Could not load receipts");
+      return response.json() as Promise<{ receiptCents: number; receipts: ClosingReceipt[] }>;
+    },
+  });
   const [invoiceConfirmation, setInvoiceConfirmation] = useState<
-    { action: "print" } | { action: "print-declined" } | { action: "issue-on-save" | "reopen-paid" | "cancel-with-receipts"; values: InvoiceFormValues } | null
+    { action: "print" } | { action: "print-declined" } | { action: "issue-on-save" | "pay-on-save" | "reopen-paid" | "cancel-with-receipts"; values: InvoiceFormValues } | null
   >(null);
   useEffect(() => {
     if (invoiceConfirmation?.action !== "print-declined") return;
@@ -859,9 +898,11 @@ export default function InvoiceForm() {
         `#/invoices/${savedInvoiceId}/receipt`
       );
       Promise.resolve(result).catch((error) => {
+        reportLedgerHealth("print-preview", "print");
         console.error("Unable to open saved invoice preview:", error);
       });
     } catch (error) {
+      reportLedgerHealth("print-preview", "print");
       console.error("Unable to open saved invoice preview:", error);
     }
   };
@@ -919,6 +960,7 @@ export default function InvoiceForm() {
   const createMut = useCreateInvoice({
     mutation: {
       onSuccess: async (data) => {
+        setClosingInvoice(null);
         if (handleAdvanceResponse(data)) return;
         rememberSuggestion(
           IMPORTER_EXPORTER_SUGGESTIONS_KEY,
@@ -959,6 +1001,11 @@ export default function InvoiceForm() {
         }
       },
       onError: (err: any) => {
+        if (closingInvoice) {
+          setClosingError((isAR ? err?.data?.error : err?.data?.errorEn ?? err?.data?.error) ??
+            (isAR ? "تعذّر تسجيل السداد." : "Could not record payment."));
+          return;
+        }
         if (handleAdvanceError(err)) return;
         const msg =
           err?.data?.error ||
@@ -982,6 +1029,7 @@ export default function InvoiceForm() {
           queryClient.invalidateQueries({ queryKey: ["invoice-payment-history", savedInvoiceId] }),
           queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() }),
         ]);
+        setClosingInvoice(null);
         if (handleAdvanceResponse(data)) return;
         if ((variables.data as { receiptReductions?: unknown }).receiptReductions) {
           setPaymentEdit(undefined);
@@ -1038,6 +1086,11 @@ export default function InvoiceForm() {
         if (complete) previewAfterSave(data);
       },
       onError: (err: any) => {
+        if (closingInvoice) {
+          setClosingError((isAR ? err?.data?.error : err?.data?.errorEn ?? err?.data?.error) ??
+            (isAR ? "تعذّر تسجيل السداد." : "Could not record payment."));
+          return;
+        }
         if (handleAdvanceError(err)) return;
         const conflict = err?.data;
         if (conflict?.code === "INVOICE_TOTAL_BELOW_RECEIPTS") {
@@ -1261,7 +1314,7 @@ export default function InvoiceForm() {
       status: "draft",
       importerExporterName: data.importerExporterName ?? "",
       taxRate: data.taxRate,
-      advancePayment: data.advancePayment ?? 0,
+      advancePayment: 0,
       shipmentRef: String(data.shipmentRef ?? ""),
       billOfLading: String(data.billOfLading ?? ""),
       packageCount: data.packageCount ?? undefined,
@@ -1451,7 +1504,9 @@ export default function InvoiceForm() {
     });
   };
 
-  const onSubmit = async (data: InvoiceFormValues, receiptCorrection?: ReceiptCorrection, advanceAllocation?: AdvanceAllocation) => {
+  const checkingReferencesBeforeSave = useRef(false);
+
+  const onSubmit = async (data: InvoiceFormValues, receiptCorrection?: ReceiptCorrection, advanceAllocation?: AdvanceAllocation, closingPayment?: ClosingPayment) => {
     if (createMut.isPending || updateMut.isPending || allocationBusy || attachmentBusy || attachmentsLoading || uploadLockRef.current) return;
     if (saveIntent.current.status) data = { ...data, status: saveIntent.current.status };
     if (String(data.shipmentRef ?? "").trim() && !isValidDeclarationNumber(data.shipmentRef)) {
@@ -1459,9 +1514,47 @@ export default function InvoiceForm() {
       setFocus("shipmentRef");
       return;
     }
+    const shipmentRef = getDeclarationBaseNumber(String(data.shipmentRef ?? "").replace(/^\s*\(\d+\)\s*/, ""));
+    const bill = String(data.billOfLading ?? "").trim().toUpperCase();
+    const referencesChanged = !isEdit || isCopyMode ||
+      data.shipmentRef !== (existingInvoice?.shipmentRef ?? "") ||
+      data.billOfLading !== (existingInvoice?.billOfLading ?? "");
+    if (isDesktop && referencesChanged && !advanceAllocation && !receiptCorrection && data.status !== "cancelled" &&
+        (shipmentRef.length === 14 || bill)) {
+      if (checkingReferencesBeforeSave.current) return;
+      checkingReferencesBeforeSave.current = true;
+      if (closingPayment) setCheckingClosingReferences(true);
+      const before = JSON.stringify(getValues());
+      try {
+        const params = new URLSearchParams();
+        if (shipmentRef.length === 14) params.set("shipmentRef", shipmentRef);
+        if (bill) params.set("billOfLading", bill);
+        if (isEdit && !isCopyMode) params.set("excludeInvoiceId", String(invoiceId));
+        const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices/duplicate-check?${params}`, {
+          headers: { Authorization: `Bearer ${sessionStorage.getItem("auth_token")}` },
+          cache: "no-store", signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) throw new Error("Reference check failed");
+        const matches: DuplicateInvoiceResult = await response.json();
+        const match = [...matches.shipmentMatches, ...matches.billMatches][0];
+        if (JSON.stringify(getValues()) !== before) return;
+        if (match) {
+          reportLedgerHealth("invoice-possible-match", "invoice", match.id);
+          if (!window.confirm(isAR
+            ? `هناك رقم بيان أو بوليصة مطابق في الفاتورة ${match.invoiceNumber}. هل تريد حفظ الفاتورة الحالية؟`
+            : `Invoice ${match.invoiceNumber} has a matching declaration or bill of lading. Save the current invoice?`)) return;
+        }
+      } catch {
+        if (JSON.stringify(getValues()) !== before) return;
+        toast({ title: isAR ? "تعذّر فحص تكرار رقم البيان أو البوليصة" : "Could not check for duplicate references" });
+      } finally {
+        checkingReferencesBeforeSave.current = false;
+        if (closingPayment) setCheckingClosingReferences(false);
+      }
+    }
     const gross = data.items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
     const grossWithTax = Number((gross + gross * (Number(data.taxRate ?? 0) / 100)).toFixed(2));
-    if (!advanceAllocation && Number(data.advancePayment.toFixed(2)) > grossWithTax) {
+    if (!advanceAllocation && Number((data.advancePayment ?? 0).toFixed(2)) > grossWithTax) {
       if (data.status === "draft" || data.status === "cancelled") {
         toast({ title: isAR ? "اختر حالة صادرة لحفظ الدفعة الزائدة" : "Select Issued to save the excess advance", variant: "destructive" });
         return;
@@ -1500,6 +1593,7 @@ export default function InvoiceForm() {
           data: {
             ...data,
             ...(advanceAllocation ? { advanceAllocation } : {}),
+            ...(closingPayment ? { closingPayment } : {}),
             ...(releasedCents > 0 ? { receiptReductions: appliedReceipts
               .filter((receipt) => (reductions[receipt.id] ?? receipt.amount) < receipt.amount)
               .map((receipt) => ({ id: receipt.id, before: receipt.amount, after: reductions[receipt.id] })) } : {}),
@@ -1512,13 +1606,90 @@ export default function InvoiceForm() {
           data: {
             ...data,
             ...(advanceAllocation ? { advanceAllocation } : {}),
+            ...(closingPayment ? { closingPayment } : {}),
             createdBy: Number(data.createdBy),
           } as any,
         });
       }
   };
 
+  const closingSubtotal = closingInvoice?.items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0) ?? 0;
+  const closingTotal = Number((closingSubtotal + closingSubtotal * (Number(closingInvoice?.taxRate ?? 0) / 100)).toFixed(2));
+  const closingRemaining = Math.round(closingTotal * 100) -
+    Math.round(Number((closingInvoice?.advancePayment ?? 0).toFixed(2)) * 100) -
+    (closingInvoiceId ? closingQuery.data?.receiptCents ?? 0 : 0);
+  const closingReceipts = closingInvoiceId ? closingQuery.data?.receipts ?? [] : [];
+  const closingReceipt = closingReceipts.find(receipt => receipt.id === closingReceiptId);
+  const closingBusy = createMut.isPending || updateMut.isPending || checkingClosingReferences;
+  const closingMoney = (cents: number) => formatCurrency(cents / 100, currencySymbol, lang);
+
+  function requestClosingPayment(values: InvoiceFormValues) {
+    if (closingBusy || checkingReferencesBeforeSave.current || allocationBusy || attachmentBusy || attachmentsLoading) return;
+    if (releasedCents > 0) {
+      toast({ title: isAR ? "احفظ تعديلات توزيع الدفعات قبل تسجيل السداد." : "Save payment allocation changes before closing the invoice.", variant: "destructive" });
+      return;
+    }
+    const gross = values.items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+    if (Number((values.advancePayment ?? 0).toFixed(2)) > Number((gross + gross * ((values.taxRate ?? 0) / 100)).toFixed(2))) {
+      saveIntent.current = { status: "paid", preview: "paid" };
+      void onSubmit({ ...values, status: "paid" });
+      return;
+    }
+    setClosingError("");
+    setClosingReceiptId(null);
+    setClosingMethod("cash");
+    setClosingNotes("");
+    setClosingInvoice(values);
+  }
+
+  function confirmClosingPayment() {
+    if (!closingInvoice || closingBusy || closingRemaining < 0 ||
+        (closingInvoiceId && (!closingQuery.isSuccess || closingQuery.isFetching)) ||
+        (closingRemaining > 0 && !can("canEditReceipts")) ||
+        (closingReceiptId !== null && !closingReceipt)) return;
+    setClosingError("");
+    saveIntent.current = { status: "paid", preview: "paid" };
+    void onSubmit({ ...closingInvoice, status: "paid" }, undefined, undefined, {
+      paymentMethod: closingMethod,
+      notes: closingNotes,
+      remainingCents: closingRemaining,
+      receiptId: closingReceipt?.id ?? null,
+      expectedReceiptCents: closingReceipt?.cents ?? null,
+    });
+  }
+
+  const handleInvoiceValidationError = () => {
+    const items = getValues("items") ?? [];
+    const emptyItems = items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => !String(item?.description ?? "").trim())
+      .map(({ index }) => index + 1);
+    const zeroAmountItems = items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => Number(item?.unitPrice ?? 0) === 0)
+      .map(({ index }) => index + 1);
+
+    if (emptyItems.length === 0 && zeroAmountItems.length === 0) return;
+
+    const messages = [
+      ...(emptyItems.length ? [isAR
+        ? `وصف البند فارغ في البند رقم: ${emptyItems.join("، ")}.`
+        : `Description is empty in item(s): ${emptyItems.join(", ")}.`] : []),
+      ...(zeroAmountItems.length ? [isAR
+        ? `مبلغ البند يساوي صفرًا في البند رقم: ${zeroAmountItems.join("، ")}. راجع المبلغ قبل الحفظ.`
+        : `The amount is zero in item(s): ${zeroAmountItems.join(", ")}. Review the amount before saving.`] : []),
+    ];
+
+    toast({
+      title: isAR ? "لا يمكن حفظ الفاتورة" : "Invoice cannot be saved",
+      description: messages.join(" "),
+      variant: "destructive",
+      duration: 10000,
+    });
+  };
+
   const requestSave = (values: InvoiceFormValues) => {
+    if (checkingReferencesBeforeSave.current) return;
     if (isEdit && existingInvoice && existingInvoice.status !== "cancelled" && values.status === "cancelled") {
       setInvoiceConfirmation({ action: "cancel-with-receipts", values });
       return;
@@ -1534,6 +1705,14 @@ export default function InvoiceForm() {
     }
     const previousStatus = isCopyMode ? undefined : existingInvoice?.status;
     const transition = values.status !== previousStatus;
+    if (isDesktop && canIssueForPrint && transition && values.status === "paid") {
+      requestClosingPayment(values);
+      return;
+    }
+    if (isDesktop && canIssueForPrint && previousStatus === "issued" && values.status === "issued") {
+      setInvoiceConfirmation({ action: "pay-on-save", values });
+      return;
+    }
     saveIntent.current = {
       preview: transition && (values.status === "issued" || values.status === "paid")
         ? values.status : "none",
@@ -1551,12 +1730,20 @@ export default function InvoiceForm() {
       }
       setInvoiceConfirmation(null);
       saveIntent.current = { status: "issued", preview: "issued" };
-      void handleSubmit((values) => onSubmit(values))();
+      void handleSubmit((values) => onSubmit(values), handleInvoiceValidationError)();
       return;
     }
     setInvoiceConfirmation(null);
     if (confirmation.action === "reopen-paid" || confirmation.action === "cancel-with-receipts") {
       if (confirmed) {
+        saveIntent.current = { preview: "none" };
+        void onSubmit(confirmation.values);
+      }
+      return;
+    }
+    if (confirmation.action === "pay-on-save") {
+      if (confirmed) requestClosingPayment({ ...confirmation.values, status: "paid" });
+      else {
         saveIntent.current = { preview: "none" };
         void onSubmit(confirmation.values);
       }
@@ -2165,6 +2352,82 @@ export default function InvoiceForm() {
       dir={isRTL ? "rtl" : "ltr"}
       className="w-full min-w-0 space-y-4 pb-24"
     >
+      <Dialog open={closingInvoice !== null} onOpenChange={(open) => {
+        if (!open && !closingBusy) setClosingInvoice(null);
+      }}>
+        <DialogContent dir={isRTL ? "rtl" : "ltr"}>
+          <DialogHeader>
+            <DialogTitle>{isAR ? "تسجيل سداد الفاتورة" : "Record invoice payment"}</DialogTitle>
+            <DialogDescription>
+              {isAR ? "راجع المبلغ واختر طريقة تسجيل السداد." : "Review the amount and choose how to record the payment."}
+            </DialogDescription>
+          </DialogHeader>
+          {closingInvoiceId && closingQuery.isFetching ? (
+            <p role="status">{isAR ? "جارٍ تحميل السندات…" : "Loading receipts…"}</p>
+          ) : closingInvoiceId && closingQuery.isError ? (
+            <button type="button" className="underline text-primary text-start" onClick={() => void closingQuery.refetch()}>
+              {isAR ? "تعذّر تحميل السندات. أعد المحاولة." : "Could not load receipts. Try again."}
+            </button>
+          ) : (
+            <div className="space-y-4">
+              <p className="font-semibold">{isAR ? "المبلغ المتبقي" : "Remaining balance"} <bdi>{closingMoney(Math.max(0, closingRemaining))}</bdi></p>
+              {closingRemaining < 0 && <p role="alert" className="text-destructive">
+                {isAR ? "الدفعات المسجلة تتجاوز إجمالي الفاتورة. راجع المبالغ قبل السداد." : "Recorded payments exceed the invoice total. Review the amounts before closing."}
+              </p>}
+              {closingRemaining === 0 && <p>{isAR ? "الدفعات المسجلة تغطي كامل الفاتورة." : "Recorded payments cover the invoice in full."}</p>}
+              {closingRemaining > 0 && !can("canEditReceipts") && <p role="alert" className="text-destructive">
+                {isAR ? "يلزم إذن تعديل سندات القبض لتسجيل السداد." : "Receipt editing permission is required to record payment."}
+              </p>}
+              {closingRemaining > 0 && can("canEditReceipts") && <>
+                <label className="block space-y-2">
+                  <span>{isAR ? "إجراء سند القبض" : "Receipt action"}</span>
+                  <select className={inputCls} value={closingReceiptId ?? ""} onChange={(event) => {
+                    const receipt = closingReceipts.find(row => row.id === Number(event.target.value));
+                    setClosingReceiptId(receipt?.id ?? null);
+                    setClosingMethod(receipt?.method === "transfer" || receipt?.method === "check" ? receipt.method : "cash");
+                    setClosingNotes(receipt?.notes ?? "");
+                  }}>
+                    <option value="">{isAR ? "إصدار سند جديد بالمبلغ المتبقي" : "Issue a new receipt for the balance"}</option>
+                    {closingReceipts.map(receipt => (
+                      <option key={receipt.id} value={receipt.id}>
+                        {receipt.status === "draft" ? (isAR ? "تحديث المسودة وإصدارها" : "Update and issue draft") : (isAR ? "تحديث السند" : "Update receipt")}
+                        {" "}{receipt.number} ({closingMoney(receipt.cents)})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {closingReceipt && <p>{isAR ? "مبلغ السند بعد التحديث" : "Updated receipt amount"} <bdi>
+                  {closingMoney(closingRemaining + (closingReceipt.status === "issued" ? closingReceipt.cents : 0))}
+                </bdi></p>}
+                <label className="block space-y-2">
+                  <span>{isAR ? "طريقة الدفع" : "Payment method"}</span>
+                  <select className={inputCls} value={closingMethod} onChange={event => setClosingMethod(event.target.value as ClosingPayment["paymentMethod"])}>
+                    <option value="cash">{isAR ? "نقدًا" : "Cash"}</option>
+                    <option value="transfer">{isAR ? "تحويل بنكي" : "Bank transfer"}</option>
+                    <option value="check">{isAR ? "شيك" : "Cheque"}</option>
+                  </select>
+                </label>
+                <label className="block space-y-2">
+                  <span>{isAR ? "ملاحظات سند القبض" : "Receipt notes"}</span>
+                  <textarea className={inputCls} rows={3} maxLength={2000} value={closingNotes} onChange={event => setClosingNotes(event.target.value)} />
+                </label>
+              </>}
+            </div>
+          )}
+          {closingError && <p role="alert" className="text-sm text-destructive">{closingError}</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" className="rounded-lg border px-4 py-2" disabled={closingBusy} onClick={() => setClosingInvoice(null)}>
+              {isAR ? "إلغاء" : "Cancel"}
+            </button>
+            <button type="button" className="rounded-lg bg-primary px-4 py-2 text-primary-foreground disabled:opacity-50"
+              disabled={closingBusy || closingRemaining < 0 || (Boolean(closingInvoiceId) && (!closingQuery.isSuccess || closingQuery.isFetching)) ||
+                (closingRemaining > 0 && !can("canEditReceipts"))}
+              onClick={confirmClosingPayment}>
+              {closingBusy ? (isAR ? "جارٍ الحفظ…" : "Saving…") : (isAR ? "تأكيد السداد" : "Confirm payment")}
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
       <AlertDialog open={invoiceConfirmation !== null} onOpenChange={(open) => {
         if (!open) setInvoiceConfirmation(null);
       }}>
@@ -2175,6 +2438,8 @@ export default function InvoiceForm() {
                 ? (isAR ? "إلغاء الفاتورة" : "Cancel invoice")
                 : invoiceConfirmation?.action === "reopen-paid"
                 ? (isAR ? "إعادة الفاتورة إلى صادرة" : "Reopen paid invoice")
+                : invoiceConfirmation?.action === "pay-on-save"
+                ? (isAR ? "سداد الفاتورة" : "Pay invoice")
                 : (isAR ? "إصدار الفاتورة" : "Issue invoice")}
             </AlertDialogTitle>
             <AlertDialogDescription aria-live="polite">
@@ -2188,6 +2453,8 @@ export default function InvoiceForm() {
                   ? (isAR
                     ? "سيُلغى سند القبض المباشر، ويعود نصيب هذه الفاتورة من أي سند مجمّع إلى رصيد العميل. هل تريد المتابعة؟"
                     : "Direct receipts will be cancelled. This invoice’s share of shared receipts will return to the customer’s credit. Continue?")
+                  : invoiceConfirmation?.action === "pay-on-save"
+                  ? (isAR ? "هل تريد تحويل الفاتورة إلى مدفوعة؟ اختر «لا» لحفظ التعديلات بالحالة الحالية." : "Mark this invoice as paid? Choose No to save your edits with the current status.")
                   : invoiceConfirmation?.action === "issue-on-save"
                   ? (isAR ? "هل تريد إصدار الفاتورة؟ اختر «لا» لحفظها كمسودة." : "Issue this invoice? Choose No to save it as a draft.")
                   : (isAR ? "هل تريد إصدار الفاتورة؟" : "Do you want to issue the invoice?")}
@@ -2371,7 +2638,7 @@ export default function InvoiceForm() {
                   const allocation: AdvanceAllocation = advancePreview
                     ? { ...selection, phase: "commit", confirmed: advancePreview }
                     : { ...selection, phase: "preview" };
-                  void handleSubmit((data) => onSubmit(data, undefined, allocation), () => setAdvanceRequestId(null))();
+                  void handleSubmit((data) => onSubmit(data, undefined, allocation), () => { setAdvanceRequestId(null); handleInvoiceValidationError(); })();
                 }}>
                 {advancePreview
                   ? (isAR ? "حفظ الفاتورة وإصدار السند" : "Save invoice and issue receipt")
@@ -2451,7 +2718,7 @@ export default function InvoiceForm() {
                   const correction: ReceiptCorrection = editingReceipt
                     ? { ...selection, action: "edit", amount: correctedAmount }
                     : { ...selection, action: "trash" };
-                  void handleSubmit((data) => onSubmit(data, correction), () => setReceiptConflict(null))();
+                  void handleSubmit((data) => onSubmit(data, correction), () => { setReceiptConflict(null); handleInvoiceValidationError(); })();
                 }}>
                 {isAR ? "حفظ التسوية والفاتورة" : "Save correction and invoice"}
               </button>
@@ -2571,7 +2838,7 @@ export default function InvoiceForm() {
         ) : null}
         </div>
       <form
-        onSubmit={handleSubmit(requestSave)}
+        onSubmit={handleSubmit(requestSave, handleInvoiceValidationError)}
         onKeyDown={(event) => {
           if (
             event.key === "Enter" &&
@@ -2659,7 +2926,14 @@ export default function InvoiceForm() {
               <>
               <input type="hidden" {...register("status")} />
               <InvoiceClientSelect clients={Object.values(CreateInvoiceRequestStatus).map((s) => ({ id: String(s), name: STATUS_LABELS[String(s)]?.[lang] || String(s) }))} value={String(watch("status") ?? "")}
-                onChange={(value) => setValue("status", value, { shouldDirty: true, shouldValidate: true, shouldTouch: true })}
+                onChange={(value) => {
+                  if (value === "paid" && isDesktop && canIssueForPrint &&
+                      (isCopyMode || existingInvoice?.status !== "paid")) {
+                    void handleSubmit(requestClosingPayment, handleInvoiceValidationError)();
+                    return;
+                  }
+                  setValue("status", value, { shouldDirty: true, shouldValidate: true, shouldTouch: true });
+                }}
                 placeholder={isAR ? "الحالة" : "Status"} className={inputCls} dir={isRTL ? "rtl" : "ltr"}  />
               </>
             </div>

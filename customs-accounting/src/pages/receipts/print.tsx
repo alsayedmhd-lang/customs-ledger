@@ -1,3 +1,4 @@
+import { reportLedgerHealth } from "@/lib/ledger-health";
 import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
 import { usePrintStampSize } from "@/lib/use-print-stamp-size";
 import { getPrintBrandingAccess } from "@/lib/print-branding-access";
@@ -285,7 +286,7 @@ export default function ReceiptPrint() {
             const fileName = `${receipt.receiptNumber} - ${getClientName(receipt)}`.replace(/[\/\\:*?"<>|]/g, "-");
             void navigator.clipboard?.writeText(fileName).catch(() => {});
             document.title = fileName;
-            printFromPreview();
+            printFromPreview(isAR);
             setTimeout(() => {
               document.title = previousTitle;
             }, 1000);
@@ -338,7 +339,7 @@ export default function ReceiptPrint() {
             </div>
 
             <div className="flex flex-col items-center gap-0.5 relative top-1">
-              {(!brandingAccess.logo || showLogo) && <img src={logoSrc} alt={settings.nameAr} className="h-10 w-auto object-contain" />}
+              {(!brandingAccess.logo || showLogo) && <img src={logoSrc} data-ledger-print-asset="logo" onError={() => reportLedgerHealth("print-logo", "print")} alt={settings.nameAr} className="h-10 w-auto object-contain" />}
               <div className="text-center">
                 <div className="font-black text-gray-900 text-base leading-tight">سند قبض</div>
                 <div className="text-gray-400 text-[10px] font-normal">RECEIPT VOUCHER</div>
@@ -539,7 +540,7 @@ export default function ReceiptPrint() {
               >
                 <img
                   {...stamp.props}
-                  src={stampSrc}
+                  src={stampSrc} data-ledger-print-asset="stamp" onError={() => reportLedgerHealth("print-stamp", "print")}
                   alt="الختم الرسمي"
                   className="absolute w-auto object-contain select-none"
                   style={{

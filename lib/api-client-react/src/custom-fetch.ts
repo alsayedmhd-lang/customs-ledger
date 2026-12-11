@@ -279,6 +279,29 @@ async function parseSuccessBody(
   }
 }
 
+const savesInFlight = new Set<string>();
+const saveStorageKey = (path: string) => "ledger:save-request:" + path;
+
+export function hasPendingDesktopSave(path: string) {
+  return Boolean(sessionStorage.getItem(saveStorageKey(path)));
+}
+
+export async function checkDesktopSaveResult(path: string) {
+  if (!/^\/api\/(?:invoices(?:\/\d+)?|receipts(?:\/\d+(?:\/issue)?)?)$/.test(path)) return { state: "unconfirmed" } as const;
+  const key = sessionStorage.getItem(saveStorageKey(path));
+  if (!key) return { state: "unconfirmed" } as const;
+  return await customFetch<{ state: "unconfirmed" } | { state: "saved"; id: number }>(
+    "/api/desktop-save-status?" + new URLSearchParams({ operation: path.slice(4) }), {
+      headers: { "X-Ledger-Save-Key": key }, responseType: "json", cache: "no-store",
+      signal: AbortSignal.timeout(6000),
+    },
+  );
+}
+
+function healthNotice(code: string, operation: string, documentId?: number, savePath?: string) {
+  window.dispatchEvent(new CustomEvent("ledger-health", { detail: { code, operation, documentId, savePath } }));
+}
+
 export async function customFetch<T = unknown>(
   input: RequestInfo | URL,
   options: CustomFetchOptions = {},
@@ -318,12 +341,72 @@ export async function customFetch<T = unknown>(
   const finalInput = resolveApiUrl(input);
   const requestInfo = { method, url: resolveUrl(finalInput) };
 
-  const response = await fetch(finalInput, { ...init, method, headers });
+  const desktop = typeof window !== "undefined" &&
+    Boolean((window as Window & { electronAPI?: { checkLedgerHealth?: unknown } }).electronAPI?.checkLedgerHealth);
+  const path = desktop ? new URL(requestInfo.url, window.location.href).pathname : "";
+  const operation = path.startsWith("/api/invoices") ? "invoice" :
+    path.startsWith("/api/receipts") ? "receipt" : "application";
+  const isCreateOrIssue = method === "POST" && /^\/api\/(invoices|receipts|receipts\/\d+\/issue)$/.test(path);
+  const isUpdate = method === "PUT" && /^\/api\/(invoices|receipts)\/\d+$/.test(path);
+  let isPreview = false;
+  if (desktop && (isCreateOrIssue || isUpdate) && typeof init.body === "string" && looksLikeJson(init.body)) {
+    try { isPreview = JSON.parse(init.body)?.advanceAllocation?.phase === "preview"; } catch {}
+  }
+  const save = desktop && (isCreateOrIssue || isUpdate) && !isPreview;
+  const storageKey = saveStorageKey(path);
 
-  if (!response.ok) {
-    const errorData = await parseErrorBody(response, method);
-    throw new ApiError(response, errorData, requestInfo);
+  if (save && savesInFlight.has(path)) {
+    healthNotice("save-in-progress", operation);
+    throw new Error("A save is already in progress.");
+  }
+  if (save) {
+    const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
+    sessionStorage.setItem(storageKey, key);
+    headers.set("X-Ledger-Save-Key", key);
+    savesInFlight.add(path);
   }
 
-  return (await parseSuccessBody(response, responseType, requestInfo)) as T;
+  try {
+    const response = await fetch(finalInput, { ...init, method, headers });
+    if (!response.ok) {
+      const errorData = await parseErrorBody(response, method);
+      const detail = errorData as { code?: string; errorEn?: string } | undefined;
+      const uncertain = detail?.code === "SAVE_UNCONFIRMED" || detail?.code === "SAVE_INPUT_CHANGED";
+      if (save && !uncertain && response.status >= 400 && response.status < 500 && response.status !== 401) {
+        sessionStorage.removeItem(storageKey);
+      }
+      if (desktop) {
+        const notice = response.status === 401 ? "session-expired"
+          : response.status === 403 ? "permission"
+          : detail?.code === "SAVE_INPUT_CHANGED" ? "save-input-changed"
+          : uncertain || (save && response.status >= 500) ? "save-unconfirmed"
+          : detail?.errorEn?.includes("exceeds the remaining invoice balance") ? "receipt-balance"
+          : (detail?.code === "PLAN_CHANGED" || detail?.errorEn?.match(/balances?.*changed|changed.*balances?/i)) && response.status === 409 ? "allocation-changed"
+          : response.status >= 500 ? "server-error"
+          : method !== "GET" && response.status >= 400 ? "validation" : null;
+        if (notice) healthNotice(notice, operation, undefined, save ? path : undefined);
+      }
+      throw new ApiError(response, errorData, requestInfo);
+    }
+
+    const data = (await parseSuccessBody(response, responseType, requestInfo)) as T;
+    if (save) {
+      const documentId = (data as { id?: number } | null)?.id;
+      if (typeof documentId !== "number" || !Number.isSafeInteger(documentId) || documentId < 1) {
+        throw new Error("The save response did not identify the document.");
+      }
+      sessionStorage.removeItem(storageKey);
+      if (response.headers.get("X-Ledger-Save-Replayed") === "1") {
+        healthNotice("save-recovered", operation, documentId);
+      }
+    }
+    return data;
+  } catch (error) {
+    if (desktop && !(error instanceof ApiError) && !init.signal?.aborted) {
+      healthNotice(save ? "save-unconfirmed" : "connection", operation, undefined, save ? path : undefined);
+    }
+    throw error;
+  } finally {
+    if (save) savesInFlight.delete(path);
+  }
 }

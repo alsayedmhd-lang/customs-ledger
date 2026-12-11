@@ -17,7 +17,7 @@ type StatementReceipt = {
 
 export function statementReceiptTotals(
   invoices: StatementInvoice[], receipts: StatementReceipt[],
-  from: string, to: string, status: string,
+  from: string, to: string, filterByInvoice: boolean,
 ) {
   const ids = new Set(invoices.map(invoice => invoice.id));
   const cents = (value: number) => Math.round(value * 100);
@@ -31,7 +31,7 @@ export function statementReceiptTotals(
     const date = String(receipt.receiptDate).slice(0, 10);
     if (receipt.status !== "issued" || (from && date < from) || (to && date > to)) return sum;
     if (receipt.invoiceId != null) return ids.has(receipt.invoiceId) ? sum + cents(receipt.amount) : sum;
-    if (!status) return sum + cents(receipt.amount);
+    if (!filterByInvoice) return sum + cents(receipt.amount);
     return sum + (receipt.allocations ?? []).reduce((part, line) =>
       ids.has(line.invoiceId) ? part + cents(line.amount) : part, 0);
   }, 0);

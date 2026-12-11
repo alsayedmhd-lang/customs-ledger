@@ -51,7 +51,7 @@ export const invoiceAccountingTableSqlite = sqliteTable("invoice_accounting", {
   labor: real("labor").default(0),
   otherExpenses: real("other_expenses").default(0),
   driverName: text("driver_name"),
-  unloadLocation: text("unload_location"),
+  Notes: text("unload_location"),
   transportationPaid: integer("transportation_paid", { mode: "boolean" }).default(false),
   laborPaid: integer("labor_paid", { mode: "boolean" }).default(false),
   otherExpensesPaid: integer("other_expenses_paid", { mode: "boolean" }).default(false),

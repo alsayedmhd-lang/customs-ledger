@@ -191,7 +191,7 @@ export default function InvoicesList() {
     },
   });
   const paymentFilterIds = useMemo(() => new Set(paymentFilter.data ?? []), [paymentFilter.data]);
-  const [statusFilter, setStatusFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("issued");
   const [salesmanFilter, setSalesmanFilter] = useState("");
   const [portFilter, setPortFilter] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -206,7 +206,7 @@ export default function InvoicesList() {
     setSearch("");
     setFromDate(firstDayOfMonth);
     setToDate(today);
-    setStatusFilter("");
+    setStatusFilter("issued");
     setSalesmanFilter("");
     setPortFilter("");
   };

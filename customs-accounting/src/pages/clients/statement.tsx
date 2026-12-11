@@ -9,7 +9,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useState, useEffect } from "react";
 import { useParams, Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { formatCurrency, formatDate, formatNumber, arabicNums, } from "@/lib/utils";
+import { formatCurrency, formatNumber, arabicNums, } from "@/lib/utils";
 import { ArrowRight, ArrowLeft } from "lucide-react";
 import Barcode from "react-barcode";
 import { useLanguage } from "@/lib/language-context";
@@ -42,12 +42,13 @@ function getToken() {
   return sessionStorage.getItem("auth_token");
 }
 
-async function fetchClientStatement(id: number, fromDate = "", toDate = "", invoiceStatus = "", asOf = "") {
+async function fetchClientStatement(id: number, fromDate = "", toDate = "", invoiceStatus = "", asOf = "", search = "") {
   const query = new URLSearchParams();
   if (asOf) query.set("asOf", asOf);
   if (fromDate) query.set("from", fromDate);
   if (toDate) query.set("to", toDate);
   if (invoiceStatus) query.set("invoiceStatus", invoiceStatus);
+  if (search) query.set("search", search);
   const queryString = query.toString();
 
   const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/clients/${id}/statement${queryString ? `?${queryString}` : ""}`, {
@@ -64,6 +65,18 @@ async function fetchClientStatement(id: number, fromDate = "", toDate = "", invo
   }
 
   return res.json();
+}
+
+const statementDateFormatter = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+});
+
+function formatStatementDate(value: string | null | undefined) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : statementDateFormatter.format(date);
 }
 
 function formatDateYMD(value: string | null) {
@@ -86,13 +99,14 @@ export default function ClientStatement() {
     : getClientInvoiceReference();
   const referenceLabel = invoiceReferenceLabels[invoiceReference];
   const asOf = params.get("asOf") || "";
+  const search = asOf ? "" : (params.get("search") ?? "").trim();
   const fromDate = params.get("from") || "";
   const toDate = params.get("to") || "";
-  const [invoiceStatus, setInvoiceStatus] = useState(() => readInvoiceStatus(params.get("invoiceStatus")));
+  const [invoiceStatus, setInvoiceStatus] = useState(() => readInvoiceStatus(params.get("invoiceStatus") || "issued"));
 
   const { data: statement, isLoading } = useQuery({
-    queryKey: ["client-statement", clientId, fromDate, toDate, invoiceStatus, asOf],
-    queryFn: () => fetchClientStatement(clientId, fromDate, toDate, invoiceStatus, asOf),
+    queryKey: ["client-statement", clientId, fromDate, toDate, invoiceStatus, asOf, search],
+    queryFn: () => fetchClientStatement(clientId, fromDate, toDate, invoiceStatus, asOf, search),
     enabled: Number.isFinite(clientId) && clientId > 0,
   });
   const { lang, currencySymbol } = useLanguage();
@@ -195,59 +209,42 @@ export default function ClientStatement() {
               display: none !important;
             }
 
-            .print-page {
+            .print-page.financial-statement-page {
               width: 185mm !important;
               max-width: none !important;
               min-height: 0 !important;
               height: auto !important;
-
               margin: 0 !important;
               padding: 0 !important;
-
-              display: flex;
-              flex-direction: column;
-
+              display: block !important;
               overflow: visible !important;
               box-sizing: border-box !important;
-
-              break-after: auto !important;
-              page-break-after: auto !important;
-            }
-            
-            .financial-statement-page {
-                min-height: 277mm !important;
-                height: 277mm !important;
-                display: flex !important;
-                flex-direction: column !important;
-                box-sizing: border-box !important;
-                overflow: hidden !important;
-              }
-
-            .print-content {
-              flex: 1 1 auto !important;
-              min-height: 0 !important;
-              height: auto !important;
-
-              margin-bottom: 0 !important;
-              padding-bottom: 0 !important;
-
               break-inside: auto !important;
-              page-break-inside: auto !important;
+            }
+
+            .financial-statement-page .print-content {
+              display: block !important;
+              height: auto !important;
+              min-height: 0 !important;
+              overflow: visible !important;
+              break-inside: auto !important;
+            }
+
+            .financial-statement-page thead {
+              display: table-header-group !important;
+            }
+
+            .financial-statement-page tr,
+            .financial-statement-page .statement-totals,
+            .financial-statement-page .print-footer {
+              break-inside: avoid !important;
+              page-break-inside: avoid !important;
             }
 
             .financial-statement-page .print-footer {
-                margin-top: auto !important;
-              }
-
-
-              }
-              .print-footer {
-                padding-top: 0 !important;
-
-                break-inside: avoid !important;
-                page-break-inside: avoid !important;
-              }
+              margin-top: 4mm !important;
             }
+          }
           `}</style>
 
       {/* Controls */}
@@ -434,17 +431,38 @@ export default function ClientStatement() {
          
         {/* ══ TRANSACTIONS TABLE ══════════════════════════════════════════ */}
         <div className="px-6 pt-4" style={{ position: "relative", zIndex: 1 }}>
-          <table className="w-full text-sm border-collapse">
+          <table className="w-full table-auto text-sm border-collapse">
             <thead>
               <tr className="border-y-2 border-gray-700 bg-gray-100">
-                <th className="text-right py-2 px-2 font-bold text-gray-700 w-10">#</th>
-                <th className="text-right py-2 px-3 font-bold text-gray-700">{referenceLabel.ar} / {referenceLabel.en}</th>
-                <th className="text-right py-2 px-3 font-bold text-gray-700">التاريخ / Date</th>
-                <th className="text-center py-2 px-2 font-bold text-gray-700">الحالة / Status</th>
-                <th className="text-right py-2 px-3 font-bold text-gray-700">المستورد/المصدر / Importer / Exporter</th>
-                <th className="text-left py-2 px-2 font-bold text-gray-700 w-24">مدين / Debit</th>
-                <th className="text-left py-2 px-2 font-bold text-gray-700 w-24 text-green-700">المدفوع / Paid</th>
-                <th className="text-left py-2 px-2 font-bold text-gray-700 w-24">الرصيد / Balance</th>
+                <th className="text-right py-2 px-2 font-bold text-gray-700">#</th>
+                <th className="text-right py-2 px-2 font-bold text-gray-700">
+                  <span className="block">{referenceLabel.ar}</span>
+                  <span className="block text-xs">{referenceLabel.en}</span>
+                </th>
+                <th className="text-right py-2 px-2 font-bold text-gray-700">
+                  <span className="block">التاريخ</span>
+                  <span className="block text-xs">Date</span>
+                </th>
+                <th className="text-center py-2 px-2 font-bold text-gray-700">
+                  <span className="block">الحالة</span>
+                  <span className="block text-xs">Status</span>
+                </th>
+                <th className="text-right py-2 px-2 font-bold text-gray-700">
+                  <span className="block">المستورد/المصدر</span>
+                  <span className="block text-xs">Importer / Exporter</span>
+                </th>
+                <th className="text-left py-2 px-2 font-bold text-gray-700">
+                  <span className="block">مدين</span>
+                  <span className="block text-xs">Debit</span>
+                </th>
+                <th className="text-left py-2 px-2 font-bold text-gray-700 text-green-700">
+                  <span className="block">المدفوع</span>
+                  <span className="block text-xs">Paid</span>
+                </th>
+                <th className="text-left py-2 px-2 font-bold text-gray-700">
+                  <span className="block">الرصيد</span>
+                  <span className="block text-xs">Balance</span>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -460,31 +478,34 @@ export default function ClientStatement() {
                     <td className="py-2 px-2 text-gray-500 text-center font-mono text-xs">
                       {arabicNums(String(idx + 1).padStart(3, "0"), lang)}
                     </td>
-                    <td className="py-2 px-3 text-gray-600">
+                    <td className="py-2 px-2 text-gray-600">
+                      <bdi dir="ltr" className="[overflow-wrap:anywhere]">
                         {getInvoiceReferenceValue(inv, invoiceReference) || "—"}
-                      </td>
-                      <td className="py-2 px-3 text-gray-600">
-                        {formatDate(inv.issueDate, lang)}
-                      </td>
+                      </bdi>
+                    </td>
+                    <td className="py-2 px-2 text-gray-600 text-xs whitespace-nowrap">
+                      <bdi dir="ltr">{formatStatementDate(inv.issueDate)}</bdi>
+                    </td>
                     <td className="py-2 px-2 text-center">
                       <span className={`text-xs ${STATUS_COLOR[inv.status] || ""}`}>
-                        {STATUS_AR[inv.status] || inv.status} / {STATUS_EN[inv.status] || inv.status}
+                        <span className="block">{STATUS_AR[inv.status] || inv.status}</span>
+                        <span className="block">{STATUS_EN[inv.status] || inv.status}</span>
                       </span>
                     </td>
-                    <td className="py-2 px-3 text-gray-600 text-xs max-w-[140px]">
-                      <span className="block break-words leading-snug">
+                    <td className="py-2 px-2 text-gray-600 text-xs">
+                      <span className="block [overflow-wrap:anywhere] leading-snug">
                         {(inv as any).importerExporterName || <span className="text-gray-300">—</span>}
                       </span>
                     </td>
-                    <td className="py-2 px-2 text-left font-mono font-bold text-gray-800">
+                    <td dir="ltr" className="py-2 px-2 text-left text-xs whitespace-nowrap font-mono font-bold text-gray-800">
                       {formatNumber(inv.debitAmount, 2, lang)}
                     </td>
-                    <td className="py-2 px-2 text-left font-mono font-bold text-green-700">
+                    <td dir="ltr" className="py-2 px-2 text-left text-xs whitespace-nowrap font-mono font-bold text-green-700">
                       {inv.paidAmount > 0
                         ? formatNumber(inv.paidAmount, 2, lang)
                         : <span className="text-gray-300">—</span>}
                     </td>
-                    <td className="py-2 px-2 text-left font-mono text-gray-700">
+                    <td dir="ltr" className="py-2 px-2 text-left text-xs whitespace-nowrap font-mono text-gray-700">
                       {formatNumber(inv.remainingAmount, 2, lang)}
                     </td>
                   </tr>
@@ -495,10 +516,10 @@ export default function ClientStatement() {
                 Array.from({ length: Math.max(0, 8 - rows.length) }).map((_, i) => (
                   <tr key={`empty-${i}`} className="border-b border-dashed border-gray-200">
                     <td className="py-3 px-2" />
-                    <td className="py-3 px-3" />
-                    <td className="py-3 px-3" />
                     <td className="py-3 px-2" />
-                    <td className="py-3 px-3" />
+                    <td className="py-3 px-2" />
+                    <td className="py-3 px-2" />
+                    <td className="py-3 px-2" />
                     <td className="py-3 px-2" />
                     <td className="py-3 px-2" />
                     <td className="py-3 px-2" />
@@ -509,7 +530,7 @@ export default function ClientStatement() {
         </div>
 
         {/* ══ TOTALS + STAMP OVERLAY ══════════════════════════════════════ */}
-        <div className="relative px-6 pb-3" style={{ zIndex: 1 }}>
+        <div className="statement-totals relative px-6 pb-3" style={{ zIndex: 1 }}>
           <div className="border-t-2 border-gray-700 pt-2 space-y-1">
             <div className="flex justify-between items-center text-sm">
               <span className="text-gray-700">إجمالي الفواتير / Total Invoiced</span>

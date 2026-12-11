@@ -3065,6 +3065,10 @@ export default function DeveloperSettingsPage() {
                   <RefreshCw className={cn("h-3.5 w-3.5", isSystemDiagnosticsRunning && "animate-spin")} />
                   {isSystemDiagnosticsRunning ? tr("جار الفحص...", "Running...") : tr("فحص صحة النظام", "Run System Diagnostics")}
                 </Button>
+                {window.electronAPI?.checkLedgerHealth && <Button type="button" size="sm" variant="outline"
+                  onClick={() => window.dispatchEvent(new Event("ledger-health-open"))}>
+                  {tr("فتح مساعد صحة البرنامج", "Open Program Health")}
+                </Button>}
                 <Button
                   type="button"
                   variant="outline"

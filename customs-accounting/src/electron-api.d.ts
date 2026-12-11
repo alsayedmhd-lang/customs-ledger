@@ -3,6 +3,15 @@ export {};
 declare global {
   interface Window {
     electronAPI?: {
+      getAppVersion?: () => Promise<string>;
+      copyLedgerHealthReport?: (report: string) => Promise<boolean>;
+      saveLedgerHealthReport?: (report: string) => Promise<"opened" | "saved" | "canceled" | "failed">;
+      onLedgerWindowMinimized?: (callback: () => void) => () => void;
+      onLedgerPrintFailure?: (callback: () => void) => () => void;
+      getLedgerHealthBackupStatus?: () => Promise<{
+        lastSuccessfulAt: string | null; folderUnavailable: boolean; lowSpace: boolean; lastAttemptFailed: boolean;
+      } | null>;
+      checkLedgerHealth?: () => Promise<"checking" | "recovering" | "healthy" | "unreachable" | "unavailable">;
       getDeviceIdentity?: () => Promise<{
         deviceId: string;
         publicKey: string;

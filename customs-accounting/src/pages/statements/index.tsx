@@ -35,7 +35,7 @@ export default function StatementsIndex() {
       [id]: !(prev[id] ?? showAmounts),
     }));
   };
-  const [invoiceStatus, setInvoiceStatus] = useState("");
+  const [invoiceStatus, setInvoiceStatus] = useState("issued");
   const [searchTerm, setSearchTerm] = useState("");
   const [fromDate, setFromDate] = useState(() => {
     const today = new Date();
@@ -77,7 +77,7 @@ export default function StatementsIndex() {
     );
     }) || [];
 
-    const { totalInvoiced, totalPaid, balance } = statementReceiptTotals(invoices, receipts.filter(receipt => Number(receipt.clientId) === Number(client.id)), fromDate, toDate, invoiceStatus);
+    const { totalInvoiced, totalPaid, balance } = statementReceiptTotals(invoices, receipts.filter(receipt => Number(receipt.clientId) === Number(client.id)), fromDate, toDate, Boolean(invoiceStatus));
 
     const lastInvoice = [...invoices].sort(
       (a, b) =>

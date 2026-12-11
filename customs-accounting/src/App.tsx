@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect } from "react";
 import { Switch, Route, useLocation } from "wouter";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import LedgerHealthAssistant from "@/components/ledger-health-assistant";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AuthProvider, useAuth } from "@/lib/auth-context";
@@ -129,8 +130,15 @@ function ProtectedRouter() {
     return <LoginPage />;
   }
 
+  const healthAssistant = isDeveloperFrontendOnly ? null : <LedgerHealthAssistant />;
+
   if (isExternalPrintMode) {
-    return <PrintRoutes />;
+    return (
+      <>
+        <PrintRoutes />
+        {healthAssistant}
+      </>
+    );
   }
 
   return (
@@ -161,6 +169,7 @@ function ProtectedRouter() {
         <Route path="/customer-ledger/print" component={CustomerLedgerPrintPage} />
         <Route component={NotFound} />
       </Switch>
+      {healthAssistant}
     </RouteWrapper>
   );
 }

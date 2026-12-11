@@ -75,7 +75,7 @@ export default function ClientDetail() {
   });
 
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
-  const [invoiceStatus, setInvoiceStatus] = useState("");
+  const [invoiceStatus, setInvoiceStatus] = useState("issued");
   const [invoiceReference, setInvoiceReference] = useState(getClientInvoiceReference);
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState(() => { const params = new URLSearchParams(window.location.search); return params.get("from") || getDefaultDateRange().from; });
@@ -100,7 +100,7 @@ export default function ClientDetail() {
   if (loadingClient) return <div className="p-8 text-center animate-pulse">{t("loadingClient")}</div>;
   if (!client) return <div className="p-8 text-center text-destructive">{t("clientNotFound")}</div>;
 
-  const { totalInvoiced, totalPaid, balance } = statementReceiptTotals(filteredInvoices, receipts ?? [], fromDate, toDate, invoiceStatus);
+  const { totalInvoiced, totalPaid, balance } = statementReceiptTotals(filteredInvoices, receipts ?? [], fromDate, toDate, Boolean(invoiceStatus || search.trim()));
 
   return (
     <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="space-y-6">
@@ -178,6 +178,7 @@ export default function ClientDetail() {
               params.set("from", fromDate);
               params.set("to", toDate);
               if (invoiceStatus) params.set("invoiceStatus", invoiceStatus);
+              if (search.trim()) params.set("search", search.trim());
 
                (window as any).electronAPI?.openExternalPrintWindow?.(
                  `#/clients/${client.id}/statement?${params.toString()}`

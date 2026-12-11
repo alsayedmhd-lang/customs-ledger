@@ -1,4 +1,5 @@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { reportLedgerHealth } from "@/lib/ledger-health";
 import { invoiceQueryId, invoiceReceiptAmount } from "@/lib/invoice-receipt-link";
 import { useEffect, useRef, useState } from "react";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
@@ -8,6 +9,8 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  customFetch,
+  hasPendingDesktopSave,
   useListClients,
   useListInvoices,
   useCreateReceipt,
@@ -136,23 +139,11 @@ export default function ReceiptForm() {
   const { markChangesSaved } = useUnsavedChanges(isDirty, isAR);
 
   async function issueReceipt(receiptId: number) {
-    const token = sessionStorage.getItem("auth_token");
-    const res = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/receipts/${receiptId}/issue`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
-
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw Object.assign(new Error(data.error || data.errorEn || "Failed to issue receipt"), {
-        status: res.status,
-        data,
-      });
-    }
-
-    return res.json();
+    return customFetch<{
+      id: number; clientId: number; clientName: string; invoiceId: number | null;
+      invoiceNumber: string | null; amount: number; paymentMethod: "cash" | "transfer" | "check";
+      notes: string | null; receiptDate: string; status: "issued";
+    }>(`/api/receipts/${receiptId}/issue`, { method: "POST", responseType: "json" });
   }
 
   useEffect(() => {
@@ -239,9 +230,31 @@ export default function ReceiptForm() {
       }
     }, [watch("invoiceId"), invoices?.length, setValue]);
 
+  async function confirmLinkedAmount(data: {
+    clientId: number | null; invoiceId?: number | null; amount: number;
+  }, savePath: string) {
+    if (!data.invoiceId || !window.electronAPI?.checkLedgerHealth || hasPendingDesktopSave(savePath)) return true;
+    const { remainingAmount } = await customFetch<{ remainingAmount: number }>(
+      "/api/receipts/check-balance", {
+        method: "POST",
+        body: JSON.stringify({
+          clientId: data.clientId, invoiceId: data.invoiceId, amount: data.amount,
+          ...(isEdit ? { receiptId } : {}),
+        }),
+        responseType: "json",
+      },
+    );
+    const currency = (amount: number) => formatCurrency(amount, undefined, lang);
+    const after = Math.round((remainingAmount - data.amount) * 100) / 100;
+    return window.confirm(tr(
+      `المتبقي على الفاتورة: ${currency(remainingAmount)}\nمبلغ السند: ${currency(data.amount)}\nالمتبقي بعد القبض: ${currency(after)}\nهل تريد المتابعة؟`,
+      `Outstanding: ${currency(remainingAmount)}\nReceipt amount: ${currency(data.amount)}\nBalance after receipt: ${currency(after)}\nContinue?`,
+    ));
+  }
+
   const onSubmit = async (data: ReceiptFormValues) => {
     if (!isEdit && data.clientId && !data.invoiceId && data.status === "issued") {
-      allocationRequestId.current = crypto.randomUUID();
+      allocationRequestId.current ||= crypto.randomUUID();
       setAllocationSelection([]);
       setAllocationDraft(data);
       return;
@@ -253,6 +266,15 @@ export default function ReceiptForm() {
     const submittedReceiptValues = getValues();
     const submittedReceiptSnapshot = JSON.stringify(submittedReceiptValues);
     try {
+      const invoice = invoices?.find(item => Number(item.id) === Number(data.invoiceId)) ??
+        (linkedInvoice?.id === Number(data.invoiceId) ? linkedInvoice : undefined);
+      if (data.invoiceId && invoice && Number(invoice.clientId) !== Number(data.clientId)) {
+        reportLedgerHealth("receipt-client-mismatch", "receipt", invoice.id);
+        toast({ title: tr("عميل السند مختلف عن عميل الفاتورة", "Receipt and invoice customers differ"),
+          description: tr("اختر عميل الفاتورة أو اربط سند القبض بفاتورة العميل المحدد.", "Select the invoice customer or link a different invoice."), variant: "destructive" });
+        return;
+      }
+      if (data.status === "issued" && !(await confirmLinkedAmount(data, isEdit ? `/api/receipts/${receiptId}` : "/api/receipts"))) return;
       const payload = {
         clientId: Number(data.clientId),
         clientName: data.clientName?.trim() || null,
@@ -267,14 +289,13 @@ export default function ReceiptForm() {
 
       let saved;
 
-      console.log("Receipt before save", payload);
-
       if (isEdit) {
         saved = await updateMutation.mutateAsync({ id: receiptId, data: payload });
       } else {
         saved = await createMutation.mutateAsync({ data: payload });
       }
 
+      allocationRequestId.current = "";
       setAllocationDraft(null);
       void queryClient.invalidateQueries({
         predicate: ({ queryKey }) => {
@@ -297,9 +318,12 @@ export default function ReceiptForm() {
           `#/receipts/${saved.id}/print`
         );
       } catch (printError) {
+        reportLedgerHealth("print-preview", "print");
         console.error("Receipt print window error:", printError);
       }
-      if (!isEdit && lines?.length) setLocation(`/receipts/${saved.id}/edit`);
+      if (!isEdit && (lines?.length || window.electronAPI?.checkLedgerHealth)) {
+        setLocation(`/receipts/${saved.id}/edit`);
+      }
 
     } catch (err) {
   console.error("Receipt save error:", err);
@@ -347,7 +371,10 @@ export default function ReceiptForm() {
 
     toast({
       title: tr("تعذر حفظ سند القبض", "Unable to save receipt"),
-      description: backendError,
+      description: typeof errorData?.remainingAmount === "number"
+        ? tr(`المتبقي الآن ${formatCurrency(errorData.remainingAmount, undefined, lang)}. خفّض مبلغ السند وأعد المحاولة.`,
+          `Current balance is ${formatCurrency(errorData.remainingAmount, undefined, lang)}. Lower the receipt amount and try again.`)
+        : backendError,
       variant: "destructive",
     });
   }
@@ -358,6 +385,9 @@ export default function ReceiptForm() {
     if (!isEdit || !receiptId) return;
 
     try {
+      if (existing && !(await confirmLinkedAmount({
+        clientId: Number(existing.clientId), invoiceId: Number(existing.invoiceId), amount: Number(existing.amount),
+      }, `/api/receipts/${receiptId}/issue`))) return;
       const issued = await issueReceipt(receiptId);
       queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
       queryClient.invalidateQueries({ queryKey: getListInvoicesQueryKey() });
@@ -441,7 +471,10 @@ export default function ReceiptForm() {
             <DialogDescription>{tr("يُوزّع المبلغ على الفواتير المحددة من الأقدم، وأي فائض يبقى رصيدًا للعميل.", "Selected invoices are paid oldest first. Any excess remains as customer credit.")}</DialogDescription>
           </DialogHeader>
           {available.isFetching && <p role="status">{tr("جارٍ تحميل الفواتير…", "Loading invoices…")}</p>}
-          {available.isError && <p role="alert">{tr("تعذّر تحميل الفواتير.", "Could not load invoices.")}</p>}
+          {available.isError && <div role="alert">
+            <p>{tr("تعذّر جلب الأرصدة الحالية. أعد تحميل الفواتير قبل تأكيد التوزيع.", "Current balances could not be loaded. Reload invoices before confirming the allocation.")}</p>
+            <Button type="button" variant="outline" onClick={() => void available.refetch()}>{tr("إعادة التحميل", "Reload")}</Button>
+          </div>}
           {available.isSuccess && !available.data.length && <p>{tr("لا توجد فواتير صادرة غير مسددة.", "No unpaid issued invoices.")}</p>}
           <div className="max-h-72 divide-y overflow-auto">
             {(available.data ?? []).map(row => {

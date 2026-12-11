@@ -140,13 +140,68 @@ async function generateInvoiceNumber(): Promise<string> {
   return `${prefix}${String(nextSeq).padStart(4, "0")}`;
 }
 
+type ClosingPayment = {
+  paymentMethod: "cash" | "transfer" | "check";
+  notes: string;
+  remainingCents: number;
+  receiptId: number | null;
+  expectedReceiptCents: number | null;
+};
+
+class ClosingPaymentError extends Error {
+  constructor(readonly status: number, readonly ar: string, readonly en: string) {
+    super(en);
+  }
+}
+
+function closingPaymentConflict() {
+  return new ClosingPaymentError(409, "تغيّر الرصيد أو السند. أعد فتح نافذة السداد وراجع المبلغ.",
+    "The balance or receipt changed. Reopen the payment dialog and review the amount.");
+}
+
+function validateClosingPayment(req: Request): ClosingPayment | undefined {
+  const payment = req.body.closingPayment as ClosingPayment | undefined;
+  if (payment === undefined) return;
+  const account = req.user && getLocalDb().select().from(usersTable)
+    .where(eq(usersTable.id, req.user.userId)).get();
+  if (!account || account.role === "client" ||
+      (account.role !== "admin" && (!account.permissions?.canEditInvoices ||
+        (payment?.remainingCents !== 0 && !account.permissions?.canEditReceipts)))) {
+    throw new ClosingPaymentError(403, "يلزم إذن تعديل الفواتير وسندات القبض لتسجيل السداد.",
+      "Invoice and receipt editing permissions are required to record payment.");
+  }
+  if (!payment || req.body.status !== "paid" || req.body.advanceAllocation ||
+      req.body.receiptCorrection || req.body.receiptReductions ||
+      !["cash", "transfer", "check"].includes(payment.paymentMethod) ||
+      typeof payment.notes !== "string" || payment.notes.length > 2000 ||
+      !Number.isSafeInteger(payment.remainingCents) || payment.remainingCents < 0 ||
+      (payment.receiptId === null
+        ? payment.expectedReceiptCents !== null
+        : !Number.isSafeInteger(payment.receiptId) || payment.receiptId <= 0 ||
+          !Number.isSafeInteger(payment.expectedReceiptCents) || payment.remainingCents === 0)) {
+    throw new ClosingPaymentError(400, "بيانات السداد غير صالحة.", "Invalid payment details.");
+  }
+  return payment;
+}
+
+function closingReceiptCandidates(invoiceId: number, clientId: number) {
+  return getLocalDb().select().from(receiptsTable)
+    .where(and(eq(receiptsTable.invoiceId, invoiceId), eq(receiptsTable.clientId, clientId),
+      isNull(receiptsTable.deletedAt), sql`${receiptsTable.status} IN ('issued', 'draft')`))
+    .orderBy(desc(receiptsTable.id)).all()
+    .filter(receipt => !hasManagedAdvanceAllocation(sqlite!, "receipt", receipt.id) &&
+      readReceiptAllocations(sqlite!, receipt.id).length === 0);
+}
+
 function createDirectClosingReceipt(input: {
   clientId: number;
   invoiceId: number;
   amount: number;
   receiptDate: string;
   createdBy: number | null;
+  closingPayment?: ClosingPayment;
 }) {
+  const payment = input.closingPayment;
   const drafts = getLocalDb()
     .select()
     .from(receiptsTable)
@@ -157,27 +212,35 @@ function createDirectClosingReceipt(input: {
       isNull(receiptsTable.deletedAt),
     )).all();
 
-  if (drafts.length > 1) {
+  if (!payment && drafts.length > 1) {
     throw new Error("DRAFT_RECEIPT_CONFLICT: Multiple draft receipts for this invoice");
   }
-  if (drafts.length === 1 && Math.abs(Number(drafts[0].amount) - input.amount) > 0.005) {
+  if (!payment && drafts.length === 1 && Math.abs(Number(drafts[0].amount) - input.amount) > 0.005) {
     throw new Error("DRAFT_RECEIPT_CONFLICT: Draft receipt amount differs from the invoice balance");
   }
 
+  const selected = payment
+    ? closingReceiptCandidates(input.invoiceId, input.clientId).find(receipt => receipt.id === payment.receiptId)
+    : drafts[0];
+  if (payment && payment.receiptId !== null &&
+      (!selected || Math.round(selected.amount * 100) !== payment.expectedReceiptCents)) {
+    throw closingPaymentConflict();
+  }
   let receipt: typeof receiptsTable.$inferSelect;
-  if (drafts.length === 1) {
-    receipt = getLocalDb()
-      .update(receiptsTable)
-      .set({ status: "issued" })
-      .where(and(
-        eq(receiptsTable.id, drafts[0].id),
-        eq(receiptsTable.status, "draft"),
-        isNull(receiptsTable.deletedAt),
-      ))
-      .returning().get()!;
-    if (!receipt) throw new Error("DRAFT_RECEIPT_CONFLICT: Draft receipt changed during issue");
+  if (selected) {
+    const amount = selected.status === "issued"
+      ? (Math.round(selected.amount * 100) + Math.round(input.amount * 100)) / 100
+      : input.amount;
+    receipt = getLocalDb().update(receiptsTable)
+      .set(payment ? {
+        status: "issued", amount, paymentMethod: payment.paymentMethod,
+        notes: payment.notes.trim() || null,
+      } : { status: "issued" })
+      .where(eq(receiptsTable.id, selected.id)).returning().get()!;
+    if (!receipt) throw closingPaymentConflict();
     getLocalDb().delete(customerLedgerTableSqlite)
-      .where(eq(customerLedgerTableSqlite.receiptId, receipt.id)).run();
+      .where(and(eq(customerLedgerTableSqlite.receiptId, receipt.id),
+        eq(customerLedgerTableSqlite.entryType, "receipt"))).run();
   } else {
     const receiptNumber = nextLocalReceiptNumber(sqlite!, Number(input.receiptDate.slice(0, 4)));
     receipt = getLocalDb()
@@ -187,9 +250,9 @@ function createDirectClosingReceipt(input: {
         clientId: input.clientId,
         invoiceId: input.invoiceId,
         amount: Number(input.amount.toFixed(2)),
-        paymentMethod: "cash",
+        paymentMethod: payment?.paymentMethod ?? "cash",
         status: "issued",
-        notes: directClosingPaymentDescriptionEn,
+        notes: payment ? payment.notes.trim() || null : directClosingPaymentDescriptionEn,
         receiptDate: input.receiptDate,
         createdBy: input.createdBy,
       })
@@ -205,8 +268,8 @@ function createDirectClosingReceipt(input: {
     entryDate: receipt.receiptDate,
     entryType: "receipt",
 
-    descriptionAr: directClosingPaymentDescriptionAr,
-    descriptionEn: directClosingPaymentDescriptionEn,
+    descriptionAr: payment ? `سند قبض رقم ${receipt.receiptNumber}` : directClosingPaymentDescriptionAr,
+    descriptionEn: payment ? `Receipt ${receipt.receiptNumber}` : directClosingPaymentDescriptionEn,
 
     referenceType: "receipt",
     referenceNumber: receipt.receiptNumber,
@@ -222,7 +285,7 @@ function createDirectClosingReceipt(input: {
   enqueueSyncChangeInTransaction({
     entityType: "receipt",
     entityId: receipt.id,
-    action: drafts.length === 1 ? "update" : "create",
+    action: selected ? "update" : "create",
     payload: {
       receiptId: receipt.id,
       receiptNumber: receipt.receiptNumber,
@@ -720,6 +783,7 @@ async function processExcessAdvance(
 router.post("/invoices", requireAuth, async (req, res) => {
   try {
     if (rejectClientWrite(req, res)) return;
+    const closingPayment = validateClosingPayment(req);
     const {
       clientId,
       createdBy,
@@ -760,6 +824,7 @@ router.post("/invoices", requireAuth, async (req, res) => {
     const taxAmount = subtotal * (parsedTaxRate / 100);
     const total = Number((subtotal + taxAmount).toFixed(2));
     if (Number(parsedAdvancePayment.toFixed(2)) > total || req.body.advanceAllocation) {
+      if (closingPayment) throw closingPaymentConflict();
       return await processExcessAdvance(req, res, 0, {
         subtotal, taxAmount, taxRate: parsedTaxRate, total, advance: Number(parsedAdvancePayment.toFixed(2)),
       }, resolvedShipmentRef, client.name);
@@ -767,6 +832,8 @@ router.post("/invoices", requireAuth, async (req, res) => {
     const initialClosingCents = status === "paid"
       ? Math.max(0, Math.round(total * 100) - Math.round(parsedAdvancePayment * 100))
       : 0;
+    if (closingPayment && (closingPayment.receiptId !== null ||
+        closingPayment.remainingCents !== initialClosingCents)) throw closingPaymentConflict();
     const resolvedStatus = resolveInvoiceStatus(status,
       Math.round(parsedAdvancePayment * 100) + initialClosingCents, Math.round(total * 100));
 
@@ -911,7 +978,8 @@ router.post("/invoices", requireAuth, async (req, res) => {
             createDirectClosingReceipt({
               clientId, invoiceId: inserted.id, amount: initialClosingCents / 100,
               receiptDate: new Date().toISOString().split("T")[0],
-              createdBy: inserted.createdBy ?? null,
+              createdBy: (closingPayment ? req.user?.userId : inserted.createdBy) ?? null,
+              closingPayment,
             });
           }
           return { invoice: inserted, insertedItems };
@@ -934,6 +1002,9 @@ router.post("/invoices", requireAuth, async (req, res) => {
       items: insertedItems,
     });
   } catch (err) {
+    if (err instanceof ClosingPaymentError) {
+      return res.status(err.status).json({ error: err.ar, errorEn: err.en });
+    }
     console.error(err);
     res.status(500).json({ error: "Internal server error" });
   }
@@ -1077,6 +1148,31 @@ router.get("/invoices/:id", async (req, res) => {
   }
 
   return undefined;
+});
+
+router.get("/invoices/:id/closing-payment", requireAuth, (req, res) => {
+  if (rejectClientWrite(req, res)) return;
+  const account = req.user && getLocalDb().select().from(usersTable)
+    .where(eq(usersTable.id, req.user.userId)).get();
+  if (!account || (account.role !== "admin" && !account.permissions?.canEditInvoices)) {
+    return res.status(403).json({ error: "Invoice editing permission is required." });
+  }
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid invoice ID" });
+  const invoice = getLocalDb().select().from(invoicesTable)
+    .where(and(eq(invoicesTable.id, id), isNull(invoicesTable.deletedAt))).get();
+  if (!invoice || !sqlite) return res.status(404).json({ error: "Invoice not found" });
+
+  ensureAdvanceAllocationTables(sqlite);
+  const receiptCents = Math.round(invoiceReceiptTotal(getActiveInvoiceReceipts(id)) * 100) +
+    readAllocatedReceiptCents(sqlite, id);
+  const candidates = account.role === "admin" || account.permissions?.canEditReceipts
+    ? closingReceiptCandidates(id, invoice.clientId) : [];
+  const receipts = candidates.map(receipt => ({
+    id: receipt.id, number: receipt.receiptNumber, cents: Math.round(receipt.amount * 100),
+    status: receipt.status, method: receipt.paymentMethod, notes: receipt.notes,
+  }));
+  return res.json({ receiptCents, receipts });
 });
 
 router.get("/invoices/:id/print-advance-payments", requireAuth, async (req, res) => {
@@ -1382,6 +1478,7 @@ router.get("/invoices/:id/audit-logs", requireAuth, async (req, res) => {
 router.put("/invoices/:id", async (req, res) => {
   try {
     if (rejectClientWrite(req, res)) return;
+    const closingPayment = validateClosingPayment(req);
     const id = parseInt(String(req.params.id), 10);
 
     const correction = req.body.receiptCorrection;
@@ -1517,6 +1614,7 @@ router.put("/invoices/:id", async (req, res) => {
     }
     if (!cancellingInvoice && (effectiveAdvancePayment > total || req.body.advanceAllocation)) {
       if (correction) return res.status(409).json({ error: "احفظ توزيع الدفعة وتصحيح السند في عمليتين منفصلتين." });
+      if (closingPayment) throw closingPaymentConflict();
       return await processExcessAdvance(req, res, id, {
         subtotal, taxAmount, taxRate: parsedTaxRate, total, advance: effectiveAdvancePayment,
       }, resolvedShipmentRef, client.name);
@@ -1779,13 +1877,16 @@ router.put("/invoices/:id", async (req, res) => {
         Math.round(latestAllocated * 100) +
         Math.round(invoiceReceiptTotal(getActiveInvoiceReceipts(id)) * 100);
       const closingBalanceCents = invoiceTotalCents - paidCents;
+      if (closingPayment && (currentInvoice.status !== beforeInvoice.status ||
+          closingBalanceCents !== closingPayment.remainingCents)) throw closingPaymentConflict();
       if (status === "paid" && !correction && closingBalanceCents > 0) {
         createDirectClosingReceipt({
           clientId,
           invoiceId: id,
           amount: closingBalanceCents / 100,
           receiptDate: new Date().toISOString().split("T")[0],
-          createdBy: updateData.createdBy ?? req.user?.userId ?? null,
+          createdBy: (closingPayment ? req.user?.userId : updateData.createdBy ?? req.user?.userId) ?? null,
+          closingPayment,
         });
         paidCents += closingBalanceCents;
       }
@@ -1871,6 +1972,9 @@ router.put("/invoices/:id", async (req, res) => {
       items: insertedItems,
     });
   } catch (err) {
+    if (err instanceof ClosingPaymentError) {
+      return res.status(err.status).json({ error: err.ar, errorEn: err.en });
+    }
     if (err instanceof Error && err.message === "CANCEL_LINKED_RECEIPTS_PERMISSION") {
       return res.status(403).json({ error: "يلزم إذن تعديل سندات القبض لإلغاء الفاتورة المرتبطة." });
     }

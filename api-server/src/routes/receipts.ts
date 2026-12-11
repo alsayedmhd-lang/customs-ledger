@@ -156,11 +156,12 @@ function validateReceiptDoesNotExceedRemaining(
   if (invoice.status === "cancelled" || (status === "issued" && invoice.status === "draft")) {
     return { ok: false as const, status: 409, error: "أصدر الفاتورة أولاً قبل تسجيل القبض عليها.", errorEn: "Issue the invoice before recording its payment." };
   }
-  if (status === "issued" && amountCents > getReceiptInvoiceBalance(invoice, excludeReceiptId)) {
+  const remainingCents = status === "issued" ? getReceiptInvoiceBalance(invoice, excludeReceiptId) : 0;
+  if (status === "issued" && amountCents > remainingCents) {
     return { ok: false as const, status: 400, error: "قيمة سند القبض أكبر من المتبقي على الفاتورة",
-      errorEn: "Receipt amount exceeds the remaining invoice balance" };
+      errorEn: "Receipt amount exceeds the remaining invoice balance", remainingAmount: Math.max(0, remainingCents) / 100 };
   }
-  return { ok: true as const };
+  return { ok: true as const, remainingAmount: remainingCents / 100 };
 }
 
 function assertReceiptCanBeSaved(invoiceId: number | null, amount: unknown, receiptId: number | undefined,
@@ -409,6 +410,23 @@ router.get("/receipts/allocation-invoices/:clientId", requireAuth, (req, res) =>
   if (!sqlite || internalConnectionEnabled()) return res.sendStatus(503);
   if (!canAllocateReceipt(req.user!.userId)) return res.sendStatus(403);
   return res.json(availableReceiptInvoices(clientId));
+});
+
+router.post("/receipts/check-balance", requireAuth, (req, res) => {
+  if (rejectClientWrite(req, res)) return;
+  const { clientId, invoiceId, amount, receiptId } = req.body ?? {};
+  if (!Number.isSafeInteger(clientId) || clientId <= 0 ||
+      !Number.isSafeInteger(invoiceId) || invoiceId <= 0 ||
+      (receiptId !== undefined && (!Number.isSafeInteger(receiptId) || receiptId <= 0))) {
+    return res.status(400).json({ error: "Invalid receipt or invoice reference" });
+  }
+  const balance = validateReceiptDoesNotExceedRemaining(invoiceId, amount, receiptId, clientId);
+  if (!balance.ok) {
+    return res.status(balance.status).json({
+      error: balance.error, errorEn: balance.errorEn, remainingAmount: balance.remainingAmount,
+    });
+  }
+  return res.json({ remainingAmount: balance.remainingAmount });
 });
 
 router.post("/receipts", requireAuth, async (req, res) => {

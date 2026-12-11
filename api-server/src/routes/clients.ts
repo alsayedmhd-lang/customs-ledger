@@ -300,6 +300,7 @@ router.get("/clients/:id/statement", async (req, res) => {
     const fromDate = !asOf && typeof req.query.from === "string" ? req.query.from : "";
     const toDate = asOf || (typeof req.query.to === "string" ? req.query.to : "");
     const invoiceStatus = asOf ? "" : getInvoiceStatusFilter(req.query.invoiceStatus);
+    const search = !asOf && typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
     const invoiceConditions = [
       sql`${invoicesTable.clientId} = ${id}`,
     ];
@@ -320,11 +321,15 @@ router.get("/clients/:id/statement", async (req, res) => {
       invoiceConditions.push(sql`${invoicesTable.issueDate} <= ${toDate}`);
     }
 
-    const invoices = await getLocalDb()
+    const invoiceRows = await getLocalDb()
       .select()
       .from(invoicesTable)
       .where(and(...invoiceConditions))
       .orderBy(sql`${invoicesTable.issueDate} desc`);
+    const invoices = search ? invoiceRows.filter((invoice) =>
+      [invoice.invoiceNumber, invoice.importerExporterName, invoice.shipmentRef, invoice.billOfLading]
+        .some((value) => String(value ?? "").toLowerCase().includes(search))
+    ) : invoiceRows;
 
     const receiptConditions = [
       sql`${receiptsTable.clientId} = ${id}`,
@@ -407,7 +412,7 @@ router.get("/clients/:id/statement", async (req, res) => {
       for (const allocation of sqlite ? readReceiptAllocations(sqlite, receipt.id) : []) {
         if (addPaid(allocation.invoiceId, allocation.amount)) attributed += allocation.amount;
       }
-      if (!invoiceStatus) unappliedPaid += amount - attributed;
+      if (!invoiceStatus && !search) unappliedPaid += amount - attributed;
     }
 
     const invoicesWithItems = await Promise.all(

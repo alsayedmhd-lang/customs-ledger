@@ -40,6 +40,20 @@ window.addEventListener(
 );
 
 contextBridge.exposeInMainWorld("electronAPI", {
+  getLedgerHealthBackupStatus: () => ipcRenderer.invoke("ledger-health:backup-status"),
+  checkLedgerHealth: () => ipcRenderer.invoke("ledger-health:check"),
+  copyLedgerHealthReport: (report) => ipcRenderer.invoke("ledger-health:copy-report", report),
+  saveLedgerHealthReport: (report) => ipcRenderer.invoke("ledger-health:save-report", report),
+  onLedgerWindowMinimized: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on("ledger-health:window-minimized", listener);
+    return () => ipcRenderer.removeListener("ledger-health:window-minimized", listener);
+  },
+  onLedgerPrintFailure: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on("ledger-health:print-failed", listener);
+    return () => ipcRenderer.removeListener("ledger-health:print-failed", listener);
+  },
   getAppVersion: () => ipcRenderer.invoke("app:get-version"),
 
   getDeviceIdentity: () =>

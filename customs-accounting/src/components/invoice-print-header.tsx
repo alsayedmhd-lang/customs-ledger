@@ -1,3 +1,4 @@
+import { reportLedgerHealth } from "@/lib/ledger-health";
 import Barcode from "react-barcode";
 import { PrintTitleBlock } from "@/components/print-document-parts";
 
@@ -43,7 +44,7 @@ export default function InvoicePrintHeader({
             {showLogo && <img
               data-resizable-print-logo={resizeLogoHint ? "" : undefined}
               title={resizeLogoHint}
-              src={logoSrc}
+              src={logoSrc} data-ledger-print-asset="logo" onError={() => reportLedgerHealth("print-logo", "print")}
               alt={company.nameAr}
               style={{ height: `${company.logoSize || 45}px`, transform: `translateY(${(company.logoHeight ?? 0) - (company.invoiceLogoOffset ?? 0)}px)` }}
               className="w-auto object-contain opacity-95"

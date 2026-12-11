@@ -64,6 +64,7 @@ export interface Invoice {
   taxRate: number;
   taxAmount: number;
   total: number;
+  advancePayment?: number;
   notes?: string | null;
   shipmentRef?: string | null;
   billOfLading?: string | null;
@@ -147,6 +148,7 @@ export type ReceiptStatus = (typeof ReceiptStatus)[keyof typeof ReceiptStatus];
 export const ReceiptStatus = {
   draft: "draft",
   issued: "issued",
+  cancelled: "cancelled",
 } as const;
 
 export interface Receipt {
