@@ -225,43 +225,101 @@ function TxtInput({
   fullWidth?: boolean;
 }) {
   const [showCompletion, setShowCompletion] = useState(false);
-  const prefix = normalizeFilterText(value);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const query = normalizeFilterText(value);
 
-  const activeCompletion = showCompletion && prefix
-    ? suggestions.find((entry) => {
-        const normalizedEntry = normalizeFilterText(entry);
-        return entry && normalizedEntry.startsWith(prefix) &&
-          normalizedEntry.length > prefix.length;
-      })
-    : undefined;
+  const matches = useMemo(() => {
+    if (!showCompletion || !query) return [];
+
+    return uniqueTextOptions(suggestions).filter((entry) =>
+      normalizeFilterText(entry).includes(query)
+    );
+  }, [showCompletion, query, suggestions]);
+
+  const selectedIndex = Math.min(
+    activeIndex,
+    Math.max(0, matches.length - 1)
+  );
+
+  const selectSuggestion = (entry: string) => {
+    onChange(entry);
+    setShowCompletion(false);
+    setActiveIndex(0);
+  };
+
+  useEffect(() => {
+    const selected = listRef.current?.children[selectedIndex];
+
+    if (selected && listRef.current) {
+      const list = listRef.current;
+      const item = selected as HTMLElement;
+
+      if (item.offsetTop < list.scrollTop) {
+        list.scrollTop = item.offsetTop;
+      } else if (
+        item.offsetTop + item.offsetHeight >
+        list.scrollTop + list.clientHeight
+      ) {
+        list.scrollTop =
+          item.offsetTop + item.offsetHeight - list.clientHeight;
+      }
+    }
+  }, [selectedIndex, matches.length]);
 
   return (
     <div className={fullWidth ? "relative w-full min-w-0" : "relative w-24"}>
       <input
         type="text"
         value={value}
+        autoComplete="off"
+        aria-autocomplete="list"
         onChange={(event) => {
           const inputEvent = event.nativeEvent as InputEvent;
-          setShowCompletion(
-            !inputEvent.isComposing &&
-            inputEvent.inputType === "insertText" &&
-            event.currentTarget.selectionStart === event.currentTarget.value.length
-          );
+
           onChange(event.currentTarget.value);
+          setActiveIndex(0);
+          setShowCompletion(!inputEvent.isComposing);
         }}
-        onBlur={() => setShowCompletion(false)}
+        onCompositionEnd={() => {
+          setActiveIndex(0);
+          setShowCompletion(true);
+        }}
+        onBlur={() => {
+          setShowCompletion(false);
+          setActiveIndex(0);
+        }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return;
 
           if (event.key === "Escape") {
             setShowCompletion(false);
+            setActiveIndex(0);
             return;
           }
 
-          if (activeCompletion && (event.key === "Tab" || event.key === "Enter")) {
+          if (!matches.length) return;
+
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setActiveIndex((selectedIndex + 1) % matches.length);
+            return;
+          }
+
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setActiveIndex(
+              (selectedIndex - 1 + matches.length) % matches.length
+            );
+            return;
+          }
+
+          if (
+            event.key === "Enter" ||
+            (event.key === "Tab" && !event.shiftKey)
+          ) {
             if (event.key === "Enter") event.preventDefault();
-            onChange(activeCompletion);
-            setShowCompletion(false);
+            selectSuggestion(matches[selectedIndex]);
           }
         }}
         placeholder={placeholder}
@@ -269,20 +327,32 @@ function TxtInput({
           focus:outline-none focus:ring-1 focus:ring-primary/40 focus:border-primary"
       />
 
-      {activeCompletion && (
-        <button
-          type="button"
-          tabIndex={-1}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => {
-            onChange(activeCompletion);
-            setShowCompletion(false);
-          }}
-          className={`absolute start-0 top-full z-30 mt-1 ${fullWidth ? "w-full" : "max-w-56 min-w-full"} truncate rounded-md border border-border bg-background px-2 py-1.5 text-left text-xs shadow-lg`}
-          title={activeCompletion}
+      {matches.length > 0 && (
+        <div
+          ref={listRef}
+          role="listbox"
+          aria-label={placeholder}
+          className="absolute start-0 top-full z-50 mt-1 w-full max-h-48 overflow-y-auto overflow-x-hidden rounded-md border border-border bg-background shadow-lg"
         >
-          {activeCompletion}
-        </button>
+          {matches.map((entry, index) => (
+            <div
+              key={entry}
+              role="option"
+              aria-selected={index === selectedIndex}
+              onMouseDown={(event) => event.preventDefault()}
+              onMouseEnter={() => setActiveIndex(index)}
+              onClick={() => selectSuggestion(entry)}
+              className={`w-full cursor-pointer whitespace-normal break-words px-2 py-1.5 text-right text-xs border-b border-border/30 last:border-b-0 ${
+                index === selectedIndex
+                  ? "bg-primary/10 text-primary"
+                  : "bg-background"
+              }`}
+              title={entry}
+            >
+              {entry}
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );
@@ -1335,6 +1405,7 @@ export default function AccountingPage() {
                       <td className="px-1.5 py-1.5">
                         <TxtInput
                           value={e.driverName}
+                          fullWidth
                           suggestions={drivers}
                           onChange={(v) => setField(row, "driverName", v)}
                           placeholder={t("driver")}
