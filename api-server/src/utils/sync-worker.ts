@@ -899,7 +899,7 @@ async function findOnlineClientId(client: any, localClient: LocalClientRow) {
     );
   }
 
-  let onlineClientId = Array.from(matchedIds)[0] ?? null;
+  let onlineClientId: number | null = Array.from(matchedIds)[0] ?? null;
   if (!onlineClientId && normalizeText(localClient.name)) {
     const candidates = await client.query(
       `SELECT id,name,email,phone,tax_id FROM clients
@@ -1008,7 +1008,7 @@ function findLocalClientIdForOnlineClient(onlineClient: OnlineClientRow) {
     );
   }
 
-  let localClientId = Array.from(matchedIds)[0] ?? null;
+  let localClientId: number | null = Array.from(matchedIds)[0] ?? null;
   if (!localClientId && normalizeText(onlineClient.name)) {
     const candidates = (getLocalClients() || []).filter(row => normalizeText(row.name) === normalizeText(onlineClient.name));
     localClientId = matchClientNameFallback(candidates.map(row => ({ ...row, tax_id: row.taxId })), {
@@ -2249,6 +2249,7 @@ async function pushInvoiceCreate(client: any, invoice: LocalInvoiceRow, onlineCl
       toPgTimestamp(invoice.updatedAt) ?? new Date(),
     ]
   );
+  return undefined;
 }
 
 async function pushInvoiceUpdate(client: any, invoice: LocalInvoiceRow, onlineClientId: number, stats: SyncRunStats) {
@@ -2311,6 +2312,7 @@ async function pushInvoiceUpdate(client: any, invoice: LocalInvoiceRow, onlineCl
   if (!result.rowCount) {
     throw new Error(`Online invoice not found for update: ${invoice.invoiceNumber}`);
   }
+  return undefined;
 }
 
 async function getOnlineInvoiceId(client: any, invoiceNumber: string) {
@@ -2837,6 +2839,7 @@ async function pushReceipt(client: any, receipt: LocalReceiptRow, operation: str
     sqlite!.prepare("UPDATE customer_ledger SET reference_number=? WHERE receipt_id=? AND reference_type='receipt'").run(localNumber,receipt.id);
     receipt.receiptNumber=localNumber;
   })();
+  return undefined;
 }
 
 async function hasOnlineTable(client: any, tableName: string) {

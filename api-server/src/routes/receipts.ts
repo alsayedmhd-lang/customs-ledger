@@ -1051,9 +1051,7 @@ router.post("/receipts/import", requireAuth, async (req, res) => {
             skipped++;
             errors.push({
               receiptNumber,
-              reason: "errorEn" in remainingValidation
-                ? remainingValidation.errorEn ?? remainingValidation.error
-                : remainingValidation.error,
+              reason: remainingValidation.errorEn,
             });
             continue;
           }
