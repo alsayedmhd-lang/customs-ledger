@@ -3167,11 +3167,13 @@ ipcMain.handle("print-preview:open-external-window", async (_event, url) => {
   }
 });
 
-ipcMain.handle("save-current-page-pdf", async (event, fileName) => {
+ipcMain.handle("save-current-page-pdf", async (event, fileName, options) => {
   try {
     if (!mainWindow || mainWindow.isDestroyed()) {
       throw new Error("Main window not found");
     }
+
+    if (event.sender !== mainWindow.webContents) return { success: false, canceled: true };
 
     if (isInvoiceOutputPage(mainWindow) && !(await allowInvoiceOutput(mainWindow))) {
       return { success: false, canceled: true };
@@ -3200,6 +3202,7 @@ ipcMain.handle("save-current-page-pdf", async (event, fileName) => {
       printBackground: true,
       marginsType: 1,
       landscape: false,
+      preferCSSPageSize: options?.preferCSSPageSize === true,
     });
 
     fs.writeFileSync(filePath, pdfBuffer);

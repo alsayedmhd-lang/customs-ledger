@@ -1,0 +1,131 @@
+.ledger-table-export-report {
+  padding: 1rem;
+  background: white;
+  color: #172033;
+  font-size: 0.875rem;
+}
+
+.ledger-table-export-report h2 {
+  margin-bottom: 0.8rem;
+  font-size: 1.35rem;
+  font-weight: 700;
+}
+
+.ledger-table-export-description {
+  margin: 0 0 0.8rem;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+
+.ledger-table-export-report table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.ledger-table-export-report th,
+.ledger-table-export-report td {
+  padding: 0.3rem;
+  border: 1px solid #cbd5e1;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.ledger-table-export-report th {
+  background: #eff3f8;
+  font-weight: 700;
+}
+
+.ledger-table-export-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0 0 0.8rem;
+}
+
+.ledger-table-export-summary > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.6rem;
+  padding: 0.25rem 0.5rem;
+  background: #eff3f8;
+  border: 1px solid #cbd5e1;
+  break-inside: avoid;
+}
+
+.ledger-table-export-summary dd { font-weight: 700; }
+.ledger-table-export-summary dt { overflow-wrap: anywhere; }
+
+.ledger-table-export-totals {
+  break-inside: avoid;
+  font-weight: 700;
+}
+
+.ledger-table-export-totals th,
+.ledger-table-export-totals td {
+  background: #e2e8f0;
+  border-top-color: #94a3b8;
+}
+
+.ledger-table-export-summary > .ledger-table-export-grand-total {
+  background: #e2e8f0;
+  border-color: #94a3b8;
+  font-weight: 700;
+}
+
+.ledger-table-export-report .ledger-table-export-total-symbol {
+  text-align: start;
+  white-space: nowrap;
+}
+
+@page ledger-table-portrait {
+  size: A4 portrait;
+  margin: 10mm 8mm 12mm;
+  @bottom-center { content: counter(page) " / " counter(pages); }
+}
+
+@page ledger-table-landscape {
+  size: A4 landscape;
+  margin: 10mm 8mm 12mm;
+  @bottom-center { content: counter(page) " / " counter(pages); }
+}
+
+@media print {
+  body:has(> .ledger-table-export-preview) { overflow: visible !important; }
+
+  body:has(> .ledger-table-export-preview) > :not(.ledger-table-export-preview),
+  .ledger-table-export-preview > :not(.ledger-table-export-report) {
+    display: none !important;
+  }
+
+  .ledger-table-export-preview {
+    display: block !important;
+    position: static !important;
+    width: auto !important;
+    max-width: none !important;
+    height: auto !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+    transform: none !important;
+    translate: none !important;
+    animation: none !important;
+  }
+
+  .ledger-table-export-report {
+    padding: 0;
+    font-size: 9pt;
+    print-color-adjust: exact;
+  }
+
+  .ledger-table-export-portrait { page: ledger-table-portrait; }
+  .ledger-table-export-landscape { page: ledger-table-landscape; }
+  .ledger-table-export-report thead { display: table-header-group; }
+  .ledger-table-export-report tr { break-inside: avoid; }
+}

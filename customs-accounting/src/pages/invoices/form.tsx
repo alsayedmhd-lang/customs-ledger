@@ -45,7 +45,7 @@ import {
   getGetInvoiceQueryKey,
   CreateInvoiceRequestStatus,
 } from "@workspace/api-client-react";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, dateInputProps, formatDate, formatDateTime, dateDirection } from "@/lib/utils";
 import { fetchPrintAdvancePayments, getInvoicePaymentNoteGroups } from "@/lib/invoice-payment-notes";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
@@ -597,9 +597,9 @@ function DuplicateInvoiceWarning({ matches, kind, isAR }: {
             {" — "}{isAR ? "البيان" : "Declaration"}: <bdi>{match.shipmentRef || "—"}</bdi>
             <div className="mt-1">
               {isAR ? "أنشأها" : "Created by"}: {match.createdByName || (isAR ? "غير معروف" : "Unknown")}
-              {" — "}{isAR ? "وقت الإنشاء" : "Created at"}: {match.createdAt && !Number.isNaN(new Date(match.createdAt).getTime())
-                ? new Date(match.createdAt).toLocaleString(isAR ? "ar-QA" : "en-GB")
-                : (isAR ? "غير متوفر" : "Unavailable")}
+              {" — "}{isAR ? "وقت الإنشاء" : "Created at"}: <bdi dir={dateDirection(isAR ? "ar" : "en")}>{match.createdAt && !Number.isNaN(new Date(match.createdAt).getTime())
+                ? formatDateTime(match.createdAt, isAR ? "ar" : "en")
+                : (isAR ? "غير متوفر" : "Unavailable")}</bdi>
               {" — "}{isAR ? "إجمالي الفاتورة" : "Invoice total"}: {formatCurrency(match.invoiceTotal, undefined, isAR ? "ar" : "en")}
             </div>
           </li>
@@ -2543,7 +2543,7 @@ export default function InvoiceForm() {
                 )}
                 <div className="text-muted-foreground">
                   <bdi>{movement.receiptNumber}</bdi>{" · "}
-                  {movement.historical ? movement.date : new Date(movement.date).toLocaleString(lang)}
+                  <bdi dir={dateDirection(lang)}>{movement.historical ? formatDate(movement.date, lang) : formatDateTime(movement.date, lang)}</bdi>
                   {" · "}{movement.actor || (isAR ? "غير مسجّل" : "Unrecorded")}
                 </div>
               </li>
@@ -2879,7 +2879,7 @@ export default function InvoiceForm() {
                 {isAR ? "تاريخ الإصدار" : "Issue Date"}
               </label>
               <input
-                type="date"
+                type="date" {...dateInputProps(lang)}
                 {...register("issueDate")}
                 className={inputCls}
               />
@@ -2895,7 +2895,7 @@ export default function InvoiceForm() {
                 {isAR ? "تاريخ الاستحقاق" : "Due Date"}
               </label>
               <input
-                type="date"
+                type="date" {...dateInputProps(lang)}
                 {...register("dueDate")}
                 className={inputCls}
               />
@@ -3431,7 +3431,7 @@ export default function InvoiceForm() {
                   log.created_at ??
                   JSON.parse(log.changesJson || "{}")?.after?.invoice?.updatedAt ??
                   JSON.parse(log.changesJson || "{}")?.before?.invoice?.updatedAt;
-                const dateText = rawDate ? new Date(rawDate).toLocaleString("en-US") : "-";
+                const dateText = rawDate ? formatDateTime(rawDate, lang) : "-";
                 const actionLabel =
                   log.action === "created"
                     ? isAR ? "إنشاء الفاتورة" : "Invoice Created"
@@ -3458,7 +3458,7 @@ export default function InvoiceForm() {
                         </div>
                       </div>
                       <div className="shrink-0 text-xs text-muted-foreground">
-                        {dateText}
+                        <bdi dir={dateDirection(lang)}>{dateText}</bdi>
                       </div>
                     </div>
                     <div className="text-xs text-muted-foreground leading-6 break-words">
@@ -3532,7 +3532,7 @@ export default function InvoiceForm() {
                 JSON.parse(log.changesJson || "{}")?.before?.invoice?.updatedAt;
 
               const dateText = rawDate
-                ? new Date(rawDate).toLocaleString("en-US")
+                ? formatDateTime(rawDate, lang)
                 : "-";
 
               const actionLabel =
@@ -3579,7 +3579,7 @@ export default function InvoiceForm() {
                   </div>
 
                   <div className="min-w-0 text-xs text-muted-foreground break-words whitespace-normal md:text-start pl-2">
-                    {dateText}
+                    <bdi dir={dateDirection(lang)}>{dateText}</bdi>
                   </div>
                 </div>
               );

@@ -1,3 +1,4 @@
+import { formatPrintDate } from "@/lib/utils";
 import type { PrintLogoProps } from "@/components/print-logo-adjustment";
 import Barcode from "react-barcode";
 import { useCompanySettings, type CompanySettings } from "@/lib/company-settings-context";
@@ -270,7 +271,7 @@ export function StatementPrintHeader({
       <div className="border-b border-gray-400 px-6 py-2 bg-gray-50 relative z-10">
         <div className="flex items-center justify-between text-sm">
           <div className="font-bold text-gray-800" dir="ltr">
-            Date : <span className="font-mono">{dateText}</span>
+            Date : <bdi dir="ltr" className="font-mono">{dateText}</bdi>
           </div>
           <PrintTitleBlock
             visible={resolvedTitleVisible}
@@ -401,11 +402,7 @@ export function PrintDocumentFooter({
   const { settings } = usePrintSettings(override);
   const { lang } = useLanguage();
   const isAR = lang === "ar";
-  const dateText = new Date().toLocaleDateString(isAR ? "ar-EG-u-nu-latn" : "en-US", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
+  const dateText = formatPrintDate(new Date());
 
   const refLabel = kind === "invoice"
     ? (isAR ? "رقم الفاتورة" : "Invoice No")
@@ -428,7 +425,7 @@ export function PrintDocumentFooter({
       {settings.footerText && <div className="text-center text-xs text-gray-500 mt-1">{settings.footerText}</div>}
 
       <div className="text-center text-xs text-gray-400 mt-1">
-        {isAR ? "طبعت في" : "Printed at"}: {dateText}
+        {isAR ? "طبعت في" : "Printed at"}: <bdi dir="ltr">{dateText}</bdi>
         {" - "}{refLabel}: {reference}
         {kind === "statement" && typeof count === "number" ? ` - ${isAR ? "عدد الحركات" : "Entries"}: ${count}` : ""}
       </div>

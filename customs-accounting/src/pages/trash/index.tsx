@@ -15,7 +15,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useToast } from "@/hooks/use-toast";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatCurrency, formatDate, dateDirection } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 import { useLanguage } from "@/lib/language-context";
 
@@ -310,7 +310,7 @@ export default function TrashPage() {
                       <RowNumberCell value={rowIndex + 1} />
                       <td className={`${tdCls} font-mono font-bold text-primary`}>{inv.invoiceNumber}</td>
                       <td className={`${tdCls} font-medium`}>{inv.clientName}</td>
-                      <td className={`${tdCls} text-muted-foreground`}>{formatDate(inv.issueDate, lang)}</td>
+                      <td className={`${tdCls} text-muted-foreground`}><bdi dir={dateDirection(lang)}>{formatDate(inv.issueDate, lang)}</bdi></td>
                       <td className={`${tdCls} font-semibold`}>{formatCurrency(inv.total, undefined, lang)}</td>
                       <td className={tdCls}>
                         <span className={cn("inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold", statusColors[inv.status])}>
@@ -377,7 +377,7 @@ export default function TrashPage() {
                       <RowNumberCell value={rowIndex + 1} />
                       <td className={`${tdCls} font-mono font-bold text-primary`}>{rec.receiptNumber}</td>
                       <td className={`${tdCls} font-medium`}>{rec.clientName}</td>
-                      <td className={`${tdCls} text-muted-foreground`}>{formatDate(rec.receivedAt, lang)}</td>
+                      <td className={`${tdCls} text-muted-foreground`}><bdi dir={dateDirection(lang)}>{formatDate(rec.receivedAt, lang)}</bdi></td>
                       <td className={`${tdCls} font-semibold`}>{formatCurrency(rec.amount, undefined, lang)}</td>
                       <td className={`${tdCls} text-muted-foreground`}>{methodLabels[rec.paymentMethod] ?? rec.paymentMethod}</td>
                       <td className={tdCls}>{rec.status === "cancelled" ? (lang === "ar" ? "ملغى" : "Cancelled") : rec.status === "issued" ? (lang === "ar" ? "مقبوض" : "Received") : (lang === "ar" ? "مسودة" : "Draft")}</td>

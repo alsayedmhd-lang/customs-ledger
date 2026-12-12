@@ -21,7 +21,7 @@ import {
   getListInvoicesQueryKey,
   getGetInvoiceQueryKey,
 } from "@workspace/api-client-react";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, dateInputProps } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import { useLanguage } from "@/lib/language-context";
 import { ArrowRight, ArrowLeft, Save, Printer } from "lucide-react";
@@ -618,7 +618,7 @@ export default function ReceiptForm() {
 
             <div className="space-y-2">
               <Label>{tr("تاريخ السند", "Receipt date")} <span className="text-destructive">*</span></Label>
-              <Input type="date" {...register("receiptDate")} />
+              <Input type="date" {...dateInputProps(lang)} {...register("receiptDate")} />
               {errors.receiptDate && <p className="text-destructive text-xs">{errors.receiptDate.message}</p>}
             </div>
           </div>

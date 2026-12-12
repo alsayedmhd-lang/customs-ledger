@@ -149,11 +149,13 @@ function ProtectedRouter() {
         <Route path="/clients/:id" component={ClientDetail} />
         <Route path="/clients/:id/statement" component={ClientStatement} />
         <Route path="/invoices" component={InvoicesList} />
+        <Route path="/invoices/dashboard/:filter" component={InvoicesList} />
         <Route path="/invoices/new" component={InvoiceForm} />
         <Route path="/invoices/:id/edit" component={InvoiceForm} />
         <Route path="/invoices/:id/receipt" component={InvoiceReceipt} />
         <Route path="/statements" component={StatementsIndex} />
         <Route path="/receipts" component={ReceiptsList} />
+        <Route path="/receipts/dashboard/:filter" component={ReceiptsList} />
         <Route path="/receipts/new" component={ReceiptForm} />
         <Route path="/receipts/:id/edit" component={ReceiptForm} />
         <Route path="/receipts/:id/print" component={ReceiptPrint} />
@@ -161,6 +163,7 @@ function ProtectedRouter() {
         <Route path="/users" component={UsersPage} />
         <Route path="/users-management" component={UsersPage} />
         <Route path="/accounting" component={AccountingPage} />
+        <Route path="/accounting/dashboard/:filter" component={AccountingPage} />
         <Route path="/trash" component={TrashPage} />
         <Route path="/dev" component={DeveloperSettingsPage} />
         <Route path="/settings/developer" component={DeveloperSettingsPage} />

@@ -1,4 +1,4 @@
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatCurrency, formatDate, formatPrintDate } from "@/lib/utils";
 
 type PrintAdvancePayment = {
   amount: number;
@@ -35,13 +35,15 @@ export function getInvoicePaymentNoteGroups(
   advancePayments: InvoicePrintAdvancePayments | undefined,
   lang: "ar" | "en",
   currencySymbol: string | undefined,
+  forPrint = false,
 ) {
   const isAR = lang === "ar";
   const advanceNotes: string[][] = [];
   const formatAmount = (amount: number) => formatCurrency(amount, currencySymbol, lang);
+  const dateIsolate = forPrint || !isAR ? "\u2066" : "\u2067";
   const paymentLine = (payment: PrintAdvancePayment, label = isAR ? "دفعة مقدّمة" : "Advance payment") => [
     `${label} — \u2068${formatAmount(payment.amount)}\u2069`,
-    payment.date ? `${isAR ? "التاريخ" : "Date"} — \u2068${formatDate(payment.date, lang)}\u2069` : "",
+    payment.date ? `${isAR ? "التاريخ" : "Date"} — ${dateIsolate}${forPrint ? formatPrintDate(payment.date) : formatDate(payment.date, lang)}\u2069` : "",
     payment.receiptNumber ? `${isAR ? "سند قبض" : "Receipt"} \u2066${payment.receiptNumber}\u2069` : "",
   ];
 

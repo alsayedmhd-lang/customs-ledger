@@ -135,8 +135,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     }),
   openAttachmentFile: (payload) =>
     ipcRenderer.invoke("attachment:open-file", payload),
-  saveCurrentPagePDF: (fileName) =>
-    ipcRenderer.invoke("save-current-page-pdf", fileName),
+  saveCurrentPagePDF: (fileName, options) =>
+    ipcRenderer.invoke("save-current-page-pdf", fileName, options),
   openExternalPrintWindow: (url) =>
     ipcRenderer.invoke("print-preview:open-external-window", url),
   printDiagnosticsReport: () => ipcRenderer.invoke("diagnostics-report:print"),

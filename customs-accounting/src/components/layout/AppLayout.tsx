@@ -16,7 +16,7 @@ import {
   Menu,
   X,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, formatDate, dateDirection } from "@/lib/utils";
 import { useAuth } from "@/lib/auth-context";
 import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
@@ -200,7 +200,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
   const resolvedName = (isAR ? user?.displayNameAr : user?.displayNameEn) || user?.displayName || "";
   const roleLabel = getRoleLabel(user?.role, isAR);
   const initial = resolvedName?.charAt(0) ?? "م";
-  const todayStr = new Date().toLocaleDateString(lang === "ar" ? "ar-EG" : "en-US", {
+  const todayStr = formatDate(new Date(), lang, {
     weekday: "long", year: "numeric", month: "long", day: "numeric",
   });
   const isPrintRoute = location.includes("/print");
@@ -451,7 +451,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
               <Menu className="w-5 h-5" />
             </button>
             {/* Date */}
-            <span className="text-xs text-muted-foreground font-medium hidden sm:block">{todayStr}</span>
+            <span className="text-xs text-muted-foreground font-medium hidden sm:block"><bdi dir={dateDirection(lang)}>{todayStr}</bdi></span>
           </div>
           <div className="flex items-center gap-2">
             {/* Language toggle */}

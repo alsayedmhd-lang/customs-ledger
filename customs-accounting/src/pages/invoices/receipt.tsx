@@ -16,7 +16,7 @@ import { A4PrintShell } from "@/components/a4-print-shell";
 import InvoicePrintHeader from "@/components/invoice-print-header";
 import { PrintDocumentFooter } from "@/components/print-document-parts";
 import { fetchPrintAdvancePayments, getInvoicePaymentNoteGroups } from "@/lib/invoice-payment-notes";
-import { arabicNums, formatNumber } from "@/lib/utils";
+import { arabicNums, formatNumber, formatPrintDate } from "@/lib/utils";
 import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
 import { useAuth } from "@/lib/auth-context";
@@ -246,7 +246,7 @@ function InvoicePrintPreview({ invoiceId }: { invoiceId: number }) {
 
   const paymentRows = getInvoicePaymentNoteGroups(invoice.status === "paid" && advancePayments
     ? { ...advancePayments, direct: null }
-    : advancePayments, lang, currencySymbol);
+    : advancePayments, lang, currencySymbol, true);
   const printNotes = editedPrintNotes ?? invoice.notes ?? "";
   const hasInvoiceAdvance = invoice.status !== "paid" && Number(invoice.advancePayment ?? 0) > 0;
   const printedAdvance = showPaymentDetails && hasInvoiceAdvance ? Number(invoice.advancePayment) : 0;
@@ -592,7 +592,7 @@ const impExpValue =
           {([
             [
               { label: "Customer / العميل", value: invoice.clientName, mono: false },
-              { label: "Inv. Date / تاريخ الفاتورة", value: invoice.issueDate, mono: true },
+              { label: "Inv. Date / تاريخ الفاتورة", value: formatPrintDate(invoice.issueDate), mono: true },
             ],
             [
               { label: "Sales Man / المندوب", value: salesManName, mono: false },
@@ -644,7 +644,7 @@ const impExpValue =
 
               {invoice.dueDate && (
                 <div className="text-[9px] text-gray-400 mt-0.5 leading-tight">
-                  Due Date : <span className="font-mono text-gray-600">{invoice.dueDate}</span>
+                  Due Date : <bdi dir="ltr" className="font-mono text-gray-600">{formatPrintDate(invoice.dueDate)}</bdi>
                 </div>
               )}
             </div>
@@ -882,10 +882,7 @@ const impExpValue =
 
           <div className="text-center text-xs text-gray-400 mt-1">
             طُبعت في:{" "}
-            {new Date().toLocaleDateString(
-              lang === "ar" ? "ar-EG-u-nu-latn" : "en-US",
-              { year: "numeric", month: "long", day: "numeric" },
-            )}
+            <bdi dir="ltr">{formatPrintDate(new Date())}</bdi>
             {" — "}رقم الفاتورة: {invNum}
           </div>
         </div>

@@ -3,6 +3,7 @@ export {};
 declare global {
   interface Window {
     electronAPI?: {
+      saveCurrentPagePDF?: (fileName: string, options?: { preferCSSPageSize?: boolean }) => Promise<{ success: boolean; canceled?: boolean; error?: string; filePath?: string }>;
       getAppVersion?: () => Promise<string>;
       copyLedgerHealthReport?: (report: string) => Promise<boolean>;
       saveLedgerHealthReport?: (report: string) => Promise<"opened" | "saved" | "canceled" | "failed">;

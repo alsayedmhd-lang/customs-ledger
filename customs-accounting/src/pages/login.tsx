@@ -51,7 +51,7 @@ function OtpInput({ value, onChange }: { value: string; onChange: (v: string) =>
           onChange={(e) => handleChange(i, e.target.value)}
           onKeyDown={(e) => handleKeyDown(i, e)}
           onFocus={(e) => e.target.select()}
-          className="w-11 h-12 text-center text-xl font-bold bg-white/10 border-2 border-white/25 rounded-xl text-white outline-none focus:ring-2 focus:ring-blue-300/60 focus:border-blue-300 transition-all placeholder-white/20"
+          className="w-11 min-w-0 h-12 text-center text-xl font-bold bg-white/10 border-2 border-white/25 rounded-xl text-white outline-none focus:ring-2 focus:ring-blue-300/60 focus:border-blue-300 transition-all placeholder-white/20"
         />
       ))}
     </div>
@@ -522,7 +522,7 @@ export default function LoginPage() {
   }
 
   const inputCls =
-  "w-full px-4 py-3 bg-white/90 border border-slate-200 rounded-xl text-slate-900 placeholder-slate-400 outline-none focus:ring-2 focus:ring-blue-400/60 focus:border-blue-400 transition-all text-sm font-medium shadow-sm";
+  "w-full px-4 py-[var(--login-field-padding)] bg-white/90 border border-slate-200 rounded-xl text-slate-900 placeholder-slate-400 outline-none focus:ring-2 focus:ring-blue-400/60 focus:border-blue-400 transition-all text-sm font-medium shadow-sm";
   const loginMessageBaseClass = "mb-5 whitespace-pre-wrap rounded-2xl border px-4 py-3.5 text-[15px] font-medium leading-8 tracking-normal shadow-lg backdrop-blur-md";
   const loginMessageClass: Record<LoginMessageType, string> = {
     welcome: "border-cyan-200/30 bg-gradient-to-br from-emerald-400/20 via-cyan-400/10 to-blue-500/15 text-cyan-50 shadow-cyan-950/15",
@@ -533,7 +533,7 @@ export default function LoginPage() {
 
   return (
     <div
-      className="min-h-dvh flex items-center justify-center px-4 py-6 relative overflow-y-auto"
+      className="ledger-login relative flex min-h-dvh flex-col items-center px-4"
       dir={isAR ? "rtl" : "ltr"}
       style={{ background: loginTheme.pageBg }}
     >
@@ -542,21 +542,21 @@ export default function LoginPage() {
         initial={{ opacity: 0, y: 24 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.5, ease: "easeOut" }}
-        className="w-full max-w-[440px] relative z-10"
+        className="ledger-login-content relative z-10 my-auto w-full min-w-0 shrink-0"
       >
         {/* Company Logo & Name */}
-        <div className="text-center mb-6">
-          <div className="inline-flex flex-col items-center gap-3">
+        <div className="text-center mb-[var(--login-gap)] [overflow-wrap:anywhere]">
+          <div className="inline-flex max-w-full flex-col items-center gap-[var(--login-field-gap)]">
             <img
               src={logoSrc}
               alt="اسم الشركة "
-              className="w-36 h-36 sm:w-40 sm:h-40 scale-[1.05] -mb-2 object-contain drop-shadow-2xl"
+              className="ledger-login-logo object-contain drop-shadow-2xl"
               style={{ filter: logoShadow }}
               onError={(e) => { e.currentTarget.style.display = "none"; }}
             />
             <div>
               <h1
-                className="text-3xl font-black leading-tight tracking-wide"
+                className="text-[clamp(1.25rem,4vmin,1.875rem)] font-black leading-tight tracking-wide"
                 style={{ color: loginTheme.textMain }}
               >{isAR ? settings.nameAr || "اسم الشركة " : settings.nameEn || "Company Name"}</h1>
               <p
@@ -576,13 +576,13 @@ export default function LoginPage() {
           {/* ── LOGIN ── */}
           {mode === "login" && (
             <motion.div key="login" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-              className="rounded-3xl p-8 shadow-xl backdrop-blur-xl"
+              className="rounded-3xl p-[var(--login-card-padding)] shadow-xl backdrop-blur-xl"
               style={{
                 background: loginTheme.cardBg,
                 borderColor: loginTheme.cardBorder,
               }}
             >
-              <div className="flex items-center justify-between mb-6">
+              <div className="flex items-center justify-between mb-[var(--login-gap)]">
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-xl bg-blue-500/20"><LogIn className="w-5 h-5 text-blue-300" /></div>
                   <h2
@@ -696,7 +696,7 @@ export default function LoginPage() {
                       {licenseMessage}
                     </div>
                   )}
-<form onSubmit={handleLogin} className="space-y-4">
+<form onSubmit={handleLogin} className="space-y-[var(--login-field-gap)]">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-semibold uppercase tracking-wider"
                     style={{ color: loginTheme.textMuted }}>{isAR ? "اسم المستخدم" : "Username"}</label>
@@ -750,7 +750,7 @@ export default function LoginPage() {
                 </button>
               </form>
 
-              <div className="mt-5 pt-4 border-t border-white/10 space-y-3 text-center">
+              <div className="mt-[var(--login-gap)] pt-[var(--login-field-gap)] border-t border-white/10 space-y-[var(--login-field-gap)] text-center">
                 <button
                   type="button"
                   onClick={() => { setMode("forgot"); setForgotUsername(username); setError(""); }}
@@ -773,7 +773,7 @@ export default function LoginPage() {
           {/* ── REGISTER ── */}
           {mode === "register" && (
             <motion.div key="register" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-              className="rounded-3xl p-8 shadow-xl backdrop-blur-xl"
+              className="rounded-3xl p-[var(--login-card-padding)] shadow-xl backdrop-blur-xl"
               style={{
                 background: loginTheme.cardBg,
                 borderColor: loginTheme.cardBorder,
@@ -861,7 +861,7 @@ export default function LoginPage() {
           {/* ── REGISTERED SUCCESS ── */}
           {mode === "registered" && (
             <motion.div key="registered" initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }}
-              className="bg-white/10 backdrop-blur-xl border border-white/15 rounded-3xl p-8 shadow-2xl text-center"
+              className="bg-white/10 backdrop-blur-xl border border-white/15 rounded-3xl p-[var(--login-card-padding)] shadow-2xl text-center"
             >
               <div className="flex flex-col items-center gap-4 mb-6">
                 <div className="bg-emerald-500/20 p-4 rounded-2xl ring-1 ring-emerald-400/30">
@@ -886,7 +886,7 @@ export default function LoginPage() {
           {/* ── OTP ── */}
           {mode === "otp" && (
             <motion.div key="otp" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-              className="rounded-3xl p-8 shadow-xl backdrop-blur-xl"
+              className="rounded-3xl p-[var(--login-card-padding)] shadow-xl backdrop-blur-xl"
               style={{
                 background: loginTheme.cardBg,
                 borderColor: loginTheme.cardBorder,
@@ -954,13 +954,13 @@ export default function LoginPage() {
           {/* ── FORGOT PASSWORD ── */}
           {mode === "forgot" && (
             <motion.div key="forgot" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-              className="rounded-3xl p-8 shadow-xl backdrop-blur-xl"
+              className="rounded-3xl p-[var(--login-card-padding)] shadow-xl backdrop-blur-xl"
               style={{
                 background: loginTheme.cardBg,
                 borderColor: loginTheme.cardBorder,
               }}
             >
-              <div className="flex items-center justify-between mb-6">
+              <div className="flex items-center justify-between mb-[var(--login-gap)]">
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-xl bg-amber-500/20"><KeyRound className="w-5 h-5 text-amber-300" /></div>
                   <h2
@@ -1014,7 +1014,7 @@ export default function LoginPage() {
           {/* ── RESET OTP ── */}
           {mode === "reset-otp" && (
             <motion.div key="reset-otp" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-              className="rounded-3xl p-8 shadow-xl backdrop-blur-xl"
+              className="rounded-3xl p-[var(--login-card-padding)] shadow-xl backdrop-blur-xl"
               style={{
                 background: loginTheme.cardBg,
                 borderColor: loginTheme.cardBorder,
@@ -1075,7 +1075,7 @@ export default function LoginPage() {
           {/* ── NEW PASSWORD ── */}
           {mode === "new-password" && (
             <motion.div key="new-password" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }}
-              className="rounded-3xl p-8 shadow-xl backdrop-blur-xl"
+              className="rounded-3xl p-[var(--login-card-padding)] shadow-xl backdrop-blur-xl"
               style={{
                 background: loginTheme.cardBg,
                 borderColor: loginTheme.cardBorder,
@@ -1135,7 +1135,7 @@ export default function LoginPage() {
 
         </AnimatePresence>
 
-        <p className="text-center text-white/25 text-xs mt-6 font-medium">
+        <p className="text-center text-white/25 text-xs mt-[var(--login-gap)] font-medium [overflow-wrap:anywhere]">
           {loginFooterText}
                   </p>
         <p
@@ -1147,10 +1147,10 @@ export default function LoginPage() {
       </motion.div>
 
       {showDeveloperUnlockModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex overflow-y-auto bg-black/60 p-4 backdrop-blur-sm">
           <form
             onSubmit={handleDeveloperUnlock}
-            className="w-full max-w-sm rounded-2xl border border-white/15 bg-slate-950/95 p-6 shadow-2xl"
+            className="m-auto w-full max-w-sm rounded-2xl border border-white/15 bg-slate-950/95 p-[var(--login-card-padding)] shadow-2xl"
             dir="rtl"
           >
             <h2 className="mb-5 text-center text-xl font-bold text-white">دخول المطور</h2>

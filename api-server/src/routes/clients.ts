@@ -170,6 +170,36 @@ router.post("/clients", async (req, res) => {
   return undefined;
 });
 
+router.get("/clients/wallet-summary", requireAuth, async (req, res) => {
+  if (!sqlite) return res.sendStatus(503);
+  try {
+    const scope = await getClientScope(req);
+    if (scope && (!scope.clientId || scope.permissions?.canViewStatement === false
+        || scope.permissions?.canViewReceipts === false)) return res.sendStatus(403);
+    const role = req.user!.role;
+    const ownerId = role === "admin" || role === "supervisor" || scope ? null : req.user!.userId;
+    ensureAdvanceAllocationTables(sqlite);
+    const receipts = sqlite.prepare(`
+      SELECT wallet.id, wallet.amountCents - wallet.appliedCents AS availableCents
+      FROM (
+        SELECT r.id, ROUND(r.amount * 100) AS amountCents, COALESCE(SUM(a.amount_cents), 0) AS appliedCents
+        FROM receipts r
+        JOIN clients c ON c.id = r.client_id
+        LEFT JOIN advance_receipt_allocations a ON a.receipt_id = r.id
+        WHERE r.invoice_id IS NULL AND r.status = 'issued' AND r.deleted_at IS NULL
+          AND (@clientId IS NULL OR r.client_id = @clientId)
+          AND (@ownerId IS NULL OR r.created_by = @ownerId)
+        GROUP BY r.id
+      ) wallet
+      WHERE wallet.amountCents > wallet.appliedCents
+    `).all({ clientId: scope?.clientId ?? null, ownerId }) as { id: number; availableCents: number }[];
+    return res.json({ totalCents: receipts.reduce((sum, receipt) => sum + receipt.availableCents, 0), receipts });
+  } catch (error) {
+    console.error(error);
+    return res.sendStatus(500);
+  }
+});
+
 router.get("/clients/:id", async (req, res) => {
   try {
     const id = parseInt(String(req.params.id), 10);

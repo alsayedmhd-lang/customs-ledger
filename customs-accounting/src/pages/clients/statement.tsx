@@ -9,7 +9,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useState, useEffect } from "react";
 import { useParams, Link } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { formatCurrency, formatNumber, arabicNums, } from "@/lib/utils";
+import { formatCurrency, formatNumber, arabicNums, formatPrintDate } from "@/lib/utils";
 import { ArrowRight, ArrowLeft } from "lucide-react";
 import Barcode from "react-barcode";
 import { useLanguage } from "@/lib/language-context";
@@ -65,27 +65,6 @@ async function fetchClientStatement(id: number, fromDate = "", toDate = "", invo
   }
 
   return res.json();
-}
-
-const statementDateFormatter = new Intl.DateTimeFormat("en-GB", {
-  day: "2-digit",
-  month: "2-digit",
-  year: "numeric",
-});
-
-function formatStatementDate(value: string | null | undefined) {
-  if (!value) return "—";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : statementDateFormatter.format(date);
-}
-
-function formatDateYMD(value: string | null) {
-  if (!value) return "";
-  const normalized = value.trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(normalized)) return normalized.slice(0, 10);
-
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) ? normalized : parsed.toISOString().slice(0, 10);
 }
 
 export default function ClientStatement() {
@@ -152,12 +131,12 @@ export default function ClientStatement() {
   if (!statement) return <div className="p-8 text-center text-red-600">{isAR ? "كشف الحساب غير موجود" : "Statement not found"}</div>;
 
   const { client, invoices } = statement;
-  const today = new Date().toISOString();
+  const today = formatPrintDate(new Date());
   const statementRef = `ST-${client.id}-${new Date().getFullYear()}`;
   console.log("[STATEMENT DATE FILTER]", JSON.stringify({ fromDate, toDate }));
 
-  const fromDateText = formatDateYMD(fromDate);
-  const toDateText = formatDateYMD(toDate);
+  const fromDateText = formatPrintDate(fromDate);
+  const toDateText = formatPrintDate(toDate);
   const hasDateRange = !!fromDate && !!toDate;
 
   // Running balance table
@@ -334,7 +313,7 @@ export default function ClientStatement() {
               className="flex-1"
             />
             <div className="font-bold text-gray-800 text-left">
-              Date : <span className="font-mono">{new Date().toLocaleDateString("en-CA")}</span>
+              Date : <bdi dir="ltr" className="font-mono">{today}</bdi>
             </div>
           </div>
           <div className="flex justify-center py-1">
@@ -365,7 +344,7 @@ export default function ClientStatement() {
               <InvoiceStatusCaption value={invoiceStatus} />
               {asOf && (
                 <p className="mt-2 text-xs text-gray-600">
-                  {isAR ? "حتى تاريخ" : "Through date"} <bdi>{formatDateYMD(asOf)}</bdi>
+                  {isAR ? "حتى تاريخ" : "Through date"} <bdi dir="ltr">{formatPrintDate(asOf)}</bdi>
                 </p>
               )}
               {hasDateRange && (
@@ -484,7 +463,7 @@ export default function ClientStatement() {
                       </bdi>
                     </td>
                     <td className="py-2 px-2 text-gray-600 text-xs whitespace-nowrap">
-                      <bdi dir="ltr">{formatStatementDate(inv.issueDate)}</bdi>
+                      <bdi dir="ltr">{formatPrintDate(inv.issueDate)}</bdi>
                     </td>
                     <td className="py-2 px-2 text-center">
                       <span className={`text-xs ${STATUS_COLOR[inv.status] || ""}`}>
@@ -587,7 +566,7 @@ export default function ClientStatement() {
             <div className="text-center text-xs text-gray-500 mt-1">{settings.footerText}</div>
           )}
           <div className="text-center text-xs text-gray-400 mt-1">
-            طُبعت في: {new Date().toLocaleDateString(lang === "ar" ? "ar-EG-u-nu-latn" : "en-US", { year: "numeric", month: "long", day: "numeric" })}
+            طُبعت في: <bdi dir="ltr">{today}</bdi>
             {" — "}المرجع: {statementRef}
             {" — "}عدد الفواتير: {arabicNums(invoices.length, lang)}
           </div>

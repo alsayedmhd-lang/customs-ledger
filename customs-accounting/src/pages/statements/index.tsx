@@ -7,7 +7,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { Link } from "wouter";
 import { useListClients, useListInvoices, useListReceipts } from "@workspace/api-client-react";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatCurrency, formatDate, dateInputProps, dateDirection } from "@/lib/utils";
 import { BookOpen, FileText, TrendingDown, TrendingUp, User, Printer, Eye, EyeOff, Search } from "lucide-react";
 import { useLanguage } from "@/lib/language-context";
 
@@ -170,7 +170,7 @@ export default function StatementsIndex() {
             </div>
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span>{isAR ? "من" : "From"}</span>
-              <input type="date" dir="ltr" aria-label={isAR ? "من" : "From"}
+              <input type="date" {...dateInputProps(lang)} aria-label={isAR ? "من" : "From"}
                 value={fromDate} onChange={(e) => setFromDate(e.target.value)}
                 className="h-8 w-[140px] px-2 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20" />
             </label>
@@ -181,7 +181,7 @@ export default function StatementsIndex() {
             />
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <span>{isAR ? "إلى" : "To"}</span>
-              <input type="date" dir="ltr" aria-label={isAR ? "إلى" : "To"}
+              <input type="date" {...dateInputProps(lang)} aria-label={isAR ? "إلى" : "To"}
                 value={toDate} onChange={(e) => setToDate(e.target.value)}
                 className="h-8 w-[140px] px-2 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20" />
             </label>
@@ -254,7 +254,7 @@ export default function StatementsIndex() {
                       </span>
                     </td>
                     <td className="px-5 py-4 text-muted-foreground text-xs">
-                      {lastInvoice ? formatDate(lastInvoice.issueDate, lang) : "—"}
+                      {lastInvoice ? <bdi dir={dateDirection(lang)}>{formatDate(lastInvoice.issueDate, lang)}</bdi> : "—"}
                     </td>
                     <td className="px-5 py-4 font-mono font-semibold">{rowAmountsVisible(client.id) ? formatCurrency(totalInvoiced, currencySymbol, lang) : hidden}</td>
                     <td className="px-5 py-4 font-mono font-semibold text-emerald-600 dark:text-emerald-400">{rowAmountsVisible(client.id) ? formatCurrency(totalPaid, currencySymbol, lang) : hidden}</td>

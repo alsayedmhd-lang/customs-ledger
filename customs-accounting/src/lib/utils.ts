@@ -72,42 +72,52 @@ export function formatCurrency(
   return `${formatNumber(n, 2, language)} ${sym}`;
 }
 
-export function formatDate(
-  dateString: string | null | undefined,
-  lang: "ar" | "en",
-): string {
-  if (!dateString) return "—";
+export function dateDirection(language: DisplayLanguage): "rtl" | "ltr" {
+  return language === "ar" ? "rtl" : "ltr";
+}
 
-  try {
-    return new Intl.DateTimeFormat(
-      lang === "ar" ? "ar-EG-u-nu-latn" : "en-US",
-      {
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-      },
-    ).format(new Date(dateString));
-  } catch {
-    return dateString;
-  }
+export function dateInputProps(language: DisplayLanguage) {
+  return { dir: dateDirection(language), lang: displayLocale(language) };
+}
+
+export function formatDate(
+  value: string | Date | null | undefined,
+  language: DisplayLanguage,
+  options: Intl.DateTimeFormatOptions = { year: "numeric", month: "short", day: "numeric" },
+): string {
+  return formatCalendarDate(value, displayLocale(language), options);
+}
+
+export function formatPrintDate(value: string | Date | null | undefined): string {
+  return formatCalendarDate(value, "en-GB", {
+    year: "numeric", month: "2-digit", day: "2-digit",
+  });
+}
+
+function formatCalendarDate(
+  value: string | Date | null | undefined,
+  locale: string,
+  options: Intl.DateTimeFormatOptions,
+): string {
+  if (!value) return "—";
+
+  const date = parseDisplayDate(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+
+  return new Intl.DateTimeFormat(locale, {
+    ...options,
+    calendar: "gregory",
+    numberingSystem: "latn",
+  }).format(date);
 }
 
 export function formatDateTime(
   value: string | number | null | undefined,
   language: DisplayLanguage,
 ): string {
-  if (!value) return "—";
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-
-  return new Intl.DateTimeFormat(displayLocale(language), {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(date);
+  return formatDate(typeof value === "number" ? new Date(value) : value, language, {
+    year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+  });
 }
 
 /** Formats identifiers while preserving leading zeroes, e.g. 0001. */

@@ -3,11 +3,12 @@ import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } fr
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useEffect, useRef, useState } from "react";
-import { Link } from "wouter";
+import { Link, useParams } from "wouter";
+import { walletBalancesQuery } from "@/lib/dashboard-balances";
 import { motion } from "framer-motion";
 import { useListReceipts, useDeleteReceipt, getListReceiptsQueryKey, getListInvoicesQueryKey, getGetInvoiceQueryKey, useListClients } from "@workspace/api-client-react";
-import { useQueryClient } from "@tanstack/react-query";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { formatCurrency, formatDate, dateInputProps, dateDirection } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth-context";
 import { useLanguage } from "@/lib/language-context";
@@ -145,8 +146,12 @@ export default function ReceiptsList() {
     };
   }
 
-  const [fromDate, setFromDate] = useState(() => getDefaultDateRange().from);
-  const [toDate, setToDate] = useState(() => getDefaultDateRange().to);
+  const showUnallocated = useParams<{ filter?: string }>().filter === "unallocated";
+  const [unallocated, setUnallocated] = useState(showUnallocated);
+  const wallet = useQuery({ ...walletBalancesQuery(user?.id), enabled: unallocated && !!user });
+  const walletByReceipt = new Map(wallet.data?.receipts.map(receipt => [receipt.id, receipt.availableCents]));
+  const [fromDate, setFromDate] = useState(() => showUnallocated ? "" : getDefaultDateRange().from);
+  const [toDate, setToDate] = useState(() => showUnallocated ? "" : getDefaultDateRange().to);
   
   const [paymentMethodFilter, setPaymentMethodFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -181,6 +186,7 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
   receiptPartyName(receipt, clients ?? [], partyColumn);
 
   const filtered = (receipts ?? []).filter((r) => {
+    if (unallocated && !walletByReceipt.has(r.id)) return false;
     const q = search.toLowerCase();
     const receiptDate = String((r as any).receiptDate || (r as any).receivedAt || "").slice(0, 10);
     return (
@@ -196,6 +202,10 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
     );
   });
 
+  const displayAmount = (receipt: (typeof receipts)[number]) => unallocated
+    ? (walletByReceipt.get(receipt.id) ?? 0) / 100
+    : Number(receipt.amount) || 0;
+
   const receiptStatusTotals = [
     { status: "issued", color: "text-emerald-600 dark:text-emerald-400" },
     { status: "draft", color: "text-amber-600 dark:text-amber-400" },
@@ -203,7 +213,7 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
   ].map((entry) => ({
     ...entry,
     total: filtered.reduce((sum, receipt) =>
-      sum + (((receipt as any).status || "draft") === entry.status ? Number(receipt.amount) || 0 : 0), 0),
+      sum + (((receipt as any).status || "draft") === entry.status ? displayAmount(receipt) : 0), 0),
   }));
 
   const deleteAllocations = receiptAllocations(receipts?.find((receipt) => receipt.id === deleteId));
@@ -314,6 +324,15 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
         </div>
       </motion.div>
 
+      {unallocated && (
+        <div className="flex items-center gap-3">
+          <button type="button" onClick={() => setUnallocated(false)} className="rounded-full bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
+            {tr("الرصيد غير الموزّع", "Unallocated credit")} ×
+          </button>
+          {wallet.isPending && <span role="status">{tr("جارٍ التحميل", "Loading")}</span>}
+          {wallet.isError && <span role="alert" className="text-destructive">{tr("تعذّر تحميل الرصيد", "Could not load credit")}</span>}
+        </div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[minmax(200px,1fr)_140px_140px_150px_130px] gap-3">
         <div className="relative">
           <Search className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground w-4 h-4" />
@@ -324,8 +343,8 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
-        <Input className="h-10" type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-        <Input className="h-10" type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} />
+        <Input className="h-10" type="date" {...dateInputProps(lang)} value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
+        <Input className="h-10" type="date" {...dateInputProps(lang)} value={toDate} onChange={(e) => setToDate(e.target.value)} />
         <select
           value={paymentMethodFilter}
           onChange={(e) => setPaymentMethodFilter(e.target.value)}
@@ -450,7 +469,7 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
                     </td>
 
                     <td className="px-4 py-3 font-bold text-green-700">
-                      {showAmounts ? formatCurrency(receipt.amount, undefined, lang) : hidden}
+                      {showAmounts ? formatCurrency(displayAmount(receipt), undefined, lang) : hidden}
                     </td>
 
                     <td className="px-4 py-3">
@@ -478,7 +497,7 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
                       </span>
                     </td>
                     <td className="px-4 py-3 text-muted-foreground">
-                      {formatDate((receipt as any).receiptDate || (receipt as any).receivedAt, lang)}
+                      <bdi dir={dateDirection(lang)}>{formatDate((receipt as any).receiptDate || (receipt as any).receivedAt, lang)}</bdi>
                     </td>
 
                     <td className="px-4 py-3">

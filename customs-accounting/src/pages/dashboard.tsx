@@ -2,15 +2,15 @@ import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { motion } from "framer-motion";
 import { Link } from "wouter";
+import { accountingBalanceCents, invoiceBalancesQuery, walletBalancesQuery } from "@/lib/dashboard-balances";
 import {
   useListInvoices,
   useListClients,
-  useListReceipts,
 } from "@workspace/api-client-react";
-import { formatCurrency, formatDate, arabicNums } from "@/lib/utils";
+import { formatCurrency, formatDate, arabicNums, dateDirection } from "@/lib/utils";
 import {
   FileText, Users, DollarSign, AlertCircle, ArrowLeft, ArrowRight, TrendingUp, Eye, EyeOff,
-  BookOpen, Database, RefreshCw,
+  BookOpen, Database, RefreshCw, Clock, Wallet,
 } from "lucide-react";
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell,
@@ -21,6 +21,7 @@ import { useCompanySettings } from "@/lib/company-settings-context";
 
 interface AccountingRow {
   id: number;
+  status: string;
   subtotal: number;
   payments: number;
   transportation: number;
@@ -90,7 +91,6 @@ export default function Dashboard() {
   const { user, can } = useAuth();
   const { settings, logoSrc } = useCompanySettings();
   const { data: invoices, isLoading: loadingInvoices } = useListInvoices();
-  const { data: receipts = [] } = useListReceipts();
   const { data: clients } = useListClients();
   const { data: accountingRows = [] } = useQuery({
     queryKey: ["accounting"],
@@ -145,6 +145,21 @@ export default function Dashboard() {
     target === "online" ? enabledConnections?.onlineEnabled : enabledConnections?.internalEnabled
   );
   const [showAmounts, setShowAmounts] = useState(false);
+  const invoiceBalances = useQuery({
+    ...invoiceBalancesQuery(user?.id),
+    enabled: !!user && showAmounts,
+    refetchInterval: 60_000,
+  });
+  const walletBalance = useQuery({
+    ...walletBalancesQuery(user?.id),
+    enabled: !!user && showAmounts,
+    refetchInterval: 60_000,
+  });
+  const balanceValue = (amount: number | undefined, failed: boolean) =>
+    failed ? (isAR ? "تعذّر التحميل" : "Unavailable")
+      : amount === undefined ? "—"
+      : formatCurrency(amount, currencySymbol, lang);
+
   const [isDarkMode, setIsDarkMode] = useState(() =>
     document.documentElement.classList.contains("dark")
   );
@@ -160,54 +175,18 @@ export default function Dashboard() {
   }, []);
   const hidden = <span className="tracking-widest opacity-35 font-mono">••••••</span>;
 
-  const receivedByInvoice = new Map<number, number>();
-  for (const receipt of receipts) {
-    if (receipt.status !== "issued" || receipt.invoiceId == null) continue;
-    const invoiceId = Number(receipt.invoiceId);
-    receivedByInvoice.set(
-      invoiceId,
-      (receivedByInvoice.get(invoiceId) ?? 0) + Number(receipt.amount || 0),
-    );
-  }
-
-  const collectedForInvoice = (invoice: NonNullable<typeof invoices>[number]) =>
-    Number((invoice as { advancePayment?: number }).advancePayment ?? 0) +
-    (receivedByInvoice.get(invoice.id) ?? 0);
-
-  const totalOutstanding = (invoices ?? []).reduce((sum, invoice) => {
-    if (invoice.status !== "issued") return sum;
-    return sum + Math.max(0, Number(invoice.total || 0) - collectedForInvoice(invoice));
-  }, 0);
-  const totalCollected = (invoices ?? []).reduce((sum, invoice) => {
-    if (invoice.status !== "issued") return sum;
-    return sum + collectedForInvoice(invoice);
-  }, 0);
-  const totalUnpaidTransportation =
-  accountingRows.reduce(
-    (sum, row) =>
-      sum + (!row.transportationPaid ? Number(row.transportation || 0) : 0),
-    0,
-  );
-
-  const totalUnpaidLabor =
-  accountingRows.reduce(
-    (sum, row) =>
-      sum + (!row.laborPaid ? Number(row.labor || 0) : 0),
-    0,
-  );
-
-  const totalUnpaidOtherExpenses =
-  accountingRows.reduce(
-    (sum, row) =>
-      sum + (!row.otherExpensesPaid ? Number(row.otherExpenses || 0) : 0),
-    0,
-  );
-
-  const totalPaymentsUncollected = accountingRows.reduce((sum, row) => {
-    const invoice = invoices?.find((inv: typeof invoices[number]) => inv.id === row.id);
-    if (invoice?.status !== "issued") return sum;
-    return sum + Math.max(0, Number(row.payments || 0) - collectedForInvoice(invoice));
-  }, 0);
+  const balances = invoiceBalances.data;
+  const paidByInvoice = new Map(balances?.map(({ id, paidCents }) => [id, paidCents]));
+  const outstanding = balances?.filter(invoice => invoice.outstanding);
+  const overdue = balances?.filter(invoice => invoice.overdue);
+  const partiallyPaid = balances?.filter(invoice => invoice.partiallyPaid);
+  const remainingTotal = (rows: typeof balances) =>
+    rows?.reduce((sum, invoice) => sum + Math.round(invoice.remaining * 100), 0);
+  const partialRemaining = remainingTotal(partiallyPaid);
+  const partialPaid = partiallyPaid?.reduce((sum, invoice) => sum + invoice.paidCents, 0);
+  const accountingTotal = (field: Parameters<typeof accountingBalanceCents>[1]) =>
+    accountingRows.reduce((sum, row) => sum + accountingBalanceCents(row, field, paidByInvoice.get(row.id)), 0) / 100;
+  const canViewAccounting = user?.role !== "client" && (user?.role === "admin" || can("canViewAccounting"));
 
   // The invoice list uses descending local IDs; createdAt can be empty after imports.
   const recentInvoices = [...(invoices ?? [])]
@@ -249,7 +228,8 @@ export default function Dashboard() {
   const stats = [
     {
       title: t("outstanding"),
-      value: formatCurrency(totalOutstanding, currencySymbol, lang),
+      value: balanceValue(outstanding && (remainingTotal(outstanding) ?? 0) / 100, invoiceBalances.isError),
+      href: "/invoices/dashboard/outstanding",
       icon: AlertCircle,
       color: "bg-primary/70",
       bg: "bg-primary/10 dark:bg-primary/20",
@@ -258,7 +238,8 @@ export default function Dashboard() {
     },
     {
       title: t("payments"),
-      value: formatCurrency(totalPaymentsUncollected, currencySymbol, lang),
+      value: balanceValue(balances && accountingTotal("payments"), invoiceBalances.isError),
+      href: canViewAccounting ? "/accounting/dashboard/payments" : undefined,
       icon: DollarSign,
       color: "bg-primary/70",
       bg: "bg-blue-50 dark:bg-blue-950/30",
@@ -266,17 +247,42 @@ export default function Dashboard() {
       border: "border-border",
     },
     {
-      title: isAR ? "المحصّل" : "Collected",
-      value: formatCurrency(totalCollected, currencySymbol, lang),
-      icon: DollarSign,
+      title: isAR ? "متأخرات العملاء" : "Overdue Receivables",
+      value: balanceValue(overdue && (remainingTotal(overdue) ?? 0) / 100, invoiceBalances.isError),
+      href: "/invoices/dashboard/overdue",
+      icon: Clock,
       color: "bg-primary/70",
       bg: "bg-violet-50 dark:bg-violet-950/30",
       iconColor: "text-violet-600 dark:text-violet-400",
       border: "border-border",
     },
     {
+      title: isAR ? "مسدّدة جزئيًا" : "Partially Paid",
+      value: balanceValue(partialRemaining === undefined ? undefined : partialRemaining / 100, invoiceBalances.isError),
+      detail: !invoiceBalances.isError && partiallyPaid && partialPaid !== undefined
+        ? `${isAR ? "المسدّد" : "Paid"} ${formatCurrency(partialPaid / 100, currencySymbol, lang)} · ${arabicNums(partiallyPaid.length, lang)} ${isAR ? "فاتورة" : "invoices"}`
+        : undefined,
+      href: "/invoices/dashboard/partial",
+      icon: FileText,
+      color: "bg-primary/70",
+      bg: "bg-indigo-50 dark:bg-indigo-950/30",
+      iconColor: "text-indigo-600 dark:text-indigo-400",
+      border: "border-border",
+    },
+    {
+      title: isAR ? "رصيد العملاء غير الموزّع" : "Unallocated Client Credit",
+      value: balanceValue(walletBalance.data && walletBalance.data.totalCents / 100, walletBalance.isError),
+      href: "/receipts/dashboard/unallocated",
+      icon: Wallet,
+      color: "bg-primary/70",
+      bg: "bg-emerald-50 dark:bg-emerald-950/30",
+      iconColor: "text-emerald-600 dark:text-emerald-400",
+      border: "border-border",
+    },
+    {
       title: t("unpaidTransportation"),
-      value: formatCurrency(totalUnpaidTransportation, currencySymbol, lang),
+      value: formatCurrency(accountingTotal("transportation"), currencySymbol, lang),
+      href: canViewAccounting ? "/accounting/dashboard/transportation" : undefined,
       icon: TrendingUp,
       color: "bg-primary/70",
       bg: "bg-amber-50 dark:bg-amber-950/30",
@@ -285,7 +291,8 @@ export default function Dashboard() {
     },
     {
       title: t("unpaidLabor"),
-      value: formatCurrency(totalUnpaidLabor, currencySymbol, lang),
+      value: formatCurrency(accountingTotal("labor"), currencySymbol, lang),
+      href: canViewAccounting ? "/accounting/dashboard/labor" : undefined,
       icon: Users,
       color: "bg-primary/70",
       bg: "bg-cyan-50 dark:bg-cyan-950/30",
@@ -294,7 +301,8 @@ export default function Dashboard() {
     },
     {
       title: t("unpaidOtherExpenses"),
-      value: formatCurrency(totalUnpaidOtherExpenses, currencySymbol, lang),
+      value: formatCurrency(accountingTotal("otherExpenses"), currencySymbol, lang),
+      href: canViewAccounting ? "/accounting/dashboard/otherExpenses" : undefined,
       icon: FileText,
       color: "bg-primary/70",
       bg: "bg-rose-50 dark:bg-rose-950/30",
@@ -303,6 +311,7 @@ export default function Dashboard() {
     },
     {
       title: t("invoiceCount"),
+      href: "/invoices/dashboard/all",
       value: arabicNums(invoices?.length ?? 0, lang),
       icon: FileText,
       color: "bg-primary/70",
@@ -312,6 +321,7 @@ export default function Dashboard() {
     },
     {
       title: t("totalClients"),
+      href: "/clients",
       value: arabicNums(clients?.length ?? 0, lang),
       icon: Users,
       color: "bg-primary/70",
@@ -414,14 +424,17 @@ export default function Dashboard() {
             <motion.div
               key={s.title}
               variants={item}
-              className={`stat-card bg-card border ${s.border} rounded-2xl p-2 shadow-sm`}
+              className={`relative stat-card bg-card border ${s.border} rounded-2xl p-2 shadow-sm`}
             >
               <div className={`flex items-start justify-between ${s.bg} rounded-xl p-1.5`}>
                 <div className="flex-1">
-                  <p className="text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">{s.title}</p>
+                  <p className="text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
+                    {s.href ? <Link href={s.href} className="hover:underline focus-visible:underline after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-primary">{s.title}</Link> : s.title}
+                  </p>
                   <h3 className="text-xl font-semibold text-foreground tracking-tight">
                     {showAmounts ? s.value : hidden}
                   </h3>
+                  {showAmounts && s.detail && <p className="mt-1 text-xs text-muted-foreground">{s.detail}</p>}
                 </div>
                 <div className={`p-2 rounded-xl ${s.bg} flex-shrink-0`}>
                   <s.icon className={`w-5 h-5 ${s.iconColor}`} />
@@ -607,7 +620,7 @@ export default function Dashboard() {
                       </div>
                       <div className="min-w-0">
                         <p className="font-semibold text-sm text-foreground truncate">{invoice.clientName}</p>
-                        <p className="text-xs text-muted-foreground">{invoice.invoiceNumber} · {formatDate(invoice.issueDate, lang)}</p>
+                        <p className="text-xs text-muted-foreground">{invoice.invoiceNumber} · <bdi dir={dateDirection(lang)}>{formatDate(invoice.issueDate, lang)}</bdi></p>
                       </div>
                     </div>
                     <div className="text-end flex-shrink-0 ms-2">

@@ -1,11 +1,11 @@
-export async function savePdf(fileName: string) {
+export async function savePdf(fileName: string, options?: { preferCSSPageSize?: boolean }) {
   const safeName = fileName
     .replace(/[<>:"/\\|?*]+/g, "-")
     .replace(/\s+/g, " ")
     .trim();
 
-  if ((window as any).electronAPI?.saveCurrentPagePDF) {
-    return await (window as any).electronAPI.saveCurrentPagePDF(safeName);
+  if (window.electronAPI?.saveCurrentPagePDF) {
+    return await window.electronAPI.saveCurrentPagePDF(safeName, options);
   }
 
   const oldTitle = document.title;

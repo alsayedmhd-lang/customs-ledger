@@ -13,7 +13,7 @@ import {
   useDeleteClient,
   getListClientsQueryKey
 } from "@workspace/api-client-react";
-import { formatDate } from "@/lib/utils";
+import { formatDate, dateDirection } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { Plus, Search, Trash2, Eye, FileText } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
@@ -97,7 +97,7 @@ export default function ClientsList() {
                           {client.name}
                         </p>
                       </Link>
-                    <p className="text-xs text-muted-foreground">{t("addedOn")} {formatDate(client.createdAt, lang)}</p>
+                    <p className="text-xs text-muted-foreground">{t("addedOn")} <bdi dir={dateDirection(lang)}>{formatDate(client.createdAt, lang)}</bdi></p>
                   </td>
 
                   <td className="px-6 py-4">

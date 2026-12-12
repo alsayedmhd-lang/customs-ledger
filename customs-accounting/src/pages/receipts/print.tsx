@@ -11,7 +11,7 @@ import { ArrowRight, ArrowLeft } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
 import { PrintDocumentFooter, ReceiptPrintHeader } from "@/components/print-document-parts";
-import { formatNumber, formatDate } from "@/lib/utils";
+import { formatNumber, formatPrintDate } from "@/lib/utils";
 import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
 import { useAuth } from "@/lib/auth-context";
@@ -428,7 +428,7 @@ export default function ReceiptPrint() {
                   التاريخ
                 </td>
                 <td className="px-3 py-1.5 font-semibold text-gray-900 text-center border-l border-gray-200">
-                  {formatDate(receipt.receiptDate, lang)}
+                  <bdi dir="ltr">{formatPrintDate(receipt.receiptDate)}</bdi>
                 </td>
                 <td className="px-3 py-1.5 font-bold text-gray-400 text-left bg-gray-50 tracking-wide">
                   Date

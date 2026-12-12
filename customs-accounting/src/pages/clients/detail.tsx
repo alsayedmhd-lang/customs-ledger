@@ -7,7 +7,7 @@ import { describeDatePeriod } from "@/lib/date-period-description";
 import { useParams, Link } from "wouter";
 import { motion } from "framer-motion";
 import { useGetClient, useListInvoices, useListReceipts, useUpdateClient, getGetClientQueryKey } from "@workspace/api-client-react";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatCurrency, formatDate, dateInputProps, dateDirection } from "@/lib/utils";
 import { StatusBadge } from "../dashboard";
 import { Building2, Mail, Phone, MapPin, FileText, Printer, ArrowRight, ArrowLeft, Edit2 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -129,7 +129,7 @@ export default function ClientDetail() {
                 </tr></thead>
                 <tbody>{wallet.data.receipts.map((receipt) => (
                   <tr key={receipt.id} className="border-b">
-                    <td className="p-2"><bdi>{receipt.number}</bdi><div className="text-xs text-muted-foreground">{formatDate(receipt.date, lang)}</div></td>
+                    <td className="p-2"><bdi>{receipt.number}</bdi><div className="text-xs text-muted-foreground"><bdi dir={dateDirection(lang)}>{formatDate(receipt.date, lang)}</bdi></div></td>
                     <td className="p-2"><bdi>{formatCurrency(receipt.amountCents / 100, currencySymbol, lang)}</bdi></td>
                     <td className="p-2"><bdi>{formatCurrency(receipt.appliedCents / 100, currencySymbol, lang)}</bdi></td>
                     <td className="p-2"><bdi>{formatCurrency((receipt.amountCents - receipt.appliedCents) / 100, currencySymbol, lang)}</bdi></td>
@@ -262,13 +262,13 @@ export default function ClientDetail() {
               className="w-full px-3 py-2 bg-card border border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
             />
             <input
-              type="date"
+              type="date" {...dateInputProps(lang)}
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
               className="w-full px-3 py-2 bg-card border border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
             />
             <input
-              type="date"
+              type="date" {...dateInputProps(lang)}
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
               className="w-full px-3 py-2 bg-card border border-border rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
@@ -328,7 +328,7 @@ export default function ClientDetail() {
                         </Link>
                       </td>
                       <td className="px-6 py-4 break-words">{(inv as typeof inv & { importerExporterName?: string | null }).importerExporterName || "—"}</td>
-                      <td className="px-6 py-4">{formatDate(inv.issueDate, lang)}</td>
+                      <td className="px-6 py-4"><bdi dir={dateDirection(lang)}>{formatDate(inv.issueDate, lang)}</bdi></td>
                       <td className="px-6 py-4"><StatusBadge status={inv.status} /></td>
                       <td className="px-6 py-4 text-end font-mono font-medium">{formatCurrency(inv.total, currencySymbol, lang)}</td>
                     </tr>

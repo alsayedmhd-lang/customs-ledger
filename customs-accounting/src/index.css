@@ -147,6 +147,25 @@
   }
 }
 
+/* Fit the sign-in layout to the available window while keeping controls readable. */
+.ledger-login {
+  --login-gap: clamp(0.625rem, 2.5dvh, 1.5rem);
+  --login-field-gap: clamp(0.5rem, 1.8dvh, 1rem);
+  --login-card-padding: clamp(0.875rem, 3.4vmin, 2rem);
+  --login-field-padding: clamp(0.5rem, 1.35dvh, 0.75rem);
+  padding-block: var(--login-gap);
+  overflow-x: clip;
+}
+
+.ledger-login-content {
+  max-inline-size: clamp(21rem, 50dvh, 440px);
+}
+
+.ledger-login-logo {
+  inline-size: clamp(3.75rem, 16vmin, 10rem);
+  block-size: clamp(3.75rem, 16vmin, 10rem);
+}
+
 /* Sidebar styles */
 .app-sidebar {
   background: hsl(var(--sidebar-bg));
@@ -333,11 +352,49 @@
 }
 
 .ltr-input,
-input[type="date"],
 input[type="number"] {
   direction: ltr;
   text-align: left;
   unicode-bidi: plaintext;
+}
+
+input[type="date"] {
+  direction: ltr;
+  text-align: start;
+}
+
+input[type="date"][dir="rtl"] {
+  direction: rtl;
+}
+
+/* Display day, month, year from the reading edge in both languages. */
+input[type="date"][dir="rtl"]::-webkit-datetime-edit-fields-wrapper,
+input[type="date"][dir="ltr"]::-webkit-datetime-edit-fields-wrapper {
+  display: inline-grid;
+  grid-template-columns: repeat(5, max-content);
+  grid-auto-flow: column;
+  direction: ltr;
+}
+
+input[type="date"][dir="rtl"]::-webkit-datetime-edit-year-field {
+  grid-area: 1 / 1;
+}
+
+input[type="date"][dir="ltr"]::-webkit-datetime-edit-year-field {
+  grid-area: 1 / 5;
+}
+
+input[type="date"][dir="rtl"]::-webkit-datetime-edit-month-field,
+input[type="date"][dir="ltr"]::-webkit-datetime-edit-month-field {
+  grid-area: 1 / 3;
+}
+
+input[type="date"][dir="rtl"]::-webkit-datetime-edit-day-field {
+  grid-area: 1 / 5;
+}
+
+input[type="date"][dir="ltr"]::-webkit-datetime-edit-day-field {
+  grid-area: 1 / 1;
 }
 
 /* Print specific styles */

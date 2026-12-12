@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useAuth } from "@/lib/auth-context";
 import { useLanguage } from "@/lib/language-context";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, dateInputProps, formatDate, dateDirection } from "@/lib/utils";
 import {
   Eye,
   EyeOff,
@@ -310,7 +310,7 @@ return (
               {tr("من تاريخ", "From date")}
             </label>
             <input
-              type="date"
+              type="date" {...dateInputProps(lang)}
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
               className="w-full h-[38px] border border-border rounded-xl px-3 mt-1 text-sm bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
@@ -322,7 +322,7 @@ return (
               {tr("إلى تاريخ", "To date")}
             </label>
             <input
-              type="date"
+              type="date" {...dateInputProps(lang)}
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
               className="w-full h-[38px] border border-border rounded-xl px-3 mt-1 text-sm bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
@@ -485,7 +485,7 @@ return (
                     return (
                       <tr key={row.id} className="border-b border-border hover:bg-muted/50">
                         <RowNumberCell value={rowIndex + 1} />
-                        <td className="p-3">{row.entryDate}</td>
+                        <td className="p-3"><bdi dir={dateDirection(lang)}>{formatDate(row.entryDate, lang)}</bdi></td>
 
                         <td className="p-3">
                           {row.entryType === "invoice"

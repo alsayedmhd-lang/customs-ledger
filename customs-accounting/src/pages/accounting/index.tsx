@@ -1,3 +1,4 @@
+import { TableExport, type ExportColumn } from "@/components/table-export";
 import FeePaymentsReview from "./FeePaymentsReview";
 import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
 import { useListInvoices } from "@workspace/api-client-react";
@@ -23,9 +24,10 @@ import {
   Eye,
   EyeOff,
 } from "lucide-react";
-import { Link, useSearch } from "wouter";
+import { Link, useParams, useSearch } from "wouter";
+import { accountingBalanceCents, accountingBalanceFields, invoiceBalancesQuery } from "@/lib/dashboard-balances";
 import { useToast } from "@/hooks/use-toast";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, dateInputProps, formatDate, dateDirection } from "@/lib/utils";
 import { useLanguage } from "@/lib/language-context";
 import { useAuth } from "@/lib/auth-context";
 
@@ -452,6 +454,15 @@ export default function AccountingPage() {
   ), [searchInvoices]);
 
   const searchString = useSearch();
+  const { filter } = useParams<{ filter?: string }>();
+  const [balanceFilter, setBalanceFilter] = useState(() => accountingBalanceFields.find(field => field === filter));
+  const paymentBalances = useQuery({
+    ...invoiceBalancesQuery(user?.id),
+    enabled: balanceFilter === "payments" && !isClient && (user?.role === "admin" || can("canViewAccounting")),
+  });
+  const paidByInvoice = useMemo(() => new Map(
+    paymentBalances.data?.map(invoice => [invoice.id, invoice.paidCents]),
+  ), [paymentBalances.data]);
   const initialInvoice = useMemo(
     () => new URLSearchParams(searchString).get("invoice") ?? "",
     [searchString],
@@ -466,6 +477,7 @@ export default function AccountingPage() {
   const [statusFilter, setStatusFilter] = useState("");
   // نطاق التاريخ الافتراضي: من اول أشهر حتى اليوم
   const [dateFrom, setDateFrom] = useState(() => {
+    if (balanceFilter) return "";
     const date = new Date();
     date.setDate(1);
     //من 3 شهور حتى اليوم 
@@ -479,6 +491,7 @@ export default function AccountingPage() {
   });
 
   const [dateTo, setDateTo] = useState(() => {
+    if (balanceFilter) return "";
     const date = new Date();
 
     const year = date.getFullYear();
@@ -638,6 +651,7 @@ export default function AccountingPage() {
   const filtered = useMemo(
     () =>
       rows.filter((r) => {
+        if (balanceFilter && accountingBalanceCents(r, balanceFilter, paidByInvoice.get(r.id)) <= 0) return false;
         const e = edits[r.id] ?? rowToEdit(r);
 
         const invoiceNumber = normalizeFilterText(r.invoiceNumber);
@@ -675,6 +689,8 @@ export default function AccountingPage() {
       }),
     [
       rows,
+      balanceFilter,
+      paidByInvoice,
       invoiceSearchFields,
       search,
       clientFilter,
@@ -782,6 +798,7 @@ export default function AccountingPage() {
     [rows, edits],
   );
   const hasFilters =
+    balanceFilter ||
     search ||
     clientFilter ||
     driverFilter ||
@@ -790,6 +807,7 @@ export default function AccountingPage() {
     dateFrom ||
     dateTo;
   const clearFilters = () => {
+    setBalanceFilter(undefined);
     setSearch("");
     setClientFilter("");
     setDriverFilter("");
@@ -801,6 +819,40 @@ export default function AccountingPage() {
     setDateTo(localDate(now));
   };
 
+  const reportText = (ar: string, en: string) => lang === "ar" ? ar : en;
+  const paidLabel = (paid: boolean) => paid ? t("paid") : reportText("غير مسدد", "Unpaid");
+  const exportColumns: ExportColumn<AccountingRow>[] = [
+    { id: "index", label: "#", kind: "count", width: 6, value: (_row, index) => index + 1 },
+    { id: referenceColumn, label: referenceColumn === "invoiceNumber" ? t("invoiceNumber") : reportText("رقم البيان", "Declaration number"), width: 18, value: row => referenceColumn === "invoiceNumber" ? row.invoiceNumber : invoiceSearchFields.get(row.id)?.shipmentRef },
+    { id: "total", label: t("invoiceAmount"), kind: "amount", width: 14, value: row => row.total },
+    { id: partyColumn, label: partyColumn === "client" ? t("client") : reportText("المستورد/المصدر", "Importer/Exporter"), width: 22, value: row => partyColumn === "client" ? row.clientName : (invoiceSearchFields.get(row.id) as { importerExporterName?: string | null } | undefined)?.importerExporterName },
+    { id: "date", label: t("date"), kind: "date", width: 13, value: row => row.issueDate },
+    { id: "status", label: t("status"), width: 12, value: row => {
+      const status = invoiceStatuses.find(option => option.value === row.status);
+      return status ? t(status.value) : row.status;
+    } },
+    { id: "payments", label: t("payments"), kind: "amount", width: 14, value: row => row.payments },
+    { id: "transportation", label: t("transportation"), kind: "amount", width: 14, value: row => row.transportation },
+    { id: "transportationPaid", label: reportText("حالة سداد النقليات", "Transport status"), width: 13, value: row => paidLabel(row.transportationPaid) },
+    { id: "driver", label: t("driverName"), width: 18, value: row => row.driverName },
+    { id: "notes", label: t("Notes"), width: 25, value: row => row.Notes },
+    { id: "labor", label: t("labor"), kind: "amount", width: 14, value: row => row.labor },
+    { id: "laborPaid", label: reportText("حالة سداد العمال", "Labor status"), width: 13, value: row => paidLabel(row.laborPaid) },
+    { id: "otherExpenses", label: t("otherExpenses"), kind: "amount", width: 14, value: row => row.otherExpenses },
+    { id: "otherExpensesPaid", label: reportText("حالة سداد المصاريف", "Expense status"), width: 13, value: row => paidLabel(row.otherExpensesPaid) },
+    { id: "income", label: t("income"), kind: "amount", width: 14, value: row => calcIncome(row, rowToEdit(row)) },
+  ];
+  const exportStatus = invoiceStatuses.find(option => option.value === statusFilter);
+  const exportFilters = [
+    describeDatePeriod(dateFrom, dateTo, lang),
+    search && `${reportText("بحث", "Search")}: ${search}`,
+    clientFilter && `${t("client")}: ${clientFilter}`,
+    driverFilter && `${t("driverName")}: ${driverFilter}`,
+    locationFilter && `${t("Notes")}: ${locationFilter}`,
+    exportStatus ? t(exportStatus.value) : "",
+    balanceFilter ? t(({ payments: "payments", transportation: "unpaidTransportation", labor: "unpaidLabor", otherExpenses: "unpaidOtherExpenses" } as const)[balanceFilter]) : "",
+  ];
+
   const summaryCards = [
     {
       label: lang === "ar" ? "إجمالي الفواتير غير المدفوعة" : "Unpaid invoices total",
@@ -811,7 +863,9 @@ export default function AccountingPage() {
     },
     {
       label: t("payments"),
-      value: filtered.reduce((sum, row) => sum + (row.status === "paid" ? 0 : p(getEdit(row).payments)), 0),
+      value: balanceFilter === "payments"
+        ? filtered.reduce((sum, row) => sum + accountingBalanceCents(row, "payments", paidByInvoice.get(row.id)), 0) / 100
+        : filtered.reduce((sum, row) => sum + (row.status === "paid" ? 0 : p(getEdit(row).payments)), 0),
       color: "text-blue-500",
       bg: "bg-blue-50/60 dark:bg-blue-900/15",
       icon: "💳",
@@ -899,7 +953,9 @@ export default function AccountingPage() {
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <TableExport storageKey="accounting" title={t("accounting")} filters={exportFilters}
+            rows={filtered} columns={exportColumns} lang={lang} fromDate={dateFrom} toDate={dateTo} showAmounts={showAmounts} hasUnsavedChanges={anyDirty} />
           <button
             onClick={() => {
               setShowAmounts((v) => !v);
@@ -976,8 +1032,18 @@ export default function AccountingPage() {
           >
             <Filter className="h-4 w-4 text-primary" />
             <span>{lang === "ar" ? "البحث" : "Search"}</span>
-            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo].filter(Boolean).length}</span>}
+            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo, balanceFilter].filter(Boolean).length}</span>}
           </button>
+          {balanceFilter && (
+            <button type="button" onClick={() => setBalanceFilter(undefined)}
+              className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
+              {t(({ payments: "payments", transportation: "unpaidTransportation", labor: "unpaidLabor", otherExpenses: "unpaidOtherExpenses" } as const)[balanceFilter])} ×
+            </button>
+          )}
+          {balanceFilter === "payments" && paymentBalances.isError && (
+            <span role="alert" className="text-xs text-destructive">{lang === "ar" ? "تعذّر تحميل المدفوعات" : "Could not load payments"}</span>
+          )}
+
 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2"><div className="relative min-w-[220px] flex-1 sm:min-w-[280px]">
               <Search className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <input autoComplete="off" name="ledger-accounting-search"
@@ -986,13 +1052,13 @@ export default function AccountingPage() {
                 value={search} onChange={(e) => setSearch(e.target.value)}
                 className="h-8 w-full ps-3 pe-9 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20" />
             </div><label className="flex items-center gap-1.5 text-xs text-muted-foreground"><span>{lang === "ar" ? "من" : "From"}</span><input
-                      type="date" dir="ltr" aria-label={lang === "ar" ? "من" : "From"}
+                      type="date" {...dateInputProps(lang)} aria-label={lang === "ar" ? "من" : "From"}
                       value={dateFrom}
                       onChange={(e) => setDateFrom(e.target.value)}
                       className="h-8 w-[140px] px-2 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
                     /></label>
 <label className="flex items-center gap-1.5 text-xs text-muted-foreground"><span>{lang === "ar" ? "إلى" : "To"}</span><input
-                      type="date" dir="ltr" aria-label={lang === "ar" ? "إلى" : "To"}
+                      type="date" {...dateInputProps(lang)} aria-label={lang === "ar" ? "إلى" : "To"}
                       value={dateTo}
                       onChange={(e) => setDateTo(e.target.value)}
                       className="h-8 w-[140px] px-2 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
@@ -1354,9 +1420,7 @@ export default function AccountingPage() {
                         </div>
                       </td>
                       <td className="px-3 py-1.5 whitespace-nowrap text-muted-foreground">
-                        {new Date(row.issueDate).toLocaleDateString(
-                          lang === "ar" ? "ar-EG-u-nu-latn" : "en-US",
-                        )}
+                        <bdi dir={dateDirection(lang)}>{formatDate(row.issueDate, lang, { year: "numeric", month: "numeric", day: "numeric" })}</bdi>
                       </td>
 
                       {/* payments المدفوعات */}

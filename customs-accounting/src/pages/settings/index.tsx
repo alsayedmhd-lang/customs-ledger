@@ -23,7 +23,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings, DEFAULT_SETTINGS, type CompanySettings } from "@/lib/company-settings-context";
 import { useToast } from "@/hooks/use-toast";
-import { cn } from "@/lib/utils";
+import { cn, formatPrintDate } from "@/lib/utils";
 import {
   Building2, Globe, Phone, Mail, MapPin, Hash, Upload, Save, RefreshCw,
   Stamp, Eye, EyeOff, Shield, Printer, Info, Image, RotateCcw, User,
@@ -35,17 +35,6 @@ import { useDisplaySettings, COLOR_PRESETS, SIDEBAR_COLOR_PRESETS, type PrimaryC
 
 type TabId = "preview" | "backup" | "company" | "branding" | "print" | "display" | "update";
 const API_BASE = `${import.meta.env.VITE_API_BASE_URL}/api`;
-
-const formatDateYMD = (value: Date | string | null | undefined = new Date()) => {
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
-  if (!value) return new Date().toISOString().slice(0, 10);
-
-  const normalized = String(value).trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(normalized)) return normalized.slice(0, 10);
-
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) ? normalized : parsed.toISOString().slice(0, 10);
-};
 
 function Section({ icon: Icon, title, color, children, contentClassName, defaultOpen = false }: {
   icon: React.ElementType; title: string; color: string; children: React.ReactNode; contentClassName?: string; defaultOpen?: boolean;
@@ -168,7 +157,7 @@ function SettingsPrintPreviews({
 }) {
   const override = { settings, logoSrc, stampSrc, watermarkSrc };
   const receiverSignature = settings.receiverSignatureBase64;
-  const today = formatDateYMD();
+  const today = formatPrintDate(new Date());
   const previewStorageKey = "settings_preview_active";
   const previewWidthsStorageKey = "settings_preview_document_widths";
   const previewHeightsStorageKey = "settings_preview_document_heights";
@@ -419,14 +408,14 @@ function SettingsPrintPreviews({
                 <tbody>
                   <tr className="border-b border-dashed border-gray-300">
                     <td className="py-2 px-2 text-center font-mono text-xs">001</td>
-                    <td className="py-2 px-3">{today}</td>
+                    <td className="py-2 px-3"><bdi dir="ltr">{today}</bdi></td>
                     <td className="py-2 px-3 font-semibold">فاتورة رقم INV-PREVIEW</td>
                     <td className="py-2 px-2 text-left font-mono font-bold">4,750.00</td>
                     <td className="py-2 px-2 text-left font-mono text-gray-300">—</td>
                   </tr>
                   <tr className="border-b border-dashed border-gray-300">
                     <td className="py-2 px-2 text-center font-mono text-xs">002</td>
-                    <td className="py-2 px-3">{today}</td>
+                    <td className="py-2 px-3"><bdi dir="ltr">{today}</bdi></td>
                     <td className="py-2 px-3 font-semibold">سند قبض RV-PREVIEW</td>
                     <td className="py-2 px-2 text-left font-mono text-gray-300">—</td>
                     <td className="py-2 px-2 text-left font-mono font-bold text-green-700">1,250.00</td>
@@ -493,14 +482,14 @@ function SettingsPrintPreviews({
                 <tbody>
                   <tr className="border-b border-dashed border-gray-300">
                     <td className="py-2 px-2 text-center font-mono text-xs">001</td>
-                    <td className="py-2 px-3">{today}</td>
+                    <td className="py-2 px-3"><bdi dir="ltr">{today}</bdi></td>
                     <td className="py-2 px-3 font-semibold">فاتورة رقم INV-PREVIEW</td>
                     <td className="py-2 px-2 text-left font-mono font-bold">4,750.00</td>
                     <td className="py-2 px-2 text-left font-mono text-gray-300">-</td>
                   </tr>
                   <tr className="border-b border-dashed border-gray-300">
                     <td className="py-2 px-2 text-center font-mono text-xs">002</td>
-                    <td className="py-2 px-3">{today}</td>
+                    <td className="py-2 px-3"><bdi dir="ltr">{today}</bdi></td>
                     <td className="py-2 px-3 font-semibold">سند قبض RV-PREVIEW</td>
                     <td className="py-2 px-2 text-left font-mono text-gray-300">-</td>
                     <td className="py-2 px-2 text-left font-mono font-bold text-green-700">1,250.00</td>

@@ -17,6 +17,7 @@ import { PrintDocumentFooter, PrintTitleBlock, StatementPrintHeader } from "@/co
 import { useAuth } from "@/lib/auth-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
 import { useLanguage } from "@/lib/language-context";
+import { formatPrintDate } from "@/lib/utils";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL;
 
@@ -194,9 +195,9 @@ export default function CustomerLedgerPrintPage() {
 
   const clientAddress = client.address || client.city || "";
 
-  const today = formatDateYMD();
-  const fromDateText = formatDateYMD(from);
-  const toDateText = formatDateYMD(to);
+  const today = formatPrintDate(new Date());
+  const fromDateText = formatPrintDate(from);
+  const toDateText = formatPrintDate(to);
 
   const totalDebit = rows.reduce((sum: number, row: any) => sum + Number(row.debit || 0), 0);
   const totalCredit = rows.reduce((sum: number, row: any) => sum + Number(row.credit || 0), 0);
@@ -274,8 +275,8 @@ export default function CustomerLedgerPrintPage() {
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       const fileName = isAR
-        ? `كشف-ملخص-الحساب-${clientName}-${fromDateText}-${toDateText}.xlsx`
-        : `Customer-Ledger-${clientName}-${fromDateText}-${toDateText}.xlsx`;
+        ? `كشف-ملخص-الحساب-${clientName}-${formatDateYMD(from)}-${formatDateYMD(to)}.xlsx`
+        : `Customer-Ledger-${clientName}-${formatDateYMD(from)}-${formatDateYMD(to)}.xlsx`;
       link.href = url;
       link.download = fileName.replace(/[\/\\:*?"<>|]/g, "-");
       link.click();
@@ -449,7 +450,7 @@ export default function CustomerLedgerPrintPage() {
         <div className="hidden">
           <div className="flex items-center justify-between text-sm">
             <div className="font-bold text-gray-800" dir="ltr">
-              Date : <span className="font-mono">{today}</span>
+              Date : <bdi dir="ltr" className="font-mono">{today}</bdi>
             </div>
 
             <PrintTitleBlock
@@ -509,7 +510,7 @@ export default function CustomerLedgerPrintPage() {
                     من تاريخ / From Date
                     </div>
                     <div className="mt-1 font-mono text-gray-900">
-                    {fromDateText}
+                    <bdi dir="ltr">{fromDateText}</bdi>
                     </div>
                 </div>
 
@@ -518,7 +519,7 @@ export default function CustomerLedgerPrintPage() {
                     إلى تاريخ / To Date
                     </div>
                     <div className="mt-1 font-mono text-gray-900">
-                    {toDateText}
+                    <bdi dir="ltr">{toDateText}</bdi>
                     </div>
                 </div>
                 </div>
@@ -610,7 +611,7 @@ export default function CustomerLedgerPrintPage() {
                       </td>
 
                       <td className="py-2 px-3 text-gray-600">
-                        {formatDateYMD(row.entryDate)}
+                        <bdi dir="ltr">{formatPrintDate(row.entryDate)}</bdi>
                       </td>
 
                       <td className="py-2 px-3 font-semibold text-gray-800">
@@ -724,7 +725,7 @@ export default function CustomerLedgerPrintPage() {
           )}
 
           <div className="text-center text-xs text-gray-400 mt-1">
-            طُبعت في: {today}
+            طُبعت في: <bdi dir="ltr">{today}</bdi>
             {" — "}المرجع: {statementRef}
             {" — "}عدد الحركات: {rows.length}
           </div>

@@ -527,45 +527,24 @@ router.get("/invoices", requireAuth, async (req, res) => {
       .orderBy(desc(invoicesTable.id));
     }
 
-    if (req.query.paymentFilterIds === "1" && !sqlite) return res.sendStatus(503);
+    const outstanding = req.query.outstanding === "1";
     const overdue = req.query.overdue === "1";
-    const todayInQatar = overdue ? new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Qatar", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()) : "";
-    if (sqlite && (req.query.partiallyPaid === "1" || req.query.hasCredit === "1" || overdue)) {
-      const db = sqlite;
-      ensureAdvanceAllocationTables(db);
-      const invoicePayments = db.prepare(`
-        SELECT COALESCE(SUM(amount), 0) AS amount FROM receipts
-        WHERE invoice_id = ? AND status = 'issued' AND deleted_at IS NULL
-      `);
-      const customersWithCredit = req.query.hasCredit === "1" ? new Set((db.prepare(`
-        SELECT DISTINCT r.client_id AS id FROM receipts r
-        WHERE r.invoice_id IS NULL AND r.status = 'issued' AND r.deleted_at IS NULL
-          AND ROUND(r.amount * 100) > COALESCE((
-            SELECT SUM(a.amount_cents) FROM advance_receipt_allocations a WHERE a.receipt_id = r.id
-          ), 0)
-      `).all() as { id: number }[]).map(({ id }) => id)) : null;
-      rows = rows.filter(({ invoices: invoice }) => {
-        if (customersWithCredit && !customersWithCredit.has(invoice.clientId)) return false;
-        if (req.query.partiallyPaid !== "1" && !overdue) return true;
-        if (overdue && (!invoice.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(invoice.dueDate.slice(0, 10)) ||
-            invoice.dueDate.slice(0, 10) >= todayInQatar)) return false;
-        if (invoice.status !== "issued") return false;
-        const direct = invoicePayments.get(invoice.id) as { amount: number };
-        const paid = Math.round((Number(invoice.advancePayment ?? 0) + direct.amount) * 100)
-          + readAllocatedReceiptCents(db, invoice.id);
-        return (req.query.partiallyPaid !== "1" || paid > 0) && paid < Math.round(getOriginalInvoiceTotal(invoice) * 100);
-      });
-      if (req.query.paymentFilterIds === "1") return res.json(rows.map(({ invoices }) => invoices.id));
-    }
+    const partiallyPaid = req.query.partiallyPaid === "1";
+    const paymentSummaries = req.query.paymentSummaries === "1";
+    const filterIds = req.query.paymentFilterIds === "1";
+    if (!sqlite && (filterIds || paymentSummaries)) return res.sendStatus(503);
 
-    if (req.query.paymentSummaries === "1") {
-      if (!sqlite) return res.sendStatus(503);
+    if (sqlite && (filterIds || paymentSummaries || partiallyPaid || outstanding || overdue || req.query.hasCredit === "1")) {
       const db = sqlite;
       ensureAdvanceAllocationTables(db);
+      const today = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: "Asia/Qatar", year: "numeric", month: "2-digit", day: "2-digit",
+      }).format(new Date());
       const payments = db.prepare(`
         SELECT SUM(amount) AS paid, MAX(date) AS lastPaymentDate FROM (
           SELECT r.amount, r.receipt_date AS date FROM receipts r
-          WHERE r.invoice_id = @id AND r.client_id = @clientId AND r.status = 'issued' AND r.deleted_at IS NULL
+          WHERE r.invoice_id = @id AND (r.client_id = @clientId OR r.client_id IS NULL)
+            AND r.status = 'issued' AND r.deleted_at IS NULL
           UNION ALL
           SELECT a.amount_cents / 100.0, r.receipt_date
           FROM advance_receipt_allocations a JOIN receipts r ON r.id = a.receipt_id
@@ -578,14 +557,39 @@ router.get("/invoices", requireAuth, async (req, res) => {
           WHERE @advance > 0
         )
       `);
-      return res.json(rows.map(({ invoices: invoice }) => {
-        const payment = payments.get({ id: invoice.id, clientId: invoice.clientId, advance: Number(invoice.advancePayment ?? 0) }) as { paid: number | null; lastPaymentDate: string | null };
+      const customersWithCredit = req.query.hasCredit === "1" ? new Set((db.prepare(`
+        SELECT DISTINCT r.client_id AS id FROM receipts r
+        WHERE r.invoice_id IS NULL AND r.status = 'issued' AND r.deleted_at IS NULL
+          AND ROUND(r.amount * 100) > COALESCE((
+            SELECT SUM(a.amount_cents) FROM advance_receipt_allocations a WHERE a.receipt_id = r.id
+          ), 0)
+      `).all() as { id: number }[]).map(({ id }) => id)) : null;
+      const summaries = rows.map(({ invoices: invoice }) => {
+        const payment = payments.get({
+          id: invoice.id, clientId: invoice.clientId, advance: Number(invoice.advancePayment ?? 0),
+        }) as { paid: number | null; lastPaymentDate: string | null };
         const totalCents = Math.round(getOriginalInvoiceTotal(invoice) * 100);
         const paidCents = Math.round(Number(payment.paid ?? 0) * 100);
-        return { id: invoice.id, lastPaymentDate: payment.lastPaymentDate,
-          remaining: Math.max(0, totalCents - paidCents) / 100,
-          partiallyPaid: invoice.status === "issued" && paidCents > 0 && paidCents < totalCents };
-      }));
+        const issued = invoice.status === "issued";
+        const remainingCents = Math.max(0, totalCents - paidCents);
+        const dueDate = invoice.dueDate?.slice(0, 10) ?? "";
+        return {
+          invoice, id: invoice.id, lastPaymentDate: payment.lastPaymentDate,
+          paidCents, remaining: remainingCents / 100,
+          outstanding: issued && remainingCents > 0,
+          overdue: issued && remainingCents > 0 && /^\d{4}-\d{2}-\d{2}$/.test(dueDate) && dueDate < today,
+          partiallyPaid: issued && paidCents > 0 && remainingCents > 0,
+        };
+      }).filter(summary =>
+        (!customersWithCredit || customersWithCredit.has(summary.invoice.clientId)) &&
+        (!outstanding || summary.outstanding) &&
+        (!overdue || summary.overdue) &&
+        (!partiallyPaid || summary.partiallyPaid),
+      );
+      if (filterIds) return res.json(summaries.map(({ id }) => id));
+      if (paymentSummaries) return res.json(summaries.map(({ invoice, ...summary }) => summary));
+      const ids = new Set(summaries.map(({ id }) => id));
+      rows = rows.filter(({ invoices: invoice }) => ids.has(invoice.id));
     }
 
     const invoicesWithItems = await Promise.all(
