@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type PointerEvent } from "react";
 import { FileSpreadsheet, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -31,15 +31,28 @@ interface TableExportProps<Row> {
 }
 
 interface Report {
-  columns: Pick<ExportColumn<never>, "id" | "label" | "kind" | "width">[];
+  columns: (Pick<ExportColumn<never>, "id" | "label" | "kind" | "width"> & { resizedWidth?: number })[];
   rows: CellValue[][];
   totals: (number | undefined)[];
+  showGrandTotal: boolean;
   orientation: Exclude<Orientation, "auto">;
   fileName: string;
   description: string;
 }
 
 const COLUMN_WIDTH = 16;
+const COLUMN_DRAG_TYPE = "application/x-ledger-report-column";
+
+function moveReportColumn(report: Report, from: number, to: number): Report {
+  const order = report.columns.map((_, index) => index);
+  order.splice(to, 0, ...order.splice(from, 1));
+  return {
+    ...report,
+    columns: order.map(index => report.columns[index]),
+    rows: report.rows.map(row => order.map(index => row[index])),
+    totals: order.map(index => report.totals[index]),
+  };
+}
 const AMOUNT_FORMAT = "#,##0.00";
 
 function sumTotals(totals: (number | undefined)[]) {
@@ -92,19 +105,19 @@ async function writeExcel(report: Report, title: string, lang: DisplayLanguage) 
   const { default: ExcelJS } = await import("exceljs");
   const workbook = new ExcelJS.Workbook();
   const columnCount = report.columns.length;
-  const summary = report.totals.flatMap((total, index) =>
-    total === undefined ? [] : [{ label: report.columns[index].label, value: total }],
+  const summary: { label: string; value: number; column?: number }[] = report.totals.flatMap((total, index) =>
+    total === undefined ? [] : [{ label: report.columns[index].label, value: total, column: index + 1 }],
   );
-  if (summary.length) summary.push({
+  if (report.showGrandTotal && summary.length) summary.push({
     label: lang === "ar" ? "الإجمالي" : "Grand total",
     value: sumTotals(report.totals),
   });
   const headerRowNumber = summary.length ? 4 + 2 * Math.ceil(summary.length / columnCount) : 3;
   const sheet = workbook.addWorksheet(title.slice(0, 31), {
     views: [{ state: "frozen", ySplit: headerRowNumber, rightToLeft: lang === "ar", showGridLines: false }],
-    pageSetup: { paperSize: 9, orientation: report.orientation, fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+    pageSetup: { paperSize: 9, orientation: report.orientation, fitToPage: true, fitToWidth: 1, fitToHeight: 1 },
   });
-  sheet.columns = report.columns.map(column => ({ width: column.kind === "count" && summary.length ? 11 : (column.width ?? COLUMN_WIDTH) }));
+  sheet.columns = report.columns.map(column => ({ width: column.resizedWidth ?? (column.kind === "count" && summary.length ? 11 : (column.width ?? COLUMN_WIDTH)) }));
   if (columnCount > 1) {
     sheet.mergeCells(1, 1, 1, columnCount);
     sheet.mergeCells(2, 1, 2, columnCount);
@@ -121,18 +134,20 @@ async function writeExcel(report: Report, title: string, lang: DisplayLanguage) 
   description.alignment = { horizontal: "center", wrapText: true, vertical: "middle", readingOrder: lang === "ar" ? "rtl" : "ltr" };
   const descriptionWidth = sheet.columns.reduce((sum, column) => sum + (column.width ?? COLUMN_WIDTH), 0);
   sheet.getRow(2).height = Math.max(24, 16 * Math.ceil(plainDescription.length / Math.max(1, descriptionWidth - 2)));
+  const summaryAmountRows: number[] = [];
   for (let offset = 0; offset < summary.length; offset += columnCount) {
     const entries = summary.slice(offset, offset + columnCount);
     const labels = sheet.addRow(entries.map(entry => entry.label));
     const amounts = sheet.addRow(entries.map(entry => entry.value));
+    summaryAmountRows.push(amounts.number);
     labels.alignment = { horizontal: "center", wrapText: true, vertical: "middle" };
     amounts.alignment = { horizontal: "center", vertical: "middle" };
     amounts.height = 20;
     labels.height = 30;
-    entries.forEach((_, index) => {
+    entries.forEach((entry, index) => {
       const labelCell = labels.getCell(index + 1);
       const amountCell = amounts.getCell(index + 1);
-      const isGrandTotal = offset + index === summary.length - 1;
+      const isGrandTotal = entry.column === undefined;
       const color = isGrandTotal ? "FFE2E8F0" : "FFEFF3F8";
       labelCell.fill = amountCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: color } };
       amountCell.font = { bold: true };
@@ -142,7 +157,9 @@ async function writeExcel(report: Report, title: string, lang: DisplayLanguage) 
   const header = sheet.getRow(headerRowNumber);
   header.values = report.columns.map(column => column.label);
   header.font = { bold: true, color: { argb: "FFFFFFFF" } };
-  header.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF334155" } };
+  header.eachCell({ includeEmpty: true }, cell => {
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF334155" } };
+  });
   header.alignment = { horizontal: "center", wrapText: true, vertical: "middle" };
   header.height = 32;
   for (const values of report.rows) {
@@ -172,8 +189,30 @@ async function writeExcel(report: Report, title: string, lang: DisplayLanguage) 
     });
     row.height = Math.min(409, Math.max(21, lineCount * 16));
   }
-  sheet.autoFilter = { from: { row: headerRowNumber, column: 1 }, to: { row: sheet.rowCount, column: columnCount } };
-  if (report.totals.some(total => total !== undefined)) {
+  const lastDataRow = sheet.rowCount;
+  sheet.autoFilter = { from: { row: headerRowNumber, column: 1 }, to: { row: lastDataRow, column: columnCount } };
+  if (report.rows.length) {
+    let countColumn = report.columns.findIndex((_, index) =>
+      report.rows.every(row => row[index] != null && row[index] !== ""),
+    ) + 1;
+    if (countColumn === 0) {
+      countColumn = columnCount + 1;
+      sheet.getColumn(countColumn).hidden = true;
+      for (let row = headerRowNumber + 1; row <= lastDataRow; row++) {
+        sheet.getCell(row, countColumn).value = 1;
+      }
+    }
+    const first = sheet.getCell(headerRowNumber + 1, countColumn).address;
+    const last = sheet.getCell(lastDataRow, countColumn).address;
+    const countLabel = lang === "ar" ? "عدد الفواتير" : "Invoice count";
+    const prefix = plainDescription.slice(0, plainDescription.lastIndexOf(" · "));
+    const caption = `${prefix} · ${countLabel} `.replace(/"/g, '""');
+    description.value = {
+      formula: `"${caption}"&SUBTOTAL(3,${first}:${last})`,
+      result: plainDescription,
+    };
+  }
+  if (summary.length) {
     const labelIndex = report.columns.findIndex(column => column.kind !== "amount");
     const label = lang === "ar" ? "الإجمالي" : "Totals";
     if (labelIndex === -1) {
@@ -185,16 +224,44 @@ async function writeExcel(report: Report, title: string, lang: DisplayLanguage) 
     }
     const totalsRow = sheet.addRow(report.totals.map((total, index) => total ?? (index === labelIndex ? "Σ" : "")));
     totalsRow.font = { bold: true, color: { argb: "FF172033" } };
-    totalsRow.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2E8F0" } };
     totalsRow.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
     totalsRow.height = 22;
     report.totals.forEach((total, index) => {
-      if (total !== undefined) totalsRow.getCell(index + 1).numFmt = AMOUNT_FORMAT;
+      const cell = totalsRow.getCell(index + 1);
+      cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFE2E8F0" } };
+      if (total === undefined) return;
+      cell.numFmt = AMOUNT_FORMAT;
+      if (lastDataRow > headerRowNumber) {
+        const first = sheet.getCell(headerRowNumber + 1, index + 1).address;
+        const last = sheet.getCell(lastDataRow, index + 1).address;
+        cell.value = { formula: `SUBTOTAL(9,${first}:${last})`, result: total };
+      }
     });
+    if (report.rows.length) {
+      const firstTotal = totalsRow.getCell(1).address;
+      const lastTotal = totalsRow.getCell(columnCount).address;
+      summary.forEach((entry, index) => {
+        const row = summaryAmountRows[Math.floor(index / columnCount)];
+        const cell = sheet.getCell(row, index % columnCount + 1);
+        cell.value = {
+          formula: entry.column === undefined
+            ? `SUM(${firstTotal}:${lastTotal})`
+            : totalsRow.getCell(entry.column).address,
+          result: entry.value,
+        };
+      });
+    }
   }
+  sheet.pageSetup.printArea = `A1:${sheet.getCell(sheet.rowCount, columnCount).address}`;
   sheet.pageSetup.printTitlesRow = `${headerRowNumber}:${headerRowNumber}`;
   const buffer = await workbook.xlsx.writeBuffer();
-  const url = URL.createObjectURL(new Blob([new Uint8Array(buffer)], {
+  const bytes = new Uint8Array(buffer);
+  if (window.electronAPI?.saveSummaryExcel) {
+    const result = await window.electronAPI.saveSummaryExcel(report.fileName, bytes);
+    if (!result.success && !result.canceled) throw new Error(result.error);
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([bytes], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   }));
   const link = document.createElement("a");
@@ -213,10 +280,17 @@ export function TableExport<Row>({
   const [selection, setSelection] = useState<string[]>([]);
   const [orientation, setOrientation] = useState<Orientation>("auto");
   const [preview, setPreview] = useState<Report>();
+  const [expanded, setExpanded] = useState(false);
+  const previewDialog = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
+  const resize = useRef<{ id: string; start: number; width: number; unitsPerPixel: number } | null>(null);
   const [error, setError] = useState("");
   const defaultColumns = () => columns.filter(column => showAmounts || column.kind !== "amount").map(column => column.id);
-  const selected = columns.filter(column => selection.includes(column.id));
+  const selected = selection.flatMap(id => {
+    const column = columns.find(candidate => candidate.id === id);
+    return column ? [column] : [];
+  });
   const selectionKey = `ledger-table-export:${storageKey}`;
 
   function openOptions() {
@@ -224,20 +298,60 @@ export function TableExport<Row>({
     let saved = defaults;
     try {
       const value: unknown = JSON.parse(localStorage.getItem(selectionKey) ?? "null");
-      if (Array.isArray(value)) saved = defaults.filter(id => value.includes(id));
+      if (Array.isArray(value)) {
+        saved = [...new Set(value.filter((id): id is string => typeof id === "string" && columns.some(column => column.id === id)))];
+      }
     } catch { /* Keep default columns when storage is unavailable. */ }
     setSelection(saved.length ? saved : defaults);
     setOrientation("auto");
     setError("");
     setPreview(undefined);
+    setExpanded(false);
     setOpen(true);
   }
 
-  function makeReport(): Report {
+  function saveSelection(ids: string[]) {
     try {
-      // Keep the last choice even when the export preview is closed without saving.
-      localStorage.setItem(selectionKey, JSON.stringify(selected.map(column => column.id)));
+      localStorage.setItem(selectionKey, JSON.stringify(ids));
     } catch { /* Export remains available without storage. */ }
+  }
+
+  function moveColumn(from: number, to: number) {
+    if (!preview || busy || !Number.isInteger(from) || from < 0 || from >= preview.columns.length ||
+        to < 0 || to >= preview.columns.length || from === to) return;
+    const reordered = moveReportColumn(preview, from, to);
+    const ids = reordered.columns.map(column => column.id);
+    setPreview(reordered);
+    setSelection(ids);
+    saveSelection(ids);
+  }
+
+  function startResize(event: PointerEvent<HTMLButtonElement>, column: Report["columns"][number]) {
+    if (!preview || busy || event.button !== 0) return;
+    const tableWidth = event.currentTarget.closest("table")?.getBoundingClientRect().width;
+    if (!tableWidth) return;
+    const totalWidth = preview.columns.reduce((sum, item) => sum + (item.resizedWidth ?? item.width ?? COLUMN_WIDTH), 0);
+    resize.current = {
+      id: column.id,
+      start: event.clientX,
+      width: column.resizedWidth ?? column.width ?? COLUMN_WIDTH,
+      unitsPerPixel: totalWidth / tableWidth,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+
+  function resizeColumn(id: string, width: number) {
+    const resizedWidth = Math.min(80, Math.max(4, width));
+    setColumnWidths(previous => ({ ...previous, [id]: resizedWidth }));
+    setPreview(previous => previous && ({
+      ...previous,
+      columns: previous.columns.map(column => column.id === id ? { ...column, resizedWidth } : column),
+    }));
+  }
+
+  function makeReport(): Report {
+    saveSelection(selected.map(column => column.id));
     const wide = selected.reduce((width, column) => width + (column.width ?? COLUMN_WIDTH), 0) > 105;
     const data = rows.map((row, index) => selected.map(column => column.value(row, index)));
     const totals = selected.map((column, index) => {
@@ -252,9 +366,10 @@ export function TableExport<Row>({
     const dateColumn = columns.find(column => column.kind === "date");
     const range = reportDateRange(fromDate, toDate, dateColumn ? rows.map(dateColumn.value) : []);
     return {
-      columns: selected.map(({ id, label, kind, width }) => ({ id, label, kind, width })),
+      columns: selected.map(({ id, label, kind, width }) => ({ id, label, kind, width, resizedWidth: columnWidths[id] })),
       rows: data,
       totals,
+      showGrandTotal: storageKey !== "invoices",
       orientation: orientation === "auto" ? (wide ? "landscape" : "portrait") : orientation,
       fileName: tableFileName(title, lang, range),
       description: reportDescription(title, lang, range, data.length),
@@ -297,8 +412,10 @@ export function TableExport<Row>({
       </Button>
       <Dialog open={open} onOpenChange={value => { if (!busy) setOpen(value); }}>
         <DialogContent
+          ref={previewDialog}
           dir={isAR ? "rtl" : "ltr"}
-          className={preview ? "ledger-table-export-preview max-h-[90dvh] w-[min(95vw,1050px)] max-w-none overflow-auto" : "max-h-[90dvh] w-[min(95vw,36rem)] overflow-auto"}
+          data-expanded={preview ? expanded : undefined}
+          className={preview ? "ledger-table-export-preview w-[min(94vw,1050px)] max-w-none overflow-auto" : "max-h-[90dvh] w-[min(95vw,36rem)] overflow-auto"}
         >
           <div className="ledger-table-export-controls space-y-3 px-4">
             <DialogTitle>{preview ? tr("معاينة الجدول", "Table Preview") : tr("طباعة وتصدير الجدول", "Print and Export Table")}</DialogTitle>
@@ -314,7 +431,16 @@ export function TableExport<Row>({
             {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
             {preview ? (
               <div className="flex flex-wrap gap-2">
-                <Button type="button" variant="outline" disabled={busy} onClick={() => { setPreview(undefined); setError(""); }}>{tr("رجوع للأعمدة", "Back to Columns")}</Button>
+                <Button type="button" variant="outline" disabled={busy} onClick={() => {
+                  previewDialog.current?.style.removeProperty("width");
+                  previewDialog.current?.style.removeProperty("height");
+                  setExpanded(false);
+                  setPreview(undefined);
+                  setError("");
+                }}>{tr("رجوع للأعمدة", "Back to Columns")}</Button>
+                <Button type="button" variant="outline" aria-pressed={expanded} onClick={() => setExpanded(value => !value)}>
+                  {expanded ? tr("استعادة الحجم", "Restore Size") : tr("تكبير المعاينة", "Expand Preview")}
+                </Button>
                 <Button type="button" variant="outline" disabled={busy} onClick={() => window.print()}>{tr("طباعة", "Print")}</Button>
                 <Button type="button" disabled={busy} onClick={() => void exportPdf()}>{tr("حفظ PDF", "Save PDF")}</Button>
                 <Button type="button" variant="outline" disabled={busy} onClick={() => void exportExcel()}>{tr("حفظ Excel", "Save Excel")}</Button>
@@ -371,17 +497,74 @@ export function TableExport<Row>({
                       <dd><bdi dir="ltr">{formatNumber(total, 2, lang)}</bdi></dd>
                     </div>
                   ))}
-                  <div className="ledger-table-export-grand-total">
-                    <dt>{tr("الإجمالي", "Grand total")}</dt>
-                    <dd><bdi dir="ltr">{formatNumber(sumTotals(preview.totals), 2, lang)}</bdi></dd>
-                  </div>
+                  {preview.showGrandTotal && (
+                    <div className="ledger-table-export-grand-total">
+                      <dt>{tr("الإجمالي", "Grand total")}</dt>
+                      <dd><bdi dir="ltr">{formatNumber(sumTotals(preview.totals), 2, lang)}</bdi></dd>
+                    </div>
+                  )}
                 </dl>
               )}
               <table>
                 <colgroup>{preview.columns.map(column => (
-                  <col key={column.id} style={{ width: `${100 * (column.width ?? COLUMN_WIDTH) / preview.columns.reduce((sum, col) => sum + (col.width ?? COLUMN_WIDTH), 0)}%` }} />
+                  <col key={column.id} style={{ width: `${100 * (column.resizedWidth ?? column.width ?? COLUMN_WIDTH) /
+                    preview.columns.reduce((sum, col) => sum + (col.resizedWidth ?? col.width ?? COLUMN_WIDTH), 0)}%` }} />
                 ))}</colgroup>
-                <thead><tr>{preview.columns.map(column => <th key={column.id} scope="col">{column.label}</th>)}</tr></thead>
+                <thead>
+                  <tr>{preview.columns.map((column, index) => (
+                    <th key={column.id} scope="col" className="ledger-table-export-resizable-column"
+                      onDragOver={event => {
+                        if (!busy && event.dataTransfer.types.includes(COLUMN_DRAG_TYPE)) {
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = "move";
+                        }
+                      }}
+                      onDrop={event => {
+                        const source = event.dataTransfer.getData(COLUMN_DRAG_TYPE);
+                        if (!source) return;
+                        event.preventDefault();
+                        moveColumn(Number(source), index);
+                      }}>
+                      <div className="ledger-table-export-column-heading">
+                        <span className="ledger-table-export-column-label">{column.label}</span>
+                        {preview.columns.length > 1 && (
+                          <div className="ledger-table-export-column-controls">
+                            <button type="button" disabled={busy || index === 0}
+                              aria-label={tr(`نقل ${column.label} إلى اليمين`, `Move ${column.label} left`)}
+                              onClick={() => moveColumn(index, index - 1)}>{isAR ? "→" : "←"}</button>
+                            <span draggable={!busy} title={tr("اسحب لإعادة ترتيب العمود", "Drag to reorder column")}
+                              onDragStart={event => {
+                                event.dataTransfer.effectAllowed = "move";
+                                event.dataTransfer.setData(COLUMN_DRAG_TYPE, String(index));
+                              }}>⠿</span>
+                            <button type="button" disabled={busy || index === preview.columns.length - 1}
+                              aria-label={tr(`نقل ${column.label} إلى اليسار`, `Move ${column.label} right`)}
+                              onClick={() => moveColumn(index, index + 1)}>{isAR ? "←" : "→"}</button>
+                          </div>
+                        )}
+                      </div>
+                      {preview.columns.length > 1 && (
+                        <button type="button" className="ledger-table-export-resize-handle" disabled={busy}
+                          aria-label={tr(`تغيير عرض ${column.label}`, `Resize ${column.label}`)}
+                          title={tr("اسحب لتغيير عرض العمود", "Drag to resize column")}
+                          onPointerDown={event => startResize(event, column)}
+                          onPointerMove={event => {
+                            const drag = resize.current;
+                            if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                            const offset = (event.clientX - drag.start) * (isAR ? -1 : 1);
+                            resizeColumn(drag.id, drag.width + offset * drag.unitsPerPixel);
+                          }}
+                          onLostPointerCapture={() => { resize.current = null; }}
+                          onKeyDown={event => {
+                            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                            event.preventDefault();
+                            const direction = (event.key === "ArrowRight" ? 1 : -1) * (isAR ? -1 : 1);
+                            resizeColumn(column.id, (column.resizedWidth ?? column.width ?? COLUMN_WIDTH) + direction);
+                          }} />
+                      )}
+                    </th>
+                  ))}</tr>
+                </thead>
                 <tbody>
                   {preview.rows.map((row, index) => (
                     <tr key={index}>{preview.columns.map((column, columnIndex) => {

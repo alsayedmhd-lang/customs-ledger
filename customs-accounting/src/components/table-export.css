@@ -1,3 +1,20 @@
+@media screen {
+  .ledger-table-export-preview[data-expanded] {
+    align-content: start;
+    resize: both;
+    min-width: min(26rem, 94vw);
+    min-height: min(14rem, 90dvh);
+    max-width: 96vw;
+    max-height: 94dvh;
+  }
+
+  .ledger-table-export-preview[data-expanded="true"] {
+    width: 96vw !important;
+    height: 94dvh !important;
+    resize: none;
+  }
+}
+
 .ledger-table-export-report {
   padding: 1rem;
   background: white;
@@ -81,6 +98,57 @@
   white-space: nowrap;
 }
 
+.ledger-table-export-report thead th {
+  padding-inline: 0.2rem;
+}
+
+.ledger-table-export-column-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.125rem;
+}
+
+.ledger-table-export-column-label { min-width: 0; }
+
+.ledger-table-export-column-controls {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  color: #475569;
+}
+
+.ledger-table-export-column-controls button,
+.ledger-table-export-column-controls span {
+  display: inline-grid;
+  place-items: center;
+  width: 0.65rem;
+  height: 0.9rem;
+  padding: 0;
+  border-radius: 0.15rem;
+  font-size: 0.65rem;
+  line-height: 1;
+}
+
+.ledger-table-export-column-controls button:not(:disabled):hover,
+.ledger-table-export-column-controls span[draggable="true"]:hover { background: #dbe4f0; }
+.ledger-table-export-column-controls span[draggable="true"] { cursor: grab; }
+.ledger-table-export-column-controls button:disabled { opacity: 0.25; }
+
+.ledger-table-export-resizable-column { position: relative; }
+
+.ledger-table-export-resize-handle {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: 0.3rem;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.ledger-table-export-resize-handle:hover,
+.ledger-table-export-resize-handle:focus-visible { background: #94a3b8; }
+
 @page ledger-table-portrait {
   size: A4 portrait;
   margin: 10mm 8mm 12mm;
@@ -124,6 +192,10 @@
     print-color-adjust: exact;
   }
 
+  .ledger-table-export-report thead th { padding-inline: 0.3rem; }
+  .ledger-table-export-column-heading { display: block; }
+  .ledger-table-export-column-controls,
+  .ledger-table-export-resize-handle { display: none !important; }
   .ledger-table-export-portrait { page: ledger-table-portrait; }
   .ledger-table-export-landscape { page: ledger-table-landscape; }
   .ledger-table-export-report thead { display: table-header-group; }
