@@ -1,5 +1,7 @@
 import express, { type Express, type Request, type Response } from "express";
 import cors from "cors";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import router from "./routes";
 import { ensureInvoiceAttachmentsTable } from "./utils/ensure-invoice-attachments-table";
 import { ensureInvoiceItemTemplateCodes } from "./utils/ensure-invoice-item-template-codes";
@@ -36,8 +38,86 @@ const corsOptions: cors.CorsOptions = {
   credentials: true,
 };
 
-app.use(cors(corsOptions));
-app.options(/.*/, cors(corsOptions));
+const browserFrontendDir = process.env.LEDGER_BROWSER_FRONTEND_DIR;
+const browserFrontendReady = Boolean(
+  browserFrontendDir && existsSync(path.join(browserFrontendDir, "index.html")),
+);
+
+function isLocalBrowserHost(req: Request) {
+  const remote = req.socket.remoteAddress;
+  return (
+    (remote === "127.0.0.1" || remote === "::ffff:127.0.0.1" || remote === "::1") &&
+    /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(req.get("host") ?? "")
+  );
+}
+
+// Keep the signing key and the license file in Electron.
+let browserLicenseCheck: Promise<boolean> | undefined;
+let browserLicenseRequestId = 0;
+
+function checkBrowserLicense(): Promise<boolean> {
+  if (!process.connected || !process.send) return Promise.resolve(false);
+  if (browserLicenseCheck) return browserLicenseCheck;
+
+  const id = ++browserLicenseRequestId;
+  browserLicenseCheck = new Promise<boolean>((resolve) => {
+    function finish(valid: boolean) {
+      clearTimeout(timeout);
+      process.off("message", onMessage);
+      resolve(valid);
+    }
+
+    function onMessage(message: unknown) {
+      if (!message || typeof message !== "object") return;
+      const reply = message as { type?: string; id?: number; valid?: boolean };
+      if (reply.type === "ledger-browser-license-response" && reply.id === id) {
+        finish(reply.valid === true);
+      }
+    }
+
+    const timeout = setTimeout(() => finish(false), 2500);
+    process.on("message", onMessage);
+    try {
+      process.send?.({ type: "ledger-browser-license-request", id }, (error: Error | null) => {
+        if (error) finish(false);
+      });
+    } catch {
+      finish(false);
+    }
+  }).finally(() => { browserLicenseCheck = undefined; });
+
+  return browserLicenseCheck;
+}
+
+if (browserFrontendDir && browserFrontendReady) {
+  app.get("/ledger/license-status", async (req, res) => {
+    if (!isLocalBrowserHost(req)) {
+      res.sendStatus(404);
+      return;
+    }
+    res.set("Cache-Control", "no-store").json({ valid: await checkBrowserLicense() });
+  });
+
+  app.use("/ledger", (req, res, next) => {
+    if (!isLocalBrowserHost(req)) {
+      res.sendStatus(404);
+      return;
+    }
+    next();
+  }, express.static(browserFrontendDir, { dotfiles: "deny" }));
+}
+
+// The hosted UI sends same-origin POST requests with an Origin header.
+app.use((req, res, next) => {
+  if (browserFrontendReady && isLocalBrowserHost(req) &&
+      req.get("origin") === `http://${req.get("host")}`) {
+    next();
+    return;
+  }
+  cors(corsOptions)(req, res, next);
+});
+
+app.locals.browserFrontendReady = browserFrontendReady;
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ limit: "10mb", extended: true }));

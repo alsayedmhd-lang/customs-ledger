@@ -8,6 +8,9 @@ import { useLanguage } from "@/lib/language-context";
 import { Eye, EyeOff, ShieldCheck, RefreshCw, ArrowRight, ArrowLeft, LogIn, UserPlus, CheckCircle, KeyRound } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 
+const BUILD_VERSION = (import.meta.env.VITE_APP_VERSION || "").replace(/^v/, "");
+const IS_HOSTED_LEDGER = window.location.protocol === "http:" &&
+  window.location.pathname.startsWith("/ledger/");
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 const LOGIN_FOOTER_TEXT_AR = "نظام المحاسبة الداخلي للشركات - alsayed.mhd@gmail.com - تلفون  - 00201009697521 - 0097460020446 ";
 const LOGIN_FOOTER_TEXT_EN = "Internal Accounting System For Companes - alsayed.mhd@gmail.com - Phone - 00201009697521 - 0097460020446";
@@ -122,7 +125,7 @@ export default function LoginPage() {
   const [mode, setMode] = useState<Mode>("login");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [appVersion, setAppVersion] = useState("2.0.0");
+  const [appVersion, setAppVersion] = useState(BUILD_VERSION);
 
   const [licenseDeviceId, setLicenseDeviceId] = useState("");
   const [licenseNotConfigured, setLicenseNotConfigured] = useState(true);
@@ -144,16 +147,16 @@ export default function LoginPage() {
     const api = (window as Window & { electronAPI?: ElectronAPI }).electronAPI;
 
     if (!api?.getAppVersion) {
-      setAppVersion("2.0.0");
+      setAppVersion(BUILD_VERSION);
       return;
     }
 
     api.getAppVersion()
       .then((version) => {
-        if (active) setAppVersion(version || "2.0.0");
+        if (active) setAppVersion(version || BUILD_VERSION);
       })
       .catch(() => {
-        if (active) setAppVersion("2.0.0");
+        if (active) setAppVersion(BUILD_VERSION);
       });
 
     return () => {
@@ -163,6 +166,14 @@ export default function LoginPage() {
   useEffect(() => {
     async function loadLicenseDeviceId() {
       try {
+        if (IS_HOSTED_LEDGER) {
+          const response = await fetch("/ledger/license-status", { cache: "no-store" });
+          if (!response.ok) throw new Error("Ledger license status is unavailable");
+          const status = await response.json();
+          setLicenseNotConfigured(status.valid !== true);
+          return;
+        }
+
         const api = (window as Window & { electronAPI?: ElectronAPI }).electronAPI;
 
         const id = await api?.getLicenseDeviceId?.();
@@ -597,7 +608,14 @@ export default function LoginPage() {
                 </button>
               </div>
 
-              {licenseNotConfigured && (
+              {licenseNotConfigured && IS_HOSTED_LEDGER && (
+                <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm">
+                  {isAR
+                    ? "تحقق من تفعيل Ledger Desktop على جهاز ويندوز، ثم حدّث هذه الصفحة."
+                    : "Check that Ledger Desktop is activated on Windows, then refresh this page."}
+                </p>
+              )}
+              {licenseNotConfigured && !IS_HOSTED_LEDGER && (
                 <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-3">
                   <div className="text-sm font-bold text-amber-700 dark:text-amber-300">
                     {isAR

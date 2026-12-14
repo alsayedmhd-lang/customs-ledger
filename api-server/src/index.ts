@@ -25,6 +25,12 @@ async function start() {
     console.log("🚀 Server is officially live!");
     console.log(`🌍 Access it at: http://0.0.0.0:${port}`);
     console.log(`📡 Listening on port: ${port}`);
+    if (app.locals.browserFrontendReady) {
+      console.log(`Ledger in browser: http://127.0.0.1:${port}/ledger/`);
+    }
+    if (process.env.LEDGER_BROWSER_FRONTEND_DIR && !app.locals.browserFrontendReady) {
+      console.warn("Ledger browser UI was not found. Build the desktop frontend first.");
+    }
 
     if (
       process.env.DB_PROVIDER === "sqlite" &&

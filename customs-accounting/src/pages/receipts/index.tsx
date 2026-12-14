@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { receiptPartyName, readReceiptPartyColumn, RECEIPT_PARTY_STORAGE_KEY, type ReceiptPartyColumn } from "@/lib/receipt-party";
 import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
@@ -505,10 +506,7 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
                         <Button
                           type="button"
                           onClick={() => {
-                            const route = `#/receipts/${receipt.id}/print?party=${partyColumn}`;
-                            const openPrintWindow = (window as any).electronAPI?.openExternalPrintWindow;
-                            if (openPrintWindow) openPrintWindow(route);
-                            else window.open(route, "_blank", "noopener,noreferrer");
+                            void openPrintPreview(`#/receipts/${receipt.id}/print?party=${partyColumn}`);
                           }}
                           variant="ghost"
                           size="icon"

@@ -229,7 +229,7 @@ export default function ClientStatement() {
       {/* Controls */}
       <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
         {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
-        <PrintPreviewOptions isAR={isAR} onPrint={printFromPreview} extraMenus={!asOf && (
+        <PrintPreviewOptions isAR={isAR} onPrint={() => printFromPreview(isAR)} extraMenus={!asOf && (
           <PrintInvoiceStatusMenu isAR={isAR} value={invoiceStatus} onChange={(value) => setInvoiceStatus(readInvoiceStatus(value))} />
         )} options={isClient ? [] : [
           ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),

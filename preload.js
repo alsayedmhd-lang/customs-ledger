@@ -55,6 +55,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return () => ipcRenderer.removeListener("ledger-health:print-failed", listener);
   },
   getAppVersion: () => ipcRenderer.invoke("app:get-version"),
+  openLedgerInBrowser: () => ipcRenderer.invoke("app:open-browser"),
 
   getDeviceIdentity: () =>
     ipcRenderer.invoke("device:get-identity"),
@@ -135,6 +136,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
     }),
   openAttachmentFile: (payload) =>
     ipcRenderer.invoke("attachment:open-file", payload),
+  saveSummaryExcel: (fileName, bytes) => ipcRenderer.invoke("save-summary-excel", fileName, bytes),
   saveCurrentPagePDF: (fileName, options) =>
     ipcRenderer.invoke("save-current-page-pdf", fileName, options),
   openExternalPrintWindow: (url) =>

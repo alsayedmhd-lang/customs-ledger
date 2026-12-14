@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
 import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
@@ -289,7 +290,7 @@ export default function StatementsIndex() {
                         </Link>
                       <button
                       onClick={() => {
-                          window.electronAPI?.openExternalPrintWindow?.(
+                          void openPrintPreview(
                             `#/clients/${client.id}/statement?${new URLSearchParams({
                               from: fromDate,
                               to: toDate,

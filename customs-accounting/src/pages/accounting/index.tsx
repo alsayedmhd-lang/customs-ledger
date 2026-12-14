@@ -4,7 +4,7 @@ import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } fr
 import { useListInvoices } from "@workspace/api-client-react";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
-import { useState, useRef, useMemo, useEffect, useCallback } from "react";
+import { useState, useRef, useMemo, useEffect, useCallback, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -24,7 +24,7 @@ import {
   Eye,
   EyeOff,
 } from "lucide-react";
-import { Link, useParams, useSearch } from "wouter";
+import { Link, useParams } from "wouter";
 import { accountingBalanceCents, accountingBalanceFields, invoiceBalancesQuery } from "@/lib/dashboard-balances";
 import { useToast } from "@/hooks/use-toast";
 import { formatCurrency, dateInputProps, formatDate, dateDirection } from "@/lib/utils";
@@ -359,6 +359,17 @@ function TxtInput({
     </div>
   );
 }
+function subscribeToAccountingLocation(onChange: () => void) {
+  window.addEventListener("hashchange", onChange);
+  return () => window.removeEventListener("hashchange", onChange);
+}
+
+function readAccountingInvoiceLink() {
+  const [pathname, query] = window.location.hash.slice(1).split("?", 2);
+  if (pathname !== "/accounting") return "";
+  return new URLSearchParams(query).get("invoice") ?? "";
+}
+
 export default function AccountingPage() {
   const { t, lang, currencySymbol } = useLanguage();
 
@@ -453,7 +464,6 @@ export default function AccountingPage() {
     searchInvoices.map((invoice) => [invoice.id, invoice]),
   ), [searchInvoices]);
 
-  const searchString = useSearch();
   const { filter } = useParams<{ filter?: string }>();
   const [balanceFilter, setBalanceFilter] = useState(() => accountingBalanceFields.find(field => field === filter));
   const paymentBalances = useQuery({
@@ -463,10 +473,15 @@ export default function AccountingPage() {
   const paidByInvoice = useMemo(() => new Map(
     paymentBalances.data?.map(invoice => [invoice.id, invoice.paidCents]),
   ), [paymentBalances.data]);
-  const initialInvoice = useMemo(
-    () => new URLSearchParams(searchString).get("invoice") ?? "",
-    [searchString],
+  const { invoiceId: linkedInvoiceParam } = useParams<{ invoiceId?: string }>();
+  const linkedInvoiceId = linkedInvoiceParam ? Number(linkedInvoiceParam) : undefined;
+  const invoiceFromQuery = useSyncExternalStore(
+    subscribeToAccountingLocation,
+    readAccountingInvoiceLink,
   );
+  const initialInvoice = linkedInvoiceId
+    ? rows.find((row) => row.id === linkedInvoiceId)?.invoiceNumber ?? ""
+    : invoiceFromQuery;
 
   const [search, setSearch] = useState(initialInvoice);
   const [linkedInvoice, setLinkedInvoice] = useState(initialInvoice);
@@ -477,7 +492,7 @@ export default function AccountingPage() {
   const [statusFilter, setStatusFilter] = useState("");
   // نطاق التاريخ الافتراضي: من اول أشهر حتى اليوم
   const [dateFrom, setDateFrom] = useState(() => {
-    if (balanceFilter) return "";
+    if (balanceFilter || linkedInvoiceId) return "";
     const date = new Date();
     date.setDate(1);
     //من 3 شهور حتى اليوم 
@@ -491,7 +506,7 @@ export default function AccountingPage() {
   });
 
   const [dateTo, setDateTo] = useState(() => {
-    if (balanceFilter) return "";
+    if (balanceFilter || linkedInvoiceId) return "";
     const date = new Date();
 
     const year = date.getFullYear();
@@ -551,14 +566,22 @@ export default function AccountingPage() {
 
     // Use the invoice link once; future visits start with an empty search.
     const url = new URL(window.location.href);
-    url.searchParams.delete("invoice");
+    const [pathname, query] = url.hash.split("?", 2);
+    const params = new URLSearchParams(query);
+    params.delete("invoice");
+    url.hash = params.size ? `${pathname}?${params}` : pathname;
     consumingInvoiceLink.current = true;
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    window.history.replaceState(window.history.state, "", url);
+    window.dispatchEvent(new Event("hashchange"));
+  }, [initialInvoice]);
+
+  useEffect(() => {
+    if (!linkedInvoice) return;
     const timer = setTimeout(() => {
       highlightRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 400);
     return () => clearTimeout(timer);
-  }, [initialInvoice]);
+  }, [linkedInvoice]);
 
   const getEdit = useCallback(
     (row: AccountingRow): RowEdit => edits[row.id] ?? rowToEdit(row),
@@ -831,7 +854,7 @@ export default function AccountingPage() {
       const status = invoiceStatuses.find(option => option.value === row.status);
       return status ? t(status.value) : row.status;
     } },
-    { id: "payments", label: t("payments"), kind: "amount", width: 14, value: row => row.payments },
+    { id: "payments", label: t("payments"), kind: "amount", width: 14, value: row => -Math.abs(row.payments) },
     { id: "transportation", label: t("transportation"), kind: "amount", width: 14, value: row => row.transportation },
     { id: "transportationPaid", label: reportText("حالة سداد النقليات", "Transport status"), width: 13, value: row => paidLabel(row.transportationPaid) },
     { id: "driver", label: t("driverName"), width: 18, value: row => row.driverName },

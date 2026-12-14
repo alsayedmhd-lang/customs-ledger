@@ -1,3 +1,4 @@
+import { MenubarItem } from "@/components/ui/menubar";
 import { reportLedgerHealth } from "@/lib/ledger-health";
 import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
 import { usePrintStampSize } from "@/lib/use-print-stamp-size";
@@ -8,9 +9,9 @@ import { getInvoicePrintNetTotal } from "@/lib/invoice-print-totals";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useParams, Link } from "wouter";
+import { useParams } from "wouter";
 import { useGetInvoice } from "@workspace/api-client-react";
-import { ArrowRight, ArrowLeft, Calculator } from "lucide-react";
+import { Calculator } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
 import InvoicePrintHeader from "@/components/invoice-print-header";
@@ -451,7 +452,16 @@ const impExpValue =
 
       {/* Controls - hidden on print */}
       <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
-        <PrintPreviewOptions isAR={isAR} outputDisabled={Boolean(printRestriction) || loadingAdvancePayments} onPrint={() => {
+        <PrintPreviewOptions
+          isAR={isAR}
+          settingsActions={!isClient && !isExternalPrintWindow && (
+            <MenubarItem onSelect={() => { window.location.hash = `#/accounting/invoice/${invoice.id}`; }}>
+              <Calculator className="me-2 size-4" aria-hidden="true" />
+              {isAR ? "الحسابات" : "Calculate Invoice"}
+            </MenubarItem>
+          )}
+          outputDisabled={Boolean(printRestriction) || loadingAdvancePayments}
+          onPrint={() => {
               if (printRestriction || loadingAdvancePayments) return;
               const fileName = `${invoice.invoiceNumber || "invoice"} - ${invoice.clientName || "client"}`.replace(/[\/\\:*?"<>|]/g, "-");
               void navigator.clipboard?.writeText(fileName).catch(() => {});
@@ -468,22 +478,7 @@ const impExpValue =
         {logo.controls}
         {stamp.enabled && company.showStampOnInvoices && showStamp && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
         {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
-        <Link href={`/invoices/${invoice.id}/edit`}>
-          <button className={`${isClient || isExternalPrintWindow ? "hidden" : ""} flex items-center gap-2 px-4 py-2 border border-gray-300 rounded-lg bg-white text-gray-700 hover:bg-gray-50 font-medium`}>
-            {isAR ? <ArrowRight className="w-4 h-4" /> : <ArrowLeft className="w-4 h-4" />}
-            {isAR ? "العودة للتعديل" : "Back to Edit"}
-          </button>
-        </Link>
-
-
         {printRestriction && <p role="status" className="text-sm text-amber-800">{printRestriction}</p>}
-
-        <Link href={`/accounting?invoice=${encodeURIComponent(invoice.invoiceNumber)}`}>
-          <button className={`${isClient || isExternalPrintWindow ? "hidden" : ""} flex items-center gap-2 px-4 py-2 border border-emerald-400 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-medium`}>
-            <Calculator className="w-4 h-4" />
-            {isAR ? "الحسابات" : "Calculate Invoice"}
-          </button>
-        </Link>
 
       </div>
         </>

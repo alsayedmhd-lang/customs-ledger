@@ -34,7 +34,8 @@ import {
 import { useDisplaySettings, COLOR_PRESETS, SIDEBAR_COLOR_PRESETS, type PrimaryColor, type BorderRadius, type Density, type SidebarColor, type BgType } from "@/lib/display-settings-context";
 
 type TabId = "preview" | "backup" | "company" | "branding" | "print" | "display" | "update";
-const API_BASE = `${import.meta.env.VITE_API_BASE_URL}/api`;
+const API_ORIGIN = import.meta.env.VITE_API_BASE_URL;
+const API_BASE = `${API_ORIGIN}/api`;
 
 function Section({ icon: Icon, title, color, children, contentClassName, defaultOpen = false }: {
   icon: React.ElementType; title: string; color: string; children: React.ReactNode; contentClassName?: string; defaultOpen?: boolean;
@@ -922,7 +923,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
     try {
       const token = sessionStorage.getItem("auth_token");
 
-      const res = await fetch("http://127.0.0.1:3000/api/invoices", {
+      const res = await fetch(`${API_BASE}/invoices`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
@@ -937,7 +938,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
 
       const invoicesWithItems = await Promise.all(
         invoices.map(async (invoice: any) => {
-          const detailRes = await fetch(`http://127.0.0.1:3000/api/invoices/${invoice.id}`, {
+          const detailRes = await fetch(`${API_BASE}/invoices/${invoice.id}`, {
             headers: {
               Authorization: `Bearer ${token}`,
             },
@@ -976,7 +977,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
     try {
       const token = sessionStorage.getItem("auth_token");
 
-      const res = await fetch("http://127.0.0.1:3000/api/receipts", {
+      const res = await fetch(`${API_BASE}/receipts`, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
@@ -1013,7 +1014,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       try {
         const token = sessionStorage.getItem("auth_token");
 
-        const res = await fetch("http://127.0.0.1:3000/api/clients", {
+        const res = await fetch(`${API_BASE}/clients`, {
           headers: {
             Authorization: `Bearer ${token}`,
           },
@@ -1050,7 +1051,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       try {
         const token = sessionStorage.getItem("auth_token");
 
-        const res = await fetch("http://127.0.0.1:3000/api/invoice-item-templates", {
+        const res = await fetch(`${API_BASE}/invoice-item-templates`, {
           headers: {
             Authorization: `Bearer ${token}`,
           },
@@ -1093,7 +1094,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       const token = sessionStorage.getItem("auth_token");
       const data = JSON.parse(await file.text());
 
-      const res = await fetch("http://127.0.0.1:3000/api/invoices/import", {
+      const res = await fetch(`${API_BASE}/invoices/import`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1114,7 +1115,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       const token = sessionStorage.getItem("auth_token");
       const data = JSON.parse(await file.text());
 
-      const res = await fetch("http://127.0.0.1:3000/api/receipts/import", {
+      const res = await fetch(`${API_BASE}/receipts/import`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1147,7 +1148,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       const token = sessionStorage.getItem("auth_token");
       const data = JSON.parse(await file.text());
 
-      const res = await fetch("http://127.0.0.1:3000/api/clients/import", {
+      const res = await fetch(`${API_BASE}/clients/import`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1168,7 +1169,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
       const token = sessionStorage.getItem("auth_token");
       const data = JSON.parse(await file.text());
 
-      const res = await fetch("http://127.0.0.1:3000/api/invoice-item-templates/import", {
+      const res = await fetch(`${API_BASE}/invoice-item-templates/import`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1825,7 +1826,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
                           };
                           for (const [key, endpoint] of sections) {
                             try {
-                              const response = await fetch(`http://127.0.0.1:3000${endpoint}`, {
+                              const response = await fetch(`${API_ORIGIN}${endpoint}`, {
                                 headers: { Authorization: `Bearer ${token}` },
                               });
                               if (!response.ok) throw new Error(`Export ${key}: HTTP ${response.status}`);
@@ -1986,7 +1987,7 @@ const decryptBackupData = async (backupFile: any, password: string) => {
                       for (const [key, endpoint] of sections) {
                         if (key === "receipts" && receiptsUnavailable) continue;
                         try {
-                          const response = await fetch(`http://127.0.0.1:3000${endpoint}`, {
+                          const response = await fetch(`${API_ORIGIN}${endpoint}`, {
                             method: "POST",
                             headers: {
                               "Content-Type": "application/json",

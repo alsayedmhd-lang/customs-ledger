@@ -11,10 +11,25 @@ const basePath = process.env.BASE_PATH || "/";
 export default defineConfig({
   base: "./",
   define: {
-    "import.meta.env.VITE_API_BASE_URL": JSON.stringify("http://localhost:3000"),
+    "import.meta.env.VITE_API_BASE_URL": "globalThis.ledgerApiOrigin",
     "import.meta.env.VITE_APP_VERSION": JSON.stringify(`v${packageJson.version}`),
   },
   plugins: [
+    {
+      name: "ledger-api-origin",
+      transformIndexHtml() {
+        return [{
+          tag: "script",
+          injectTo: "head-prepend",
+          children: `
+            globalThis.ledgerApiOrigin =
+              location.protocol === "http:" && location.pathname.startsWith("/ledger/")
+                ? location.origin
+                : "http://localhost:3000";
+          `,
+        }];
+      },
+    },
     react(),
     tailwindcss(),
     runtimeErrorOverlay(),

@@ -32,8 +32,10 @@ function resolveUrl(input: RequestInfo | URL): string {
 function resolveApiUrl(input: RequestInfo | URL): RequestInfo | URL {
   if (typeof input !== "string") return input;
 
-  const baseUrl = "http://localhost:3000"
-  // const baseUrl = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+  const isHostedLedger = typeof window !== "undefined" &&
+    window.location.protocol === "http:" &&
+    window.location.pathname.startsWith("/ledger/");
+  const baseUrl = isHostedLedger ? window.location.origin : "http://localhost:3000";
 
   if (!baseUrl) return input;
   if (/^https?:\/\//i.test(input)) return input;

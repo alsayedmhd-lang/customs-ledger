@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { DocumentPreviewCommand } from "@/components/document-preview";
 import { useEffect, useState, type ReactNode } from "react";
 import { FileDown, Printer, ZoomIn, ZoomOut } from "lucide-react";
 import {
@@ -51,7 +53,7 @@ export function PrintInvoiceStatusMenu({ isAR, value, onChange }: {
   return (
     <MenubarMenu>
       <MenubarTrigger>{isAR ? "حالات الفاتورة" : "Invoice Statuses"}</MenubarTrigger>
-      <MenubarContent className="z-[100] bg-white text-slate-900 opacity-100 animate-none">
+      <MenubarContent className="print:hidden z-[100] bg-white text-slate-900 opacity-100 animate-none">
         <MenubarRadioGroup value={value || "all"} onValueChange={(next) => onChange(next === "all" ? "" : next)}>
           {statuses.map(([id, ar, en]) => <MenubarRadioItem key={id} value={id}>{isAR ? ar : en}</MenubarRadioItem>)}
         </MenubarRadioGroup>
@@ -61,17 +63,19 @@ export function PrintInvoiceStatusMenu({ isAR, value, onChange }: {
 }
 
 export function PrintPreviewOptions({
-  isAR, options, onPrint, outputDisabled = false, extraMenus,
+  isAR, options, onPrint, outputDisabled = false, extraMenus, settingsActions,
 }: {
   isAR: boolean;
   options: PrintOption[];
   onPrint: () => void;
   outputDisabled?: boolean;
   extraMenus?: ReactNode;
+  settingsActions?: ReactNode;
 }) {
+  const inlineCommand = useContext(DocumentPreviewCommand);
   const command = window.name === "external-print-window"
     ? window.electronAPI?.runPrintPreviewCommand
-    : undefined;
+    : inlineCommand;
   const text = (ar: string, en: string) => isAR ? ar : en;
   const print = text("طباعة", "Print");
   const save = text("حفظ PDF", "Save PDF");
@@ -114,6 +118,7 @@ export function PrintPreviewOptions({
     <div className="flex items-center gap-2" dir={isAR ? "rtl" : "ltr"}>
       <style>{`
         @media screen {
+          .ledger-document-preview .print-page,
           .print-page:has(> .print-content),
           .print-page.receipt-print-page {
             margin-top: 16px;
@@ -125,7 +130,7 @@ export function PrintPreviewOptions({
       <Menubar dir={isAR ? "rtl" : "ltr"} className="h-8 gap-0 border-0 bg-transparent p-0 shadow-none space-x-0">
         <MenubarMenu>
           <MenubarTrigger>{text("ملف", "File")}</MenubarTrigger>
-          <MenubarContent className="z-[100] bg-white text-slate-900 opacity-100 animate-none">
+          <MenubarContent className="print:hidden z-[100] bg-white text-slate-900 opacity-100 animate-none">
             <MenubarItem disabled={outputDisabled} onSelect={onPrint}>{print}<MenubarShortcut className="ml-0 ms-auto ps-4" dir="ltr">Ctrl+P</MenubarShortcut></MenubarItem>
             {command && <>
               <MenubarItem disabled={outputDisabled} onSelect={() => command("save")}>{save}<MenubarShortcut className="ml-0 ms-auto ps-4" dir="ltr">Ctrl+S</MenubarShortcut></MenubarItem>
@@ -138,7 +143,7 @@ export function PrintPreviewOptions({
         </MenubarMenu>
         {command && <MenubarMenu>
           <MenubarTrigger>{text("تحرير", "Edit")}</MenubarTrigger>
-          <MenubarContent className="z-[100] bg-white text-slate-900 opacity-100 animate-none">
+          <MenubarContent className="print:hidden z-[100] bg-white text-slate-900 opacity-100 animate-none">
             <MenubarItem onSelect={() => command("undo")}>{text("تراجع", "Undo")}</MenubarItem>
             <MenubarItem onSelect={() => command("redo")}>{text("إعادة", "Redo")}</MenubarItem>
             <MenubarSeparator />
@@ -150,7 +155,7 @@ export function PrintPreviewOptions({
         </MenubarMenu>}
         {command && <MenubarMenu>
           <MenubarTrigger>{text("عرض", "View")}</MenubarTrigger>
-          <MenubarContent className="z-[100] bg-white text-slate-900 opacity-100 animate-none">
+          <MenubarContent className="print:hidden z-[100] bg-white text-slate-900 opacity-100 animate-none">
             <MenubarItem onSelect={() => command("zoom-in")}>{zoomIn}<MenubarShortcut className="ml-0 ms-auto ps-4" dir="ltr">Ctrl++</MenubarShortcut></MenubarItem>
             <MenubarItem onSelect={() => command("zoom-out")}>{zoomOut}<MenubarShortcut className="ml-0 ms-auto ps-4" dir="ltr">Ctrl+-</MenubarShortcut></MenubarItem>
             <MenubarItem onSelect={() => command("reset-zoom")}>
@@ -159,14 +164,16 @@ export function PrintPreviewOptions({
             <MenubarItem onSelect={() => command("fullscreen")}>{text("ملء الشاشة", "Full Screen")}</MenubarItem>
           </MenubarContent>
         </MenubarMenu>}
-        {options.length > 0 && <MenubarMenu>
+        {(options.length > 0 || settingsActions) && <MenubarMenu>
           <MenubarTrigger>{text("الضبط", "Settings")}</MenubarTrigger>
-          <MenubarContent className="z-[100] bg-white text-slate-900 opacity-100 animate-none">
+          <MenubarContent className="print:hidden z-[100] bg-white text-slate-900 opacity-100 animate-none">
             {options.map(({ id, label, checked, disabled, onChange }) => (
               <MenubarCheckboxItem key={id} checked={checked && !disabled} disabled={disabled} onCheckedChange={onChange}>
                 {label}
               </MenubarCheckboxItem>
             ))}
+            {options.length > 0 && settingsActions && <MenubarSeparator />}
+            {settingsActions}
           </MenubarContent>
         </MenubarMenu>}
         {extraMenus}

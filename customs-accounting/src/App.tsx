@@ -1,3 +1,5 @@
+import { DocumentPreview } from "@/components/document-preview";
+import { closePrintPreview } from "@/lib/open-print-preview";
 import { Suspense, lazy, useEffect } from "react";
 import { Switch, Route, useLocation } from "wouter";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -99,7 +101,7 @@ function PrintRoutes() {
 function ProtectedRouter() {
   const { user, isLoading } = useAuth();
   const { lang } = useLanguage();
-  const [location] = useLocation();
+  const [location, setLocation] = useLocation();
   useEffect(() => {
     if (!user || isLoading || window.name === "external-print-window") return;
     const timer = window.setTimeout(() => {
@@ -115,6 +117,7 @@ function ProtectedRouter() {
   const isDeveloperFrontendAllowedRoute = DEVELOPER_FRONTEND_ALLOWED_ROUTES.some(
     (route) => location === route || location.startsWith(`${route}/`)
   );
+  const isDocumentPreview = isExternalPrintRoute(location);
   const isExternalPrintMode =
     window.name === "external-print-window" && isExternalPrintRoute(location);
 
@@ -131,6 +134,18 @@ function ProtectedRouter() {
   }
 
   const healthAssistant = isDeveloperFrontendOnly ? null : <LedgerHealthAssistant />;
+
+  if (isDocumentPreview && !isExternalPrintMode) {
+    const returnPath = location.startsWith("/invoices/") ? "/invoices"
+      : location.startsWith("/receipts/") ? "/receipts"
+      : location.startsWith("/clients/") ? "/statements"
+      : "/customer-ledger";
+    return (
+      <DocumentPreview key={location} isAR={isAR} onClose={() => closePrintPreview(() => setLocation(returnPath))}>
+        <PrintRoutes />
+      </DocumentPreview>
+    );
+  }
 
   if (isExternalPrintMode) {
     return (
@@ -163,6 +178,7 @@ function ProtectedRouter() {
         <Route path="/users" component={UsersPage} />
         <Route path="/users-management" component={UsersPage} />
         <Route path="/accounting" component={AccountingPage} />
+        <Route path="/accounting/invoice/:invoiceId" component={AccountingPage} />
         <Route path="/accounting/dashboard/:filter" component={AccountingPage} />
         <Route path="/trash" component={TrashPage} />
         <Route path="/dev" component={DeveloperSettingsPage} />

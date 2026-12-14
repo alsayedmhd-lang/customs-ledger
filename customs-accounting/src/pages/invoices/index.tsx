@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { TableExport, type ExportColumn } from "@/components/table-export";
 import { receiptPartyName } from "@/lib/receipt-party";
 import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
@@ -766,8 +767,7 @@ export default function InvoicesList() {
                       <div className="flex items-center justify-center gap-2 whitespace-nowrap">
                         <button
                           onClick={() => {
-                            const openPreview = window.electronAPI?.openExternalPrintWindow;
-                            if (!openPreview || inv.status === "cancelled") return;
+                            if (inv.status === "cancelled") return;
                             if (inv.status === "draft") {
                               if (!isClient && can("canEditInvoices")) {
                                 setLocation(`/invoices/${inv.id}/edit`, { state: { printDraftInvoice: inv.id } });
@@ -779,7 +779,7 @@ export default function InvoicesList() {
                               }
                               return;
                             }
-                            void openPreview(`#/invoices/${inv.id}/receipt`);
+                            void openPrintPreview(`#/invoices/${inv.id}/receipt`);
                           }}
                           className="p-1.5 text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-950/30 hover:bg-violet-100 dark:hover:bg-violet-900/40 rounded-lg transition-colors"
                           title={printRestriction ? `${previewLabel} — ${printRestriction}` : t("print")}

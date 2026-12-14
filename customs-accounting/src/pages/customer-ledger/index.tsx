@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
 import { getClientInvoiceReference, getLedgerReferenceValue, invoiceReferenceLabels } from "@/lib/client-invoice-reference";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
@@ -205,7 +206,7 @@ export default function CustomerLedgerPage() {
   const openPrintPage = () => {
   if (!effectiveClientId) return;
 
-  (window as any).electronAPI?.openExternalPrintWindow?.(
+  void openPrintPreview(
     `#/customer-ledger/print?${new URLSearchParams({
       clientId: String(effectiveClientId),
       from: fromDate,

@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
@@ -180,9 +181,7 @@ export default function ClientDetail() {
               if (invoiceStatus) params.set("invoiceStatus", invoiceStatus);
               if (search.trim()) params.set("search", search.trim());
 
-               (window as any).electronAPI?.openExternalPrintWindow?.(
-                 `#/clients/${client.id}/statement?${params.toString()}`
-              );
+              void openPrintPreview(`#/clients/${client.id}/statement?${params.toString()}`);
             }}
 
             className="flex-1 md:flex-none px-4 py-2 bg-primary text-primary-foreground font-medium rounded-xl shadow-lg shadow-primary/25 hover:shadow-xl transition-all flex items-center justify-center gap-2"

@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { reportLedgerHealth } from "@/lib/ledger-health";
 import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
@@ -891,13 +892,11 @@ export default function InvoiceForm() {
   }>({ preview: "saved" });
 
   // Open the same desktop preview used by the invoice list after saving.
-  const openSavedInvoicePreview = (savedInvoiceId: number) => {
+  const openSavedInvoicePreview = (savedInvoiceId: number, openInBrowser = false) => {
+    if (!isDesktop && !openInBrowser) return;
     if (!Number.isInteger(savedInvoiceId) || savedInvoiceId <= 0) return;
     try {
-      const result = (window as any).electronAPI?.openExternalPrintWindow?.(
-        `#/invoices/${savedInvoiceId}/receipt`
-      );
-      Promise.resolve(result).catch((error) => {
+      void openPrintPreview(`#/invoices/${savedInvoiceId}/receipt`).catch((error) => {
         reportLedgerHealth("print-preview", "print");
         console.error("Unable to open saved invoice preview:", error);
       });
@@ -920,18 +919,18 @@ export default function InvoiceForm() {
       });
       return;
     }
-    openSavedInvoicePreview(invoice.id);
+    openSavedInvoicePreview(invoice.id, intent === "issued");
   };
 
   useEffect(() => {
     const request = window.history.state;
-    if (!isDesktop || !isEdit || existingInvoice?.id !== invoiceId ||
+    if (!isEdit || existingInvoice?.id !== invoiceId ||
         request?.printDraftInvoice !== invoiceId || request === handledPrintRequest.current) return;
     handledPrintRequest.current = request;
     if (existingInvoice.status === "draft") {
       if (canIssueForPrint) setInvoiceConfirmation({ action: "print" });
     } else {
-      openSavedInvoicePreview(invoiceId);
+      openSavedInvoicePreview(invoiceId, true);
     }
   }, [isDesktop, isEdit, invoiceId, existingInvoice, canIssueForPrint]);
 
@@ -1115,12 +1114,7 @@ export default function InvoiceForm() {
               : ` After the advance payment, ${available} is available for receipts.`)
             : "";
           const openReceipt = (receiptId: number) => {
-            const path = `/receipts/${receiptId}/print`;
-            if (window.electronAPI?.openExternalPrintWindow) {
-              void window.electronAPI.openExternalPrintWindow(`#${path}`);
-            } else {
-              setLocation(path);
-            }
+            void openPrintPreview(`#/receipts/${receiptId}/print`);
           };
           toast({
             title: isAR ? "تعذّر حفظ تعديل الفاتورة" : "Invoice changes could not be saved",
@@ -1757,7 +1751,7 @@ export default function InvoiceForm() {
 
   const requestPrint = () => {
     if (!existingInvoice || existingInvoice.status === "cancelled") return;
-    if (isDesktop && existingInvoice.status === "draft") {
+    if (existingInvoice.status === "draft") {
       if (canIssueForPrint) {
         setInvoiceConfirmation({ action: "print" });
       } else {
@@ -1765,7 +1759,7 @@ export default function InvoiceForm() {
       }
       return;
     }
-    openSavedInvoicePreview(invoiceId);
+    openSavedInvoicePreview(invoiceId, true);
   };
 
   const applyTemplate = (index: number, templateIdStr: string) => {
@@ -2533,10 +2527,7 @@ export default function InvoiceForm() {
                 {movement.viewableReceiptId && (
                   <button type="button" className="text-primary underline"
                     onClick={() => {
-                      const route = `#/receipts/${movement.viewableReceiptId}/print`;
-                      const openPreview = (window as any).electronAPI?.openExternalPrintWindow;
-                      if (openPreview) void openPreview(route);
-                      else window.open(route, "_blank", "noopener");
+                      void openPrintPreview(`#/receipts/${movement.viewableReceiptId}/print`);
                     }}>
                     {isAR ? "عرض السند" : "View receipt"}
                   </button>
@@ -2684,9 +2675,9 @@ export default function InvoiceForm() {
                 ))}
               </select>
             </label>
-            {selectedCorrection && window.electronAPI?.openExternalPrintWindow && (
+            {selectedCorrection && (
               <button type="button" className="justify-self-start text-sm underline"
-                onClick={() => void window.electronAPI?.openExternalPrintWindow?.(`#/receipts/${selectedCorrection.id}/print`)}>
+                onClick={() => void openPrintPreview(`#/receipts/${selectedCorrection.id}/print`)}>
                 {isAR ? "معاينة السند المحدد" : "Preview selected receipt"}
               </button>
             )}
@@ -2813,7 +2804,7 @@ export default function InvoiceForm() {
                   </Link>
                 )}
 
-              <Link href={`/accounting?invoice=${encodeURIComponent(existingInvoice?.invoiceNumber || "")}`}>
+              <Link href={`/accounting/invoice/${invoiceId}`}>
                 <button className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl bg-muted/30 text-foreground text-sm font-medium hover:bg-muted/50">
                   <Calculator className="w-3.5 h-3.5" />
                   {isAR ? "الحسابات" : "Calculate"}

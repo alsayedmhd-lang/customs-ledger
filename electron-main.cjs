@@ -131,14 +131,16 @@ function saveUserPreferences(nextPreferences) {
   }
 }
 
+let appZoomFactor = 1;
+
 function setAppZoomFactor(zoomFactor, options = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
-  const nextZoomFactor = Number(clampZoomFactor(zoomFactor).toFixed(2));
-  mainWindow.webContents.setZoomFactor(nextZoomFactor);
+  appZoomFactor = Number(clampZoomFactor(zoomFactor).toFixed(2));
+  mainWindow.webContents.setZoomFactor(appZoomFactor);
 
   if (options.save !== false) {
-    saveUserPreferences({ zoomFactor: nextZoomFactor });
+    saveUserPreferences({ zoomFactor: appZoomFactor });
   }
 }
 
@@ -146,9 +148,8 @@ function adjustAppZoom(direction) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (direction !== "in" && direction !== "out") return;
 
-  const currentZoomFactor = mainWindow.webContents.getZoomFactor();
   const delta = direction === "in" ? ZOOM_STEP : -ZOOM_STEP;
-  setAppZoomFactor(currentZoomFactor + delta);
+  setAppZoomFactor(appZoomFactor + delta);
 }
 
 function setPreviewDocumentZoom(printWindow, factor) {
@@ -532,6 +533,7 @@ function createLedgerBackendSupervisor({ launch, probe, log, setTimer = setTimeo
   };
 }
 let ledgerBackendSupervisor;
+let ledgerBrowserPort;
 function getLedgerBackendPort(apiPath) {
   let configured = process.env.PORT;
   if (!configured) {
@@ -568,6 +570,7 @@ function probeLedgerBackend(port) {
 }
 function startLedgerBackendRecovery(options) {
   const port = getLedgerBackendPort(options.apiPath);
+  ledgerBrowserPort = port;
   ledgerBackendSupervisor = createLedgerBackendSupervisor({
     launch: () => { startBackend({ ...options, backendPort: port }); return backendProcess; },
     probe: () => probeLedgerBackend(port),
@@ -587,6 +590,10 @@ function startBackend({ apiPath, serverFile, appDataDbPath, backendPort }) {
   appendBackendLog(`Backend script: ${serverFile}`);
   appendBackendLog(`Backend cwd: ${apiPath}`);
 
+  const browserFrontendDir = app.isPackaged
+    ? path.join(process.resourcesPath, "app.asar.unpacked", "customs-accounting", "dist", "public")
+    : path.join(__dirname, "customs-accounting", "dist", "public");
+
   backendProcess = spawn(
   app.isPackaged
     ? process.execPath
@@ -595,7 +602,7 @@ function startBackend({ apiPath, serverFile, appDataDbPath, backendPort }) {
   {
     cwd: apiPath,
     windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
@@ -605,8 +612,21 @@ function startBackend({ apiPath, serverFile, appDataDbPath, backendPort }) {
       DB_PROVIDER: "sqlite",
       APP_DATA_ROOT: path.dirname(path.dirname(appDataDbPath)),
       LEDGER_ELECTRON_USER_DATA: app.getPath("userData"),
+      LEDGER_BROWSER_FRONTEND_DIR: browserFrontendDir,
     },
     detached: false,
+  });
+
+  const child = backendProcess;
+  child.on("message", (message) => {
+    if (message?.type !== "ledger-browser-license-request" || !child.connected) return;
+    child.send({
+      type: "ledger-browser-license-response",
+      id: message.id,
+      valid: getLicenseStatus().valid === true,
+    }, (error) => {
+      if (error) appendBackendLog(`Browser license response failed: ${error.message}`);
+    });
   });
 
   backendProcess.stdout.on("data", (data) => {
@@ -1172,9 +1192,11 @@ function createWindow() {
   saveUserPreferences({ zoomFactor: userPreferences.zoomFactor });
   setAppZoomFactor(userPreferences.zoomFactor, { save: false });
 
-  mainWindow.webContents.on("did-finish-load", () => {
-    setAppZoomFactor(readUserPreferences().zoomFactor, { save: false });
-  });
+  const restoreAppZoom = () => setAppZoomFactor(appZoomFactor, { save: false });
+  mainWindow.webContents.on("did-finish-load", restoreAppZoom);
+  for (const event of ["maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
+    mainWindow.on(event, restoreAppZoom);
+  }
 
   mainWindow.webContents.on("will-prevent-unload", (event) => {
     const choice = dialog.showMessageBoxSync(mainWindow, {
@@ -2070,6 +2092,15 @@ async function tryTrustedPeerAttachment(payload, root) {
 }
 
 ipcMain.handle("app:get-version", () => app.getVersion());
+
+ipcMain.handle("app:open-browser", async (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() ||
+      event.sender !== mainWindow.webContents || !ledgerBrowserPort) {
+    return false;
+  }
+  await shell.openExternal(`http://127.0.0.1:${ledgerBrowserPort}/ledger/`);
+  return true;
+});
 function healthReportWindow(event, report) {
   const window = BrowserWindow.fromWebContents(event.sender);
   if (!window || window.isDestroyed() ||
@@ -3167,6 +3198,66 @@ ipcMain.handle("print-preview:open-external-window", async (_event, url) => {
   }
 });
 
+function* reportFilePaths(filePath) {
+  const { dir, name, ext } = path.parse(filePath);
+  yield filePath;
+  for (let index = 1; ; index++) {
+    yield path.join(dir, `${name} (${index})${ext}`);
+  }
+}
+
+async function saveSummaryReport(window, fileName, extension, getContents) {
+  const requestedPath = path.join(app.getPath("documents"), `${safeFileName(fileName)}.${extension}`);
+  let defaultPath = requestedPath;
+  for (const candidate of reportFilePaths(requestedPath)) {
+    if (fs.existsSync(candidate)) continue;
+    defaultPath = candidate;
+    break;
+  }
+  const { canceled, filePath } = await dialog.showSaveDialog(window, {
+    title: extension === "pdf" ? "حفظ ملف PDF" : "حفظ ملف Excel",
+    defaultPath,
+    filters: [{ name: extension === "pdf" ? "PDF Files" : "Excel Files", extensions: [extension] }],
+  });
+  if (canceled || !filePath || window.isDestroyed()) return { success: false, canceled: true };
+
+  const contents = await getContents();
+  if (!contents) return { success: false, canceled: true };
+  const outputPath = path.extname(filePath).toLowerCase() === `.${extension}` ? filePath : `${filePath}.${extension}`;
+  for (const candidate of reportFilePaths(outputPath)) {
+    let handle;
+    try {
+      handle = await fs.promises.open(candidate, "wx");
+    } catch (error) {
+      if (error.code === "EEXIST") continue;
+      throw error;
+    }
+    try {
+      try {
+        await handle.writeFile(contents);
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      await fs.promises.unlink(candidate).catch(() => {});
+      throw error;
+    }
+    return { success: true, filePath: candidate };
+  }
+}
+
+ipcMain.handle("save-summary-excel", async (event, fileName, bytes) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== event.sender.mainFrame || !(bytes instanceof Uint8Array)) {
+    return { success: false, canceled: true };
+  }
+  try {
+    return await saveSummaryReport(mainWindow, fileName, "xlsx", () => bytes);
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle("save-current-page-pdf", async (event, fileName, options) => {
   try {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -3179,35 +3270,18 @@ ipcMain.handle("save-current-page-pdf", async (event, fileName, options) => {
       return { success: false, canceled: true };
     }
 
-    const safeName = safeFileName(fileName);
-    const defaultPath = path.join(app.getPath("documents"), `${safeName}.pdf`);
+    const window = mainWindow;
+    return await saveSummaryReport(window, fileName, "pdf", async () => {
+      if (isInvoiceOutputPage(window) && !(await allowInvoiceOutput(window))) return null;
 
-    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
-      title: "حفظ ملف PDF",
-      defaultPath,
-      filters: [{ name: "PDF Files", extensions: ["pdf"] }],
+      return window.webContents.printToPDF({
+        pageSize: "A4",
+        printBackground: true,
+        marginsType: 1,
+        landscape: false,
+        preferCSSPageSize: options?.preferCSSPageSize === true,
+      });
     });
-
-    if (canceled || !filePath) {
-      return { success: false, canceled: true };
-    }
-
-    if (!mainWindow || mainWindow.isDestroyed()) return { success: false, canceled: true };
-    if (isInvoiceOutputPage(mainWindow) && !(await allowInvoiceOutput(mainWindow))) {
-      return { success: false, canceled: true };
-    }
-
-    const pdfBuffer = await mainWindow.webContents.printToPDF({
-      pageSize: "A4",
-      printBackground: true,
-      marginsType: 1,
-      landscape: false,
-      preferCSSPageSize: options?.preferCSSPageSize === true,
-    });
-
-    fs.writeFileSync(filePath, pdfBuffer);
-
-    return { success: true, filePath };
   } catch (error) {
     console.error("PDF save error:", error);
     return { success: false, error: error.message };

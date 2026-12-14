@@ -1,6 +1,6 @@
 {
   "name": "ledger",
-  "version": "2.5.19",
+  "version": "2.5.37",
   "author": "Mohamed sayed - +201009396521 - +97460020446 ",
   "type": "module",
   "private": true,
@@ -107,6 +107,9 @@
       "node_modules/lodash.isequal/**/*",
       "node_modules/semver/**/*",
       "node_modules/tiny-typed-emitter/**/*"
+    ],
+    "asarUnpack": [
+      "customs-accounting/dist/public/**"
     ],
     "extraResources": [
       {

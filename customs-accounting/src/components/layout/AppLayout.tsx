@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
 import {
   LayoutDashboard,
+  Globe,
   Users,
   FileText,
   Settings,
@@ -22,6 +23,7 @@ import { useLanguage } from "@/lib/language-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
 import { useDisplaySettings } from "@/lib/display-settings-context";
 import { getRoleLabel } from "@/lib/role-labels";
+import { toast } from "@/hooks/use-toast";
 import SettingsPanel from "./SettingsPanel";
 import { motion, AnimatePresence } from "framer-motion";
 
@@ -71,6 +73,8 @@ export default function AppLayout({ children }: AppLayoutProps) {
   }, [sidebarCollapsed]);
 
     useEffect(() => {
+      if (window.electronAPI) return;
+
       const handleWheel = (e: WheelEvent) => {
         if (!e.ctrlKey) return;
 
@@ -204,6 +208,19 @@ export default function AppLayout({ children }: AppLayoutProps) {
     weekday: "long", year: "numeric", month: "long", day: "numeric",
   });
   const isPrintRoute = location.includes("/print");
+  const openLedgerInBrowser = window.electronAPI?.openLedgerInBrowser;
+
+  async function handleOpenLedgerInBrowser() {
+    try {
+      if (await openLedgerInBrowser?.()) return;
+    } catch (error) {
+      console.error("Failed to open Ledger in the browser", error);
+    }
+    toast({
+      title: isAR ? "تعذّر فتح Ledger في المتصفح" : "Could not open Ledger in the browser",
+      variant: "destructive",
+    });
+  }
 
   const SidebarContent = ({
     collapsed = false,
@@ -454,6 +471,16 @@ export default function AppLayout({ children }: AppLayoutProps) {
             <span className="text-xs text-muted-foreground font-medium hidden sm:block"><bdi dir={dateDirection(lang)}>{todayStr}</bdi></span>
           </div>
           <div className="flex items-center gap-2">
+            {openLedgerInBrowser && !isPrintRoute && (
+              <button
+                type="button"
+                onClick={handleOpenLedgerInBrowser}
+                className="flex items-center gap-1.5 rounded-xl border border-border bg-background/80 px-2 py-1 text-xs shadow-sm hover:bg-muted"
+              >
+                <Globe className="h-4 w-4" aria-hidden="true" />
+                {isAR ? "فتح الموقع" : "Open in browser"}
+              </button>
+            )}
             {/* Language toggle */}
             <button
               onClick={() => setLang(lang === "ar" ? "en" : "ar")}

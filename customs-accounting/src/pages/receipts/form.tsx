@@ -1,3 +1,4 @@
+import { openPrintPreview } from "@/lib/open-print-preview";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { reportLedgerHealth } from "@/lib/ledger-health";
 import { invoiceQueryId, invoiceReceiptAmount } from "@/lib/invoice-receipt-link";
@@ -313,16 +314,16 @@ export default function ReceiptForm() {
         title: tr("تم الحفظ", "Saved"),
         description: isEdit ? tr("تم تحديث سند القبض بنجاح", "Receipt updated successfully") : tr("تم إنشاء سند القبض بنجاح", "Receipt created successfully"),
       });
-      try {
-        await (window as any).electronAPI?.openExternalPrintWindow?.(
-          `#/receipts/${saved.id}/print`
-        );
-      } catch (printError) {
-        reportLedgerHealth("print-preview", "print");
-        console.error("Receipt print window error:", printError);
-      }
       if (!isEdit && (lines?.length || window.electronAPI?.checkLedgerHealth)) {
         setLocation(`/receipts/${saved.id}/edit`);
+      }
+      if (window.electronAPI?.openExternalPrintWindow) {
+        try {
+          await openPrintPreview(`#/receipts/${saved.id}/print`);
+        } catch (printError) {
+          reportLedgerHealth("print-preview", "print");
+          console.error("Receipt print preview error:", printError);
+        }
       }
 
     } catch (err) {

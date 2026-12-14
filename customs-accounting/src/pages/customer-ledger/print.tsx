@@ -358,7 +358,7 @@ export default function CustomerLedgerPrintPage() {
         {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
         <PrintPreviewOptions
           isAR={isAR}
-          onPrint={printFromPreview}
+          onPrint={() => printFromPreview(isAR)}
           extraMenus={
             <PrintInvoiceStatusMenu isAR={isAR} value={invoiceStatus} onChange={(value) => setInvoiceStatus(readInvoiceStatus(value))} />
           }
