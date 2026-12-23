@@ -2,6 +2,7 @@ export type PendingInvoiceAttachment = {
   key: string;
   rowKey?: string;
   filePath: string;
+  browserFile?: File;
   fileName: string;
   size: number;
   extension: string;
@@ -22,7 +23,7 @@ export async function persistPendingInvoiceAttachments(
   entries: PendingInvoiceAttachment[],
   context: AttachmentSaveContext,
   dependencies: {
-    saveFile: (input: { sourcePath: string; declarationBaseNumber: string; storedName: string }) => Promise<NonNullable<PendingInvoiceAttachment["savedFile"]>>;
+    saveFile: (input: { sourcePath: string; declarationBaseNumber: string; storedName: string }, entry: PendingInvoiceAttachment) => Promise<NonNullable<PendingInvoiceAttachment["savedFile"]>>;
     registerFile: (body: Record<string, unknown>, entry: PendingInvoiceAttachment) => Promise<void>;
   },
   change: (key: string, entry: PendingInvoiceAttachment | null) => void,
@@ -35,7 +36,7 @@ export async function persistPendingInvoiceAttachments(
     let entry = { ...original, error: undefined };
     try {
       if (!entry.savedFile || entry.savedBase !== context.declarationBaseNumber) {
-        const saved = await dependencies.saveFile({ sourcePath: entry.filePath, declarationBaseNumber: context.declarationBaseNumber, storedName: entry.storedName });
+        const saved = await dependencies.saveFile({ sourcePath: entry.filePath, declarationBaseNumber: context.declarationBaseNumber, storedName: entry.storedName }, entry);
         if (!saved.ok || !saved.relativePath || !saved.fileHash) throw new Error(saved.error || "Unable to save attachment");
         entry = { ...entry, savedFile: saved, savedBase: context.declarationBaseNumber };
         change(entry.key, entry);

@@ -5,7 +5,7 @@ import { invoiceQueryId, invoiceReceiptAmount } from "@/lib/invoice-receipt-link
 import { useEffect, useRef, useState } from "react";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useLocation, useParams, Link } from "wouter";
-import { useForm } from "react-hook-form";
+import { Controller, useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -18,7 +18,9 @@ import {
   useGetInvoice,
   useGetReceipt,
   useUpdateReceipt,
+  getGetReceiptQueryKey,
   getListReceiptsQueryKey,
+  type Receipt,
   getListInvoicesQueryKey,
   getGetInvoiceQueryKey,
 } from "@workspace/api-client-react";
@@ -64,11 +66,42 @@ const RECEIPT_STATUS_LABELS: Record<"draft" | "issued" | "cancelled", { ar: stri
   cancelled: { ar: "ملغى", en: "Cancelled" },
 };
 
+function receiptFormValues(receipt: Receipt): ReceiptFormValues {
+  return {
+    clientId: Number(receipt.clientId),
+    clientName: receipt.clientName || "",
+    invoiceId: receipt.invoiceId ? Number(receipt.invoiceId) : undefined,
+    invoiceNumber: receipt.invoiceNumber || "",
+    amount: Number(receipt.amount),
+    paymentMethod: receipt.paymentMethod,
+    status: receipt.status,
+    notes: receipt.notes ?? "",
+    receiptDate: receipt.receiptDate,
+  };
+}
+
 export default function ReceiptForm() {
-  const [, setLocation] = useLocation();
   const { id } = useParams<{ id: string }>();
-  const isEdit = Boolean(id);
-  const receiptId = parseInt(id || "0");
+  const receiptId = Number(id) || 0;
+  const { lang } = useLanguage();
+  const { data: receipt, isPending } = useGetReceipt(receiptId, {
+    query: { queryKey: getGetReceiptQueryKey(receiptId), enabled: Boolean(id) },
+    request: { cache: "no-store" },
+  });
+
+  if (id && !receipt) {
+    return isPending
+      ? <p role="status">{lang === "ar" ? "جارٍ تحميل سند القبض…" : "Loading receipt…"}</p>
+      : <p role="alert">{lang === "ar" ? "تعذّر تحميل سند القبض" : "Could not load receipt"}</p>;
+  }
+
+  return <ReceiptEditor key={id ?? "new"} existing={id ? receipt : undefined} />;
+}
+
+function ReceiptEditor({ existing }: { existing?: Receipt }) {
+  const [, setLocation] = useLocation();
+  const isEdit = Boolean(existing);
+  const receiptId = existing?.id ?? 0;
   const invoiceIdFromUrlNumber = invoiceQueryId(window.location.search, window.location.hash);
   const initializedInvoiceId = useRef<number | null>(null);
   const { data: clients } = useListClients();
@@ -76,7 +109,7 @@ export default function ReceiptForm() {
   const { data: linkedInvoice } = useGetInvoice(invoiceIdFromUrlNumber, {
     query: { queryKey: getGetInvoiceQueryKey(invoiceIdFromUrlNumber), enabled: !isEdit && invoiceIdFromUrlNumber > 0 },
   });
-  const { data: existing } = useGetReceipt(receiptId);
+  const receiptQueryKey = getGetReceiptQueryKey(receiptId);
   const queryClient = useQueryClient();
   const { toast: showToast } = useToast();
   const toast = (message: Parameters<typeof showToast>[0]) =>
@@ -116,6 +149,7 @@ export default function ReceiptForm() {
 
   const {
     register,
+    control,
     handleSubmit,
     watch,
     getValues,
@@ -124,7 +158,7 @@ export default function ReceiptForm() {
     formState: { errors, isSubmitting, isDirty },
   } = useForm<ReceiptFormValues>({
     resolver: zodResolver(formSchema),
-    defaultValues: {
+    defaultValues: existing ? receiptFormValues(existing) : {
       clientId: null,
       clientName: "",
       invoiceId: undefined,
@@ -186,32 +220,16 @@ export default function ReceiptForm() {
         Number(inv.clientId) === Number(effectiveClientId) &&
         inv.status !== "cancelled"
     );
-    useEffect(() => {
-      if (!existing || !isEdit) return;
-      if (!invoices || invoices.length === 0) return;
+  useEffect(() => {
+    if (!existing || !isEdit || isDirty) return;
 
-      const matchedInvoice = invoices.find(
-        (inv) => Number(inv.id) === Number(existing.invoiceId)
-      );
-
-      reset({
-        clientId: Number(existing.clientId),
-        clientName:
-          existing.clientName ||
-          matchedInvoice?.clientName ||
-          "",
-        invoiceId: existing.invoiceId ? Number(existing.invoiceId) : undefined,
-        invoiceNumber:
-          existing.invoiceNumber ||
-          matchedInvoice?.invoiceNumber ||
-          "",
-        amount: Number(existing.amount),
-        paymentMethod: existing.paymentMethod as "cash" | "transfer" | "check",
-        status: (["issued", "cancelled"].includes((existing as any).status) ? (existing as any).status : "draft") as "draft" | "issued" | "cancelled",
-        notes: existing.notes ?? "",
-        receiptDate: existing.receiptDate,
-      });
-    }, [existing?.id, isEdit, invoices?.length, reset]);
+    const matchedInvoice = invoices?.find(inv => Number(inv.id) === Number(existing.invoiceId));
+    reset({
+      ...receiptFormValues(existing),
+      clientName: existing.clientName || matchedInvoice?.clientName || "",
+      invoiceNumber: existing.invoiceNumber || matchedInvoice?.invoiceNumber || "",
+    });
+  }, [existing, isEdit, isDirty, invoices, reset]);
 
     useEffect(() => {
       const currentInvoiceId = watch("invoiceId");
@@ -296,6 +314,16 @@ export default function ReceiptForm() {
         saved = await createMutation.mutateAsync({ data: payload });
       }
 
+      const savedReceiptKey = getGetReceiptQueryKey(saved.id);
+      await queryClient.cancelQueries({ queryKey: savedReceiptKey, exact: true });
+      queryClient.setQueryData<Receipt>(savedReceiptKey, previous => ({
+        ...previous,
+        ...saved,
+        status: saved.status ?? data.status,
+        clientName: saved.clientName || data.clientName || "",
+        invoiceNumber: saved.invoiceNumber || data.invoiceNumber || null,
+      }));
+
       allocationRequestId.current = "";
       setAllocationDraft(null);
       void queryClient.invalidateQueries({
@@ -307,7 +335,7 @@ export default function ReceiptForm() {
       window.dispatchEvent(new Event("ledger-receipt-saved"));
       if (JSON.stringify(getValues()) === submittedReceiptSnapshot) {
         markChangesSaved();
-        reset(submittedReceiptValues);
+        reset({ ...submittedReceiptValues, status: saved.status ?? data.status });
       }
 
       toast({
@@ -390,6 +418,9 @@ export default function ReceiptForm() {
         clientId: Number(existing.clientId), invoiceId: Number(existing.invoiceId), amount: Number(existing.amount),
       }, `/api/receipts/${receiptId}/issue`))) return;
       const issued = await issueReceipt(receiptId);
+      await queryClient.cancelQueries({ queryKey: receiptQueryKey, exact: true });
+      queryClient.setQueryData<Receipt>(receiptQueryKey, previous => previous && ({ ...previous, ...issued }));
+      void queryClient.invalidateQueries({ queryKey: receiptQueryKey, exact: true });
       queryClient.invalidateQueries({ queryKey: getListReceiptsQueryKey() });
       queryClient.invalidateQueries({ queryKey: getListInvoicesQueryKey() });
       reset({
@@ -457,6 +488,12 @@ export default function ReceiptForm() {
         </Link>
         <div>
           <h1 className="text-2xl font-bold">{isEdit ? tr("تعديل سند القبض", "Edit Receipt") : tr("سند قبض جديد", "New Receipt")}</h1>
+          {existing?.receiptNumber && (
+            <p className="text-sm font-medium">
+              {tr("رقم السند", "Receipt number")}{" "}
+              <bdi dir="ltr" className="font-mono">{existing.receiptNumber}</bdi>
+            </p>
+          )}
           <p className="text-sm text-muted-foreground">
             {isEdit ? tr("تعديل بيانات السند", "Edit receipt details") : tr("إنشاء سند قبض جديد", "Create a new receipt")}
           </p>
@@ -627,47 +664,53 @@ export default function ReceiptForm() {
           {/* Payment Method */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             <div className="space-y-2">
-              <Label>{tr("طريقة الدفع", "Payment method")} <span className="text-destructive">*</span></Label>
-              <Select
-                value={watch("paymentMethod")}
-                onValueChange={(v) => setValue("paymentMethod", v as "cash" | "transfer" | "check", { shouldValidate: true, shouldDirty: true })}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent
-                    position="popper"
-                    className="z-[9999] bg-white dark:bg-slate-900 opacity-100 backdrop-blur-none border border-slate-300 shadow-2xl"
-                  >
-                  {Object.entries(PAYMENT_METHOD_LABELS).map(([value, label]) => (
-                    <SelectItem key={value} value={value}>{isAR ? label.ar : label.en}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label htmlFor="receipt-paymentMethod">{tr("طريقة الدفع", "Payment method")} <span className="text-destructive">*</span></Label>
+              <Controller
+                name="paymentMethod"
+                control={control}
+                render={({ field }) => (
+                  <Select value={field.value} onValueChange={field.onChange}>
+                    <SelectTrigger id="receipt-paymentMethod" ref={field.ref} onBlur={field.onBlur}>
+                      <SelectValue>
+                        {PAYMENT_METHOD_LABELS[field.value]?.[lang]}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent
+                        position="popper"
+                        className="z-[9999] bg-white dark:bg-slate-900 opacity-100 backdrop-blur-none border border-slate-300 shadow-2xl"
+                      >
+                      {Object.entries(PAYMENT_METHOD_LABELS).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>{isAR ? label.ar : label.en}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
             </div>
 
             <div className="space-y-2">
-              <Label>{tr("حالة السند", "Receipt status")} <span className="text-destructive">*</span></Label>
-              <Select
-                value={watch("status") || "draft"}
-                onValueChange={(v) => setValue("status", v as "draft" | "issued" | "cancelled", { shouldValidate: true, shouldDirty: true })}
-              >
-                <SelectTrigger>
-                  <SelectValue>
-                    {isAR
-                      ? RECEIPT_STATUS_LABELS[watch("status") || "draft"].ar
-                      : RECEIPT_STATUS_LABELS[watch("status") || "draft"].en}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent
-                    position="popper"
-                    className="z-[9999] bg-white dark:bg-slate-900 opacity-100 backdrop-blur-none border border-slate-300 shadow-2xl"
-                  >
-                  {Object.entries(RECEIPT_STATUS_LABELS).map(([value, label]) => (
-                    <SelectItem key={value} value={value}>{isAR ? label.ar : label.en}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label htmlFor="receipt-status">{tr("حالة السند", "Receipt status")} <span className="text-destructive">*</span></Label>
+              <Controller
+                name="status"
+                control={control}
+                render={({ field }) => (
+                  <Select value={field.value} onValueChange={field.onChange}>
+                    <SelectTrigger id="receipt-status" ref={field.ref} onBlur={field.onBlur}>
+                      <SelectValue>
+                        {RECEIPT_STATUS_LABELS[field.value]?.[lang]}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent
+                        position="popper"
+                        className="z-[9999] bg-white dark:bg-slate-900 opacity-100 backdrop-blur-none border border-slate-300 shadow-2xl"
+                      >
+                      {Object.entries(RECEIPT_STATUS_LABELS).map(([value, label]) => (
+                        <SelectItem key={value} value={value}>{isAR ? label.ar : label.en}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
             </div>
           </div>
 

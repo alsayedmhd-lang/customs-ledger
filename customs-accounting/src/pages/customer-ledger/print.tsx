@@ -69,16 +69,11 @@ async function fetchClients() {
 }
 
 function getPrintQueryParams() {
-  if (window.location.search) {
-    return new URLSearchParams(window.location.search);
-  }
+  const { hash, search } = window.location;
+  const hashQueryIndex = hash.indexOf("?");
+  const query = hashQueryIndex === -1 ? search : hash.slice(hashQueryIndex + 1);
 
-  const hashQueryIndex = window.location.hash.indexOf("?");
-  if (hashQueryIndex === -1) {
-    return new URLSearchParams();
-  }
-
-  return new URLSearchParams(window.location.hash.slice(hashQueryIndex + 1));
+  return new URLSearchParams(query);
 }
 
 function formatCustomerLedgerReference(clientId: string | number | null | undefined) {
@@ -124,6 +119,24 @@ export default function CustomerLedgerPrintPage() {
       return false;
     }
   });
+
+  const [stampOverride, setStampOverride] = useState<boolean>();
+  const canToggleStamp = settings.showStampOnStatements || brandingAccess.stamp;
+  const stampVisible = settings.showStampOnStatements
+    ? showStamp
+    : brandingAccess.stamp && stampOverride === true;
+  const [showAccountantSignature, setShowAccountantSignature] = usePrintPreference("financial_summary_show_accountant_signature", false);
+  const accountantSignature = !isClient && settings.showAccountantSignature
+    ? settings.accountantSignatureBase64
+    : null;
+
+  function updatePreviewStamp(checked: boolean) {
+    if (settings.showStampOnStatements) {
+      setShowStamp(checked);
+    } else if (brandingAccess.stamp) {
+      setStampOverride(checked);
+    }
+  }
 
   function toggleStampPosition(val: boolean) {
     setStampOverAccountant(val);
@@ -365,11 +378,12 @@ export default function CustomerLedgerPrintPage() {
           options={isClient ? [] : [
           ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
           ...(brandingAccess.watermark && settings.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
-          ...(settings.showStampOnStatements ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: setShowStamp } as const] : []),
-          ...(settings.showStampOnStatements ? [{ id: "stampPosition", label: isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant", checked: stampOverAccountant, onChange: toggleStampPosition } as const] : []),
+          { id: "stamp", label: isAR ? "الختم" : "Stamp", checked: stampVisible, onChange: updatePreviewStamp, disabled: !canToggleStamp },
+          { id: "accountantSignature", label: isAR ? "توقيع المحاسب" : "Accountant Signature", checked: showAccountantSignature, onChange: setShowAccountantSignature, disabled: !accountantSignature },
+          { id: "stampPosition", label: isAR ? "الختم فوق المحاسب" : "Stamp Over Accountant", checked: stampOverAccountant, onChange: toggleStampPosition, disabled: !stampVisible },
         ]} />
         {logo.controls}
-        {stamp.enabled && settings.showStampOnStatements && showStamp && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
+        {stamp.enabled && stampVisible && <PrintStampSizeCounter isAR={isAR} offset={stamp.offset} />}
 
         {!isClient && (
         <button
@@ -685,7 +699,16 @@ export default function CustomerLedgerPrintPage() {
 
         {/* FOOTER */}
         <footer className="print-footer relative z-[110]">
-        {settings.showStampOnStatements && showStamp && (
+        {showAccountantSignature && accountantSignature && (
+          <div className="relative h-20 break-inside-avoid">
+            <img
+              src={accountantSignature}
+              alt={isAR ? "توقيع المحاسب" : "Accountant Signature"}
+              className="absolute bottom-1 left-[22%] h-[4.5rem] max-w-[28%] -translate-x-1/2 object-contain mix-blend-multiply"
+            />
+          </div>
+        )}
+        {stampVisible && (
           <div
             className="print-signature-stamp-area pointer-events-none absolute bottom-8"
             style={{

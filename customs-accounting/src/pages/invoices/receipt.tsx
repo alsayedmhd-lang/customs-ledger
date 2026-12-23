@@ -6,12 +6,14 @@ import { getPrintBrandingAccess } from "@/lib/print-branding-access";
 import { PrintPreviewOptions, usePrintPreference } from "@/components/print-preview-options";
 import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
 import { getInvoicePrintNetTotal } from "@/lib/invoice-print-totals";
+import { lookupReceiptPath } from "@/lib/invoice-receipt-link";
+import { toast } from "@/hooks/use-toast";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useParams } from "wouter";
+import { useLocation, useParams } from "wouter";
 import { useGetInvoice } from "@workspace/api-client-react";
-import { Calculator } from "lucide-react";
+import { Calculator, Copy, Receipt } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
 import InvoicePrintHeader from "@/components/invoice-print-header";
@@ -168,6 +170,7 @@ export default function InvoiceReceipt() {
 
 function InvoicePrintPreview({ invoiceId }: { invoiceId: number }) {
   const { isFetching: invoicePreviewFetching, isError: invoicePreviewFailed, data: invoice, isLoading } = useGetInvoice(invoiceId);
+  const [receiptLookupPending, setReceiptLookupPending] = useState(false);
   const [showPaymentDetails, setShowPaymentDetails] = useState(true);
   const [editedPrintNotes, setEditedPrintNotes] = useState<string | null>(null);
   const { data: advancePayments, isFetching: loadingAdvancePayments, isError: advancePaymentsFailed } = useQuery({
@@ -181,7 +184,8 @@ function InvoicePrintPreview({ invoiceId }: { invoiceId: number }) {
   const { currencySymbol, lang } = useLanguage();
   const { settings: company, logoSrc, stampSrc, watermarkSrc } = useCompanySettings();
   const isAR = lang === "ar";
-  const { user } = useAuth();
+  const { user, can } = useAuth();
+  const [, setLocation] = useLocation();
   const isClient = user?.role === "client";
   const isExternalPrintWindow = window.name === "external-print-window";
 
@@ -270,6 +274,21 @@ const impExpValue =
   (invoice as any).impExp ||
   "-";
 
+  const handleReceiptClick = async () => {
+    if (receiptLookupPending) return;
+    setReceiptLookupPending(true);
+    try {
+      setLocation(await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL, sessionStorage.getItem("auth_token")));
+    } catch {
+      toast({
+        title: isAR ? "تعذّر فتح سند القبض" : "Unable to open receipt",
+        variant: "destructive",
+      });
+    } finally {
+      setReceiptLookupPending(false);
+    }
+  };
+
   const getInvoicePdfFileName = () =>
     `${invoice.invoiceNumber || "invoice"} - ${invoice.clientName || "client"}.pdf`;
 
@@ -294,6 +313,7 @@ const impExpValue =
         <div className="print:hidden p-8 text-center" dir={isAR ? "rtl" : "ltr"}
           data-invoice-output="blocked"
           data-output-reason={isAR ? "أصدر الفاتورة للطباعة" : "Issue the invoice to print"}>
+          <p className="mb-1 text-sm font-semibold">{isAR ? "حالة الفاتورة: مسودة" : "Invoice status: Draft"}</p>
           <p>{isAR ? "أصدر الفاتورة للطباعة" : "Issue the invoice to print"}</p>
           {window.name === "external-print-window" && (
             <button type="button" className="mt-3 underline" onClick={() => window.close()}>
@@ -304,6 +324,13 @@ const impExpValue =
       );
     }
   }
+
+  const statusLabels = {
+    draft: isAR ? "مسودة" : "Draft",
+    issued: isAR ? "صادرة" : "Issued",
+    paid: isAR ? "مدفوعة" : "Paid",
+    cancelled: isAR ? "ملغاة" : "Cancelled",
+  };
 
   return (
     <A4PrintShell
@@ -452,13 +479,30 @@ const impExpValue =
 
       {/* Controls - hidden on print */}
       <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
+        <span className="print:hidden rounded-full border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800">
+          {isAR ? "حالة الفاتورة" : "Invoice status"}{": "}{statusLabels[invoice.status ?? "draft"]}
+        </span>
         <PrintPreviewOptions
           isAR={isAR}
           settingsActions={!isClient && !isExternalPrintWindow && (
-            <MenubarItem onSelect={() => { window.location.hash = `#/accounting/invoice/${invoice.id}`; }}>
-              <Calculator className="me-2 size-4" aria-hidden="true" />
-              {isAR ? "الحسابات" : "Calculate Invoice"}
-            </MenubarItem>
+            <>
+              {can("canEditInvoices") && (
+                <MenubarItem onSelect={() => setLocation(`/invoices/${invoice.id}/edit?edit-copy`)}>
+                  <Copy className="me-2 size-4" aria-hidden="true" />
+                  {isAR ? "نسخ الفاتورة" : "Copy Invoice"}
+                </MenubarItem>
+              )}
+              {can("canEditReceipts") && invoice.status !== "cancelled" && (
+                <MenubarItem disabled={receiptLookupPending} onSelect={() => void handleReceiptClick()}>
+                  <Receipt className="me-2 size-4" aria-hidden="true" />
+                  {isAR ? "سند القبض" : "Payment Receipt"}
+                </MenubarItem>
+              )}
+              <MenubarItem onSelect={() => { window.location.hash = `#/accounting/invoice/${invoice.id}`; }}>
+                <Calculator className="me-2 size-4" aria-hidden="true" />
+                {isAR ? "الحسابات" : "Calculate Invoice"}
+              </MenubarItem>
+            </>
           )}
           outputDisabled={Boolean(printRestriction) || loadingAdvancePayments}
           onPrint={() => {

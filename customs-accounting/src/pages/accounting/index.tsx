@@ -1,3 +1,4 @@
+import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { TableExport, type ExportColumn } from "@/components/table-export";
 import FeePaymentsReview from "./FeePaymentsReview";
 import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
@@ -128,6 +129,15 @@ function calcIncome(row: AccountingRow, e: RowEdit) {
   );
 }
 
+function calcNetIncome(row: AccountingRow, edit: RowEdit) {
+  return calcIncome(row, edit)
+    - (edit.transportationPaid ? 0 : p(edit.transportation))
+    - (edit.laborPaid ? 0 : p(edit.labor))
+    - (edit.otherExpensesPaid ? 0 : p(edit.otherExpenses));
+}
+
+type ExtraSummaryFilter = "unpaidInvoices" | "netIncome";
+
 function isDirty(row: AccountingRow, e: RowEdit) {
   return (
     p(e.payments) !== row.payments ||
@@ -223,7 +233,7 @@ function TxtInput({
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
-  suggestions: readonly (string | null | undefined)[];
+  suggestions: readonly string[];
   fullWidth?: boolean;
 }) {
   const [showCompletion, setShowCompletion] = useState(false);
@@ -234,7 +244,7 @@ function TxtInput({
   const matches = useMemo(() => {
     if (!showCompletion || !query) return [];
 
-    return uniqueTextOptions(suggestions).filter((entry) =>
+    return suggestions.filter((entry) =>
       normalizeFilterText(entry).includes(query)
     );
   }, [showCompletion, query, suggestions]);
@@ -465,10 +475,12 @@ export default function AccountingPage() {
   ), [searchInvoices]);
 
   const { filter } = useParams<{ filter?: string }>();
-  const [balanceFilter, setBalanceFilter] = useState(() => accountingBalanceFields.find(field => field === filter));
+  const openedFromInvoice = useRef(Boolean(useParams<{ invoiceId?: string }>().invoiceId || readAccountingInvoiceLink()));
+  const filterScope = openedFromInvoice.current ? null : `accounting:${filter ?? "list"}`;
+  const [balanceFilter, setBalanceFilter] = useSessionTableFilter(filterScope, "balanceFilter", () => accountingBalanceFields.find(field => field === filter));
   const paymentBalances = useQuery({
     ...invoiceBalancesQuery(user?.id),
-    enabled: balanceFilter === "payments" && !isClient && (user?.role === "admin" || can("canViewAccounting")),
+    enabled: !isClient && (user?.role === "admin" || can("canViewAccounting")),
   });
   const paidByInvoice = useMemo(() => new Map(
     paymentBalances.data?.map(invoice => [invoice.id, invoice.paidCents]),
@@ -483,15 +495,15 @@ export default function AccountingPage() {
     ? rows.find((row) => row.id === linkedInvoiceId)?.invoiceNumber ?? ""
     : invoiceFromQuery;
 
-  const [search, setSearch] = useState(initialInvoice);
+  const [search, setSearch] = useSessionTableFilter(filterScope, "search", initialInvoice);
   const [linkedInvoice, setLinkedInvoice] = useState(initialInvoice);
   const consumingInvoiceLink = useRef(false);
-  const [clientFilter, setClientFilter] = useState("");
-  const [driverFilter, setDriverFilter] = useState("");
-  const [locationFilter, setLocationFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
+  const [clientFilter, setClientFilter] = useSessionTableFilter(filterScope, "clientFilter", "");
+  const [driverFilter, setDriverFilter] = useSessionTableFilter(filterScope, "driverFilter", "");
+  const [locationFilter, setLocationFilter] = useSessionTableFilter(filterScope, "locationFilter", "");
+  const [statusFilter, setStatusFilter] = useSessionTableFilter(filterScope, "statusFilter", "");
   // نطاق التاريخ الافتراضي: من اول أشهر حتى اليوم
-  const [dateFrom, setDateFrom] = useState(() => {
+  const [dateFrom, setDateFrom] = useSessionTableFilter(filterScope, "dateFrom", () => {
     if (balanceFilter || linkedInvoiceId) return "";
     const date = new Date();
     date.setDate(1);
@@ -505,7 +517,7 @@ export default function AccountingPage() {
     return `${year}-${month}-${day}`;
   });
 
-  const [dateTo, setDateTo] = useState(() => {
+  const [dateTo, setDateTo] = useSessionTableFilter(filterScope, "dateTo", () => {
     if (balanceFilter || linkedInvoiceId) return "";
     const date = new Date();
 
@@ -515,7 +527,7 @@ export default function AccountingPage() {
 
     return `${year}-${month}-${day}`;
   });
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useSessionTableFilter(filterScope, "filtersOpen", false);
   const [showAmounts, setShowAmounts] = useState(false);
   const [rowAmountVisibility, setRowAmountVisibility] = useState<Record<number, boolean>>({});
   const toggleRowAmounts = (id: number) => {
@@ -560,9 +572,9 @@ export default function AccountingPage() {
       consumingInvoiceLink.current = false;
       return;
     }
+    if (!initialInvoice) return;
     setSearch(initialInvoice);
     setLinkedInvoice(initialInvoice);
-    if (!initialInvoice) return;
 
     // Use the invoice link once; future visits start with an empty search.
     const url = new URL(window.location.href);
@@ -671,10 +683,13 @@ export default function AccountingPage() {
     () => uniqueTextOptions(rows.map((r) => r.Notes)),
     [rows],
   );
+
+  const [extraSummaryFilter, setExtraSummaryFilter] = useState<ExtraSummaryFilter>();
+  const summaryFilter = extraSummaryFilter ?? balanceFilter;
+
   const filtered = useMemo(
     () =>
       rows.filter((r) => {
-        if (balanceFilter && accountingBalanceCents(r, balanceFilter, paidByInvoice.get(r.id)) <= 0) return false;
         const e = edits[r.id] ?? rowToEdit(r);
 
         const invoiceNumber = normalizeFilterText(r.invoiceNumber);
@@ -708,11 +723,24 @@ export default function AccountingPage() {
         if (dateFrom && issueDate < dateFrom) return false;
         if (dateTo && issueDate > dateTo) return false;
 
+        switch (summaryFilter) {
+          case "unpaidInvoices":
+            return r.status === "issued";
+          case "netIncome":
+            return Math.round(calcNetIncome(r, rowToEdit(r)) * 100) !== 0;
+          case "payments":
+            return accountingBalanceCents(r, summaryFilter, paidByInvoice.get(r.id)) > 0;
+          case "transportation":
+          case "labor":
+          case "otherExpenses":
+            return accountingBalanceCents(r, summaryFilter) > 0;
+        }
+
         return true;
       }),
     [
       rows,
-      balanceFilter,
+      summaryFilter,
       paidByInvoice,
       invoiceSearchFields,
       search,
@@ -821,7 +849,7 @@ export default function AccountingPage() {
     [rows, edits],
   );
   const hasFilters =
-    balanceFilter ||
+    summaryFilter ||
     search ||
     clientFilter ||
     driverFilter ||
@@ -829,8 +857,17 @@ export default function AccountingPage() {
     statusFilter ||
     dateFrom ||
     dateTo;
+  const selectSummaryFilter = (filter?: typeof summaryFilter) => {
+    if (filter === "unpaidInvoices" || filter === "netIncome") {
+      setExtraSummaryFilter(filter);
+      setBalanceFilter(undefined);
+    } else {
+      setExtraSummaryFilter(undefined);
+      setBalanceFilter(filter);
+    }
+  };
   const clearFilters = () => {
-    setBalanceFilter(undefined);
+    selectSummaryFilter();
     setSearch("");
     setClientFilter("");
     setDriverFilter("");
@@ -866,6 +903,14 @@ export default function AccountingPage() {
     { id: "income", label: t("income"), kind: "amount", width: 14, value: row => calcIncome(row, rowToEdit(row)) },
   ];
   const exportStatus = invoiceStatuses.find(option => option.value === statusFilter);
+  const summaryLabels = {
+    unpaidInvoices: lang === "ar" ? "إجمالي الفواتير غير المدفوعة" : "Unpaid invoices total",
+    payments: t("payments"),
+    transportation: t("unpaidTransportation"),
+    labor: t("unpaidLabor"),
+    otherExpenses: t("unpaidOtherExpenses"),
+    netIncome: t("netIncome"),
+  };
   const exportFilters = [
     describeDatePeriod(dateFrom, dateTo, lang),
     search && `${reportText("بحث", "Search")}: ${search}`,
@@ -873,49 +918,49 @@ export default function AccountingPage() {
     driverFilter && `${t("driverName")}: ${driverFilter}`,
     locationFilter && `${t("Notes")}: ${locationFilter}`,
     exportStatus ? t(exportStatus.value) : "",
-    balanceFilter ? t(({ payments: "payments", transportation: "unpaidTransportation", labor: "unpaidLabor", otherExpenses: "unpaidOtherExpenses" } as const)[balanceFilter]) : "",
+    summaryFilter ? summaryLabels[summaryFilter] : "",
   ];
 
   const summaryCards = [
     {
-      label: lang === "ar" ? "إجمالي الفواتير غير المدفوعة" : "Unpaid invoices total",
+      filter: "unpaidInvoices",
       value: unpaidInvoicesTotal,
       color: "text-foreground",
       bg: "bg-muted/40",
       icon: "📋",
     },
     {
-      label: t("payments"),
-      value: balanceFilter === "payments"
+      filter: "payments",
+      value: paymentBalances.data
         ? filtered.reduce((sum, row) => sum + accountingBalanceCents(row, "payments", paidByInvoice.get(row.id)), 0) / 100
-        : filtered.reduce((sum, row) => sum + (row.status === "paid" ? 0 : p(getEdit(row).payments)), 0),
+        : undefined,
       color: "text-blue-500",
       bg: "bg-blue-50/60 dark:bg-blue-900/15",
       icon: "💳",
     },
     {
-      label: t("unpaidTransportation"),
+      filter: "transportation",
       value: totalTransportation,
       color: "text-orange-500",
       bg: "bg-orange-50/60 dark:bg-orange-900/15",
       icon: "🚚",
     },
     {
-      label: t("unpaidLabor"),
+      filter: "labor",
       value: totalLabor,
       color: "text-violet-500",
       bg: "bg-violet-50/60 dark:bg-violet-900/20",
       icon: "👷",
     },
     {
-      label: t("unpaidOtherExpenses"),
+      filter: "otherExpenses",
       value: totalOther,
       color: "text-red-500",
       bg: "bg-red-50/60 dark:bg-red-900/15",
       icon: "📌",
     },
     {
-      label: t("netIncome"),
+      filter: "netIncome",
       value: (totalIncome - totalTransportation - totalLabor - totalOther),
       color: (totalIncome - totalTransportation - totalLabor - totalOther) >= 0 ? "text-green-600" : "text-red-500",
       bg:
@@ -924,7 +969,7 @@ export default function AccountingPage() {
           : "bg-red-50/60 dark:bg-red-900/15",
       icon: "💰",
     },
-  ];
+  ] as const;
 
   const tableTotal = (value: number, label: string) => {
     const amount = showAmounts ? formatCurrency(value, currencySymbol, lang) : "••••••";
@@ -1017,9 +1062,12 @@ export default function AccountingPage() {
       {/* ── Summary Cards ── */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {summaryCards.map((card) => (
-          <div
-            key={card.label}
-            className={`${card.bg} rounded-2xl border border-border/60 p-3 flex flex-col gap-1`}
+          <button
+            key={card.filter}
+            type="button"
+            aria-pressed={summaryFilter === card.filter}
+            onClick={() => selectSummaryFilter(summaryFilter === card.filter ? undefined : card.filter)}
+            className={`${card.bg} rounded-2xl border border-border/60 p-3 flex flex-col gap-1 text-start transition-shadow hover:ring-1 hover:ring-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${summaryFilter === card.filter ? "ring-2 ring-primary" : ""}`}
           >
             <div className="flex items-center justify-between">
               <span className="text-lg">{card.icon}</span>
@@ -1029,7 +1077,7 @@ export default function AccountingPage() {
               className={`text-lg font-bold ${card.color} tabular-nums transition-all`}
             >
               {showAmounts ? (
-                formatCurrency(card.value, currencySymbol, lang)
+                card.value === undefined ? "—" : formatCurrency(card.value, currencySymbol, lang)
               ) : (
                 <span className="tracking-widest opacity-40 text-base">
                   ••••••
@@ -1037,9 +1085,9 @@ export default function AccountingPage() {
               )}
             </p>
             <p className="text-[11px] text-muted-foreground leading-tight">
-              {card.label}
+              {summaryLabels[card.filter]}
             </p>
-          </div>
+          </button>
         ))}
       </div>
 
@@ -1055,12 +1103,12 @@ export default function AccountingPage() {
           >
             <Filter className="h-4 w-4 text-primary" />
             <span>{lang === "ar" ? "البحث" : "Search"}</span>
-            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo, balanceFilter].filter(Boolean).length}</span>}
+            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo, summaryFilter].filter(Boolean).length}</span>}
           </button>
-          {balanceFilter && (
-            <button type="button" onClick={() => setBalanceFilter(undefined)}
+          {summaryFilter && (
+            <button type="button" onClick={() => selectSummaryFilter()}
               className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
-              {t(({ payments: "payments", transportation: "unpaidTransportation", labor: "unpaidLabor", otherExpenses: "unpaidOtherExpenses" } as const)[balanceFilter])} ×
+              {summaryLabels[summaryFilter]} ×
             </button>
           )}
           {balanceFilter === "payments" && paymentBalances.isError && (

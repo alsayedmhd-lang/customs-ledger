@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useCallback, useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
 import {
@@ -54,6 +54,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pageZoom, setPageZoom] = useState(1);
+  const desktopZoom = window.electronAPI?.adjustAppZoom;
   const [isDarkMode, setIsDarkMode] = useState(() => {
     if (typeof document === "undefined") return false;
     return document.documentElement.classList.contains("dark");
@@ -72,26 +73,43 @@ export default function AppLayout({ children }: AppLayoutProps) {
     } catch {}
   }, [sidebarCollapsed]);
 
-    useEffect(() => {
-      if (window.electronAPI) return;
+  const changePageZoom = useCallback((direction: "in" | "out") => {
+    if (desktopZoom) {
+      desktopZoom(direction);
+      return;
+    }
+    setPageZoom((zoom) => {
+      const next = zoom + (direction === "in" ? 0.1 : -0.1);
+      return Math.min(1.3, Math.max(0.8, Number(next.toFixed(1))));
+    });
+  }, [desktopZoom]);
 
-      const handleWheel = (e: WheelEvent) => {
-        if (!e.ctrlKey) return;
-
-        e.preventDefault();
-
-        setPageZoom((z) => {
-          const next = e.deltaY < 0 ? z + 0.1 : z - 0.1;
-          return Math.min(1.3, Math.max(0.8, Number(next.toFixed(1))));
-        });
-      };
-
-      window.addEventListener("wheel", handleWheel, { passive: false });
-
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (api?.getAppZoom && api.onAppZoomChanged) {
+      let receivedUpdate = false;
+      const unsubscribe = api.onAppZoomChanged((factor) => {
+        receivedUpdate = true;
+        setPageZoom(factor);
+      });
+      void api.getAppZoom().then((factor) => {
+        if (!receivedUpdate) setPageZoom(factor);
+      }).catch(() => {});
       return () => {
-        window.removeEventListener("wheel", handleWheel);
+        receivedUpdate = true;
+        unsubscribe();
       };
-    }, []);
+    }
+
+    if (api) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey || event.deltaY === 0) return;
+      event.preventDefault();
+      changePageZoom(event.deltaY < 0 ? "in" : "out");
+    };
+    window.addEventListener("wheel", handleWheel, { passive: false });
+    return () => window.removeEventListener("wheel", handleWheel);
+  }, [changePageZoom]);
 
   const bgLayerStyle: React.CSSProperties = (() => {
     const op = (display.bgOpacity ?? 15) / 100;
@@ -496,7 +514,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
                 <div className="flex items-center gap-1 rounded-xl border border-border bg-background/80 px-1 py-0.5 text-xs font-bold shadow-sm">
                 <button
                   type="button"
-                  onClick={() => setPageZoom((z) => Math.max(0.8, Number((z - 0.1).toFixed(1))))}
+                  onClick={() => changePageZoom("out")}
                   className="w-5 h-5 rounded-lg hover:bg-muted"
                 >
                   -
@@ -508,7 +526,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
 
                 <button
                   type="button"
-                  onClick={() => setPageZoom((z) => Math.min(1.3, Number((z + 0.1).toFixed(1))))}
+                  onClick={() => changePageZoom("in")}
                   className="w-5 h-5 rounded-lg hover:bg-muted"
                 >
                   +
@@ -572,7 +590,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
         {/* Page content */}
         <div
             className="flex-1 overflow-y-auto main-bg-pattern"
-            style={{ zoom: pageZoom }}
+            style={desktopZoom ? undefined : { zoom: pageZoom }}
           >
           <div className="min-h-full">
             <div

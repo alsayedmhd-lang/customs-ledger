@@ -247,6 +247,12 @@ export default function ReceiptPrint() {
     ? [receipt.invoiceNumber]
     : [...new Set(allocations.map(({ invoiceNumber }) => invoiceNumber).filter(Boolean))];
 
+  const statusLabels = {
+    draft: isAR ? "مسودة" : "Draft",
+    issued: isAR ? "مقبوض" : "Received",
+    cancelled: isAR ? "ملغى" : "Cancelled",
+  };
+
   return (
     <A4PrintShell
       dir="rtl"
@@ -281,6 +287,9 @@ export default function ReceiptPrint() {
 
 
         {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
+        <span className="print:hidden rounded-full border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800">
+          {isAR ? "حالة السند" : "Receipt status"}{": "}{statusLabels[receipt.status ?? "draft"]}
+        </span>
         <PrintPreviewOptions isAR={isAR} onPrint={() => {
             const previousTitle = document.title;
             const fileName = `${receipt.receiptNumber} - ${getClientName(receipt)}`.replace(/[\/\\:*?"<>|]/g, "-");

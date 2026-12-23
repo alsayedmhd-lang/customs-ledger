@@ -1,3 +1,4 @@
+import { clearSessionTableFilters } from "@/lib/session-table-filters";
 import { createContext, useContext, useState, useEffect, useCallback } from "react";
 import { useLocation } from "wouter";
 
@@ -173,6 +174,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [location]);
 
   const logout = useCallback(() => {
+    clearSessionTableFilters();
     sessionStorage.removeItem("auth_token");
     sessionStorage.removeItem(DEVELOPER_UNLOCK_KEY);
     sessionStorage.removeItem(DEVELOPER_UNLOCKED_AT_KEY);
@@ -226,6 +228,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           void checkSyncConnection(stored);
         })
         .catch(() => {
+          clearSessionTableFilters();
           sessionStorage.removeItem("auth_token");
           sessionStorage.removeItem(DEVELOPER_ENTRY_FROM_LOGIN_KEY);
           setToken(null);

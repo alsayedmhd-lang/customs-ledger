@@ -35,6 +35,10 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+export function normalizeOptionSearch(value: string) {
+  return value.normalize("NFD").replace(/[\p{M}ـ]/gu, "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 export function formatNumber(
   value: number | string | null | undefined,
   decimals = 0,

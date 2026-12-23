@@ -1,5 +1,12 @@
 @import "tailwindcss";
 
+@media screen {
+  .ledger-select-option:not([data-disabled], .ledger-client-options[data-keyboard-navigation] *):hover {
+    background-color: hsl(var(--accent));
+    color: hsl(var(--accent-foreground));
+  }
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
@@ -511,6 +518,16 @@ input[type="date"][dir="ltr"]::-webkit-datetime-edit-day-field {
   transition-duration: 0ms !important;
   animation-duration: 0ms !important;
   animation-delay: 0ms !important;
+}
+
+@media screen {
+  .ledger-electron :is(input, textarea, select, [role="combobox"]) {
+    transition: none;
+  }
+
+  .ledger-electron :is([role="listbox"], [role="menu"])[data-state] {
+    animation: none;
+  }
 }
 
 /* ── Display Settings: Sidebar Glass Effect ───────────────────────── */

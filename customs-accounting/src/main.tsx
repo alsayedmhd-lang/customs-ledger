@@ -10,6 +10,10 @@ import { LanguageProvider } from "@/lib/language-context";
 import { CompanySettingsProvider } from "@/lib/company-settings-context";
 import { DisplaySettingsProvider } from "@/lib/display-settings-context";
 
+if (window.electronAPI && window.name !== "external-print-window") {
+  document.documentElement.classList.add("ledger-electron");
+}
+
 const queryClient = new QueryClient();
 
 createRoot(document.getElementById("root")!).render(

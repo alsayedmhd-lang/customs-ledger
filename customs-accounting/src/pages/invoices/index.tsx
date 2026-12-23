@@ -1,3 +1,4 @@
+import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { TableExport, type ExportColumn } from "@/components/table-export";
 import { receiptPartyName } from "@/lib/receipt-party";
@@ -6,7 +7,7 @@ import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } fr
 import { lookupReceiptPath } from "@/lib/invoice-receipt-link";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useParams, useSearch } from "wouter";
 import { motion } from "framer-motion";
 import { useListInvoices, useDeleteInvoice, getListReceiptsQueryKey, getListInvoicesQueryKey, getGetInvoiceQueryKey, useGetInvoice } from "@workspace/api-client-react";
@@ -26,6 +27,23 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+
+const getInvoiceSalesman = (i: any) =>
+  i.salesmanName ||
+  i.representativeName ||
+  i.delegateName ||
+  i.createdByName ||
+  i.createdByDisplayName ||
+  i.userDisplayName ||
+  i.username ||
+  "";
+
+function getDeclarationBaseNumber(value: string | null | undefined) {
+  return String(value ?? "")
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .trim()
+    .slice(0, 14);
+}
 
 export default function InvoicesList() {
   const { user, can } = useAuth();
@@ -175,13 +193,13 @@ export default function InvoicesList() {
   const today = formatLocalDate(now);
 
   const filtersStorageKey = `ledger:invoice-filters:${user?.id ?? "guest"}`;
-  const [search, setSearch] = useState("");
-  const [fromDate, setFromDate] = useState(fromDashboard ? "" : firstDayOfMonth);
-  const [toDate, setToDate] = useState(fromDashboard ? "" : today);
-  const [partiallyPaid, setPartiallyPaid] = useState(showPartial);
-  const [outstanding, setOutstanding] = useState(showOutstanding);
-  const [hasCredit, setHasCredit] = useState(false);
-  const [overdue, setOverdue] = useState(showOverdue);
+  const [search, setSearch] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "search", "");
+  const [fromDate, setFromDate] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "fromDate", fromDashboard ? "" : firstDayOfMonth);
+  const [toDate, setToDate] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "toDate", fromDashboard ? "" : today);
+  const [partiallyPaid, setPartiallyPaid] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "partiallyPaid", showPartial);
+  const [outstanding, setOutstanding] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "outstanding", showOutstanding);
+  const [hasCredit, setHasCredit] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "hasCredit", false);
+  const [overdue, setOverdue] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "overdue", showOverdue);
   const paymentFiltersActive = partiallyPaid || hasCredit || overdue || outstanding;
   const paymentFilter = useQuery({
     queryKey: [...getListInvoicesQueryKey(), "payment-filter", partiallyPaid, hasCredit, overdue, outstanding, user?.id],
@@ -202,10 +220,10 @@ export default function InvoicesList() {
     },
   });
   const paymentFilterIds = useMemo(() => new Set(paymentFilter.data ?? []), [paymentFilter.data]);
-  const [statusFilter, setStatusFilter] = useState(showAll ? "" : "issued");
-  const [salesmanFilter, setSalesmanFilter] = useState("");
-  const [portFilter, setPortFilter] = useState("");
-  const [filtersOpen, setFiltersOpen] = useState(fromDashboard && !showAll);
+  const [statusFilter, setStatusFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "statusFilter", showAll ? "" : "issued");
+  const [salesmanFilter, setSalesmanFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "salesmanFilter", "");
+  const [portFilter, setPortFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "portFilter", "");
+  const [filtersOpen, setFiltersOpen] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "filtersOpen", fromDashboard && !showAll);
   const activeFilterCount = [
     search, fromDate, toDate, statusFilter, salesmanFilter, portFilter, partiallyPaid, hasCredit, overdue, outstanding,
   ].filter(Boolean).length;
@@ -296,16 +314,6 @@ export default function InvoicesList() {
     setLocation("/invoices/new");
   }, [invoiceToCopy, setLocation]);
 
-  const getInvoiceSalesman = (i: any) =>
-    i.salesmanName ||
-    i.representativeName ||
-    i.delegateName ||
-    i.createdByName ||
-    i.createdByDisplayName ||
-    i.userDisplayName ||
-    i.username ||
-    "";
-
   const salesmanOptions = isClient
     ? [user?.displayName || user?.displayNameAr || user?.displayNameEn || user?.username].filter(Boolean)
     : [
@@ -324,41 +332,38 @@ export default function InvoicesList() {
     ),
   ];
 
-  function getDeclarationBaseNumber(value: string | null | undefined) {
-    return String(value ?? "")
-      .replace(/[^a-zA-Z0-9]/g, "")
-      .trim()
-      .slice(0, 14);
-  }
+  const deferredSearch = useDeferredValue(search);
+  const q = deferredSearch.trim().toLowerCase();
 
-  const q = search.trim().toLowerCase();
-
-  const filtered = invoices?.filter((i: any) => {
-    const issueDate = String(i.issueDate || "").slice(0, 10);
-
-    const shipmentBase = getDeclarationBaseNumber(i.shipmentRef);
+  const filtered = useMemo(() => {
     const searchBase = getDeclarationBaseNumber(q);
+    const matches = invoices.filter((i: (typeof invoices)[number] & { importerExporterName?: string | null }) => {
+      const issueDate = String(i.issueDate || "").slice(0, 10);
 
-    const matchesSearch =
-      i.invoiceNumber?.toLowerCase().includes(q) ||
-      i.clientName?.toLowerCase().includes(q) ||
-      String(i.importerExporterName ?? "").toLowerCase().includes(q) ||
-      (i.shipmentRef && i.shipmentRef.toLowerCase().includes(q)) ||
-      (searchBase && shipmentBase && shipmentBase.startsWith(searchBase)) ||
-      (i.billOfLading && i.billOfLading.toLowerCase().includes(q));
+      const shipmentBase = getDeclarationBaseNumber(i.shipmentRef);
 
-    const matchesFrom = !fromDate || issueDate >= fromDate;
-    const matchesTo = !toDate || issueDate <= toDate;
-    const matchesStatus = !statusFilter || i.status === statusFilter;
-    const matchesSalesman = !salesmanFilter || getInvoiceSalesman(i) === salesmanFilter;
-    const matchesPort = !portFilter || i.portOfEntry === portFilter;
+      const matchesSearch =
+        i.invoiceNumber?.toLowerCase().includes(q) ||
+        i.clientName?.toLowerCase().includes(q) ||
+        String(i.importerExporterName ?? "").toLowerCase().includes(q) ||
+        (i.shipmentRef && i.shipmentRef.toLowerCase().includes(q)) ||
+        (searchBase && shipmentBase && shipmentBase.startsWith(searchBase)) ||
+        (i.billOfLading && i.billOfLading.toLowerCase().includes(q));
 
-    return (!paymentFiltersActive || paymentFilterIds.has(i.id)) && matchesSearch && matchesFrom && matchesTo && matchesStatus && matchesSalesman && matchesPort;
-  }) || [];
+      const matchesFrom = !fromDate || issueDate >= fromDate;
+      const matchesTo = !toDate || issueDate <= toDate;
+      const matchesStatus = !statusFilter || i.status === statusFilter;
+      const matchesSalesman = !salesmanFilter || getInvoiceSalesman(i) === salesmanFilter;
+      const matchesPort = !portFilter || i.portOfEntry === portFilter;
 
-  if (overdue) {
-    filtered.sort((a, b) => String(a.dueDate ?? "").localeCompare(String(b.dueDate ?? "")));
-  }
+      return (!paymentFiltersActive || paymentFilterIds.has(i.id)) && matchesSearch && matchesFrom && matchesTo && matchesStatus && matchesSalesman && matchesPort;
+    });
+
+    if (overdue) {
+      matches.sort((a, b) => String(a.dueDate ?? "").localeCompare(String(b.dueDate ?? "")));
+    }
+    return matches;
+  }, [invoices, q, fromDate, toDate, statusFilter, salesmanFilter, portFilter, paymentFiltersActive, paymentFilterIds, overdue]);
 
   const invoiceStatusStats = [
     {
@@ -412,7 +417,7 @@ export default function InvoicesList() {
   ];
   const exportFilters = [
     describeDatePeriod(fromDate, toDate, lang),
-    search && `${tr("بحث", "Search")}: ${search}`,
+    deferredSearch && `${tr("بحث", "Search")}: ${deferredSearch}`,
     statusFilter && (invoiceStatusLabel[statusFilter] || statusFilter),
     salesmanFilter && `${tr("المندوب", "Salesman")}: ${salesmanFilter}`,
     portFilter && `${tr("منفذ الدخول", "Port of Entry")}: ${portFilter}`,
@@ -432,7 +437,7 @@ export default function InvoicesList() {
   });
 
   return (
-    <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="space-y-5">
+    <motion.div initial={window.electronAPI ? false : { opacity: 0, y: 10 }} animate={window.electronAPI ? undefined : { opacity: 1, y: 0 }} className="space-y-5">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
           <h1 className="text-2xl font-bold text-foreground">{t("invoices")}</h1>
@@ -511,11 +516,11 @@ export default function InvoicesList() {
           </button>
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2"><div className="relative min-w-[220px] flex-1 sm:min-w-[280px]">
               <Search className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <input autoComplete="off" name="ledger-invoices-search"
+              <input type="text" autoComplete="off" name="ledger-invoices-search"
                 aria-label={lang === "ar" ? "رقم البيان أو البوليصة أو العميل أو المستورد/المصدر أو الفاتورة" : "Declaration, bill of lading, client, importer/exporter or invoice"}
                 placeholder={lang === "ar" ? "البيان / البوليصة / العميل / المستورد أو المصدر / الفاتورة" : "Declaration / B/L / client / importer or exporter / invoice"}
                 value={search} onChange={(e) => setSearch(e.target.value)}
-                className="h-8 w-full ps-3 pe-9 rounded-lg border border-border bg-muted/40 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20" />
+                className="h-8 w-full cursor-text rounded-lg border border-border bg-muted/40 ps-3 pe-9 text-sm caret-foreground transition-none focus:border-primary focus:outline-2 focus:outline-offset-0 focus:outline-primary" />
             </div>
             {!isLoading && (
               <div className="h-8 shrink-0 px-2 rounded-lg bg-muted/50 border border-border flex items-center justify-center text-xs text-muted-foreground whitespace-nowrap tabular-nums" role="status">

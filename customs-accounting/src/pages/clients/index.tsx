@@ -1,3 +1,4 @@
+import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useState } from "react";
@@ -33,7 +34,7 @@ type ClientForm = z.infer<typeof clientSchema>;
 export default function ClientsList() {
   const { t, lang } = useLanguage();
   const { data: clients = [], isLoading } = useListClients();
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useSessionTableFilter("clients", "search", "");
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
 

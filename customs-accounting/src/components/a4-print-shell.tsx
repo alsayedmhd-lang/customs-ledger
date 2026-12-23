@@ -30,7 +30,11 @@ export function A4PrintShell({
     <div className={cn("bg-gray-100 print:bg-white print:h-auto print:min-h-0", className)} dir={dir}>
       <PrintStyles />
 
-      {controls}
+      {controls && (
+        <div className="sticky top-0 z-40 print:hidden">
+          {controls}
+        </div>
+      )}
 
       <div className={cn(pageClassName, customPageClassName)} style={{ ...pageStyle, ...customPageStyle }}>
         {children}

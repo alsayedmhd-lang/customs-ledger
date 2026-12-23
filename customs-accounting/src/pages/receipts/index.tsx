@@ -1,3 +1,4 @@
+import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { receiptPartyName, readReceiptPartyColumn, RECEIPT_PARTY_STORAGE_KEY, type ReceiptPartyColumn } from "@/lib/receipt-party";
 import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
@@ -129,7 +130,8 @@ export default function ReceiptsList() {
   useEffect(() => {
     try { localStorage.setItem(RECEIPT_PARTY_STORAGE_KEY, partyColumn); } catch {}
   }, [partyColumn]);
-  const [search, setSearch] = useState("");
+  const showUnallocated = useParams<{ filter?: string }>().filter === "unallocated";
+  const [search, setSearch] = useSessionTableFilter(showUnallocated ? "receipts:unallocated" : "receipts:list", "search", "");
   function formatDateInput(date: Date) {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -147,15 +149,14 @@ export default function ReceiptsList() {
     };
   }
 
-  const showUnallocated = useParams<{ filter?: string }>().filter === "unallocated";
-  const [unallocated, setUnallocated] = useState(showUnallocated);
+  const [unallocated, setUnallocated] = useSessionTableFilter(showUnallocated ? "receipts:unallocated" : "receipts:list", "unallocated", showUnallocated);
   const wallet = useQuery({ ...walletBalancesQuery(user?.id), enabled: unallocated && !!user });
   const walletByReceipt = new Map(wallet.data?.receipts.map(receipt => [receipt.id, receipt.availableCents]));
-  const [fromDate, setFromDate] = useState(() => showUnallocated ? "" : getDefaultDateRange().from);
-  const [toDate, setToDate] = useState(() => showUnallocated ? "" : getDefaultDateRange().to);
+  const [fromDate, setFromDate] = useSessionTableFilter(showUnallocated ? "receipts:unallocated" : "receipts:list", "fromDate", () => showUnallocated ? "" : getDefaultDateRange().from);
+  const [toDate, setToDate] = useSessionTableFilter(showUnallocated ? "receipts:unallocated" : "receipts:list", "toDate", () => showUnallocated ? "" : getDefaultDateRange().to);
   
-  const [paymentMethodFilter, setPaymentMethodFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
+  const [paymentMethodFilter, setPaymentMethodFilter] = useSessionTableFilter(showUnallocated ? "receipts:unallocated" : "receipts:list", "paymentMethodFilter", "");
+  const [statusFilter, setStatusFilter] = useSessionTableFilter(showUnallocated ? "receipts:unallocated" : "receipts:list", "statusFilter", "");
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [showAmounts, setShowAmounts] = useState(false);
   const hidden = <span className="tracking-widest opacity-35 font-mono">••••••</span>;

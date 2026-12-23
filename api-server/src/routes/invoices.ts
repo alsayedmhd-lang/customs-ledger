@@ -2099,7 +2099,7 @@ function getDeclarationSuffixNumber(value: unknown, declarationBaseNumber: strin
 
   const match = normalized.match(
     new RegExp(
-      `^${escapeRegExp(declarationBaseNumber)}(?:[-/]\\d+)?\\((\\d+)\\)$`
+      `^${escapeRegExp(declarationBaseNumber)}(?:[-/]\\d+)?(?:\\(\\d+\\))*\\((\\d+)\\)$`
     )
   );
 
@@ -2127,6 +2127,14 @@ async function generateNextDeclarationNumber(
   });
 
   if (matchingInvoices.length === 0) {
+    return requested;
+  }
+
+  const normalizedRequested = normalizeShipmentFullNumber(requested);
+  if (
+    normalizedRequested !== normalizeShipmentFullNumber(declarationBaseNumber) &&
+    !matchingInvoices.some((inv) => normalizeShipmentFullNumber(inv.shipmentRef) === normalizedRequested)
+  ) {
     return requested;
   }
 

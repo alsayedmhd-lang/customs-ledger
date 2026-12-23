@@ -1,3 +1,4 @@
+import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
 import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
@@ -36,16 +37,16 @@ export default function StatementsIndex() {
       [id]: !(prev[id] ?? showAmounts),
     }));
   };
-  const [invoiceStatus, setInvoiceStatus] = useState("issued");
-  const [searchTerm, setSearchTerm] = useState("");
-  const [fromDate, setFromDate] = useState(() => {
+  const [invoiceStatus, setInvoiceStatus] = useSessionTableFilter("statements", "invoiceStatus", "issued");
+  const [searchTerm, setSearchTerm] = useSessionTableFilter("statements", "searchTerm", "");
+  const [fromDate, setFromDate] = useSessionTableFilter("statements", "fromDate", () => {
     const today = new Date();
     const from = new Date(today.getFullYear(), today.getMonth() - 6, 1);
     const lastDay = new Date(from.getFullYear(), from.getMonth() + 1, 0).getDate();
     from.setDate(Math.min(today.getDate(), lastDay));
     return `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, "0")}-${String(from.getDate()).padStart(2, "0")}`;
   });
-  const [toDate, setToDate] = useState(() => {
+  const [toDate, setToDate] = useSessionTableFilter("statements", "toDate", () => {
     const today = new Date();
     return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
   });

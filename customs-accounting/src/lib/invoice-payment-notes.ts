@@ -7,7 +7,7 @@ type PrintAdvancePayment = {
 };
 
 type InvoicePrintAdvancePayments = {
-  direct: PrintAdvancePayment | null;
+  direct: (PrintAdvancePayment & { receiptId?: number | null }) | null;
   remaining?: number;
   receiptPaid?: number;
   wallet?: Array<{ id: number; receiptNumber: string; amount: number }>;

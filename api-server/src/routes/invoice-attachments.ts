@@ -3,7 +3,7 @@ import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
 import { Router, type IRouter } from "express";
 import { and, asc, eq, isNull, or } from "drizzle-orm";
 import { db, sqlite, invoiceAttachmentsTable, invoicesTable, usersTable } from "@workspace/db";
-import { openVerifiedAttachment, receiveVerifiedAttachment } from "../utils/attachment-storage";
+import { openVerifiedAttachment, receiveVerifiedAttachment, verifyLocalAttachment } from "../utils/attachment-storage";
 import { invoiceAuditLogsTableSqlite } from "../../../lib/db/src/schema/invoices-sqlite";
 
 type LedgerSqliteDb = ReturnType<typeof drizzleSqlite>;
@@ -63,6 +63,46 @@ async function createAttachmentAuditLog(input: {
     createdAt: new Date(),
   });
 }
+
+router.post("/invoice-attachments/upload/:invoiceId", async (req, res) => {
+  try {
+    const user = req.user!;
+    const invoiceId = Number(req.params.invoiceId);
+    const fileSize = Number(req.query.size);
+    const fileHash = String(req.query.hash ?? "");
+    const storedName = String(req.query.name ?? "");
+    if (req.headers["content-type"] !== "application/octet-stream") {
+      return res.status(415).json({ error: "Expected a binary attachment" });
+    }
+    if (!Number.isSafeInteger(invoiceId) || invoiceId <= 0 ||
+        !Number.isSafeInteger(fileSize) || fileSize <= 0 || fileSize > 5 * 1024 * 1024 ||
+        !/^[a-f0-9]{64}$/.test(fileHash) ||
+        !/^[a-f0-9-]{36}-[^/\\]{1,180}\.(pdf|jpe?g|png|docx?|xlsx?)$/i.test(storedName)) {
+      return res.status(400).json({ error: "Invalid attachment metadata" });
+    }
+    const attachmentDb = db as LedgerSqliteDb;
+    const account = attachmentDb.select().from(usersTable).where(eq(usersTable.id, user.userId)).get();
+    const invoice = attachmentDb.select().from(invoicesTable)
+      .where(and(eq(invoicesTable.id, invoiceId), isNull(invoicesTable.deletedAt))).get();
+    if (!account || account.role === "client" ||
+        (account.role !== "admin" && (!account.permissions?.canEditInvoices ||
+          (account.role !== "supervisor" && invoice?.createdBy !== user.userId)))) {
+      return res.status(403).json({ error: "Invoice editing permission is required" });
+    }
+    if (!invoice || invoice.status === "cancelled") {
+      return res.status(404).json({ error: "Invoice is unavailable for attachments" });
+    }
+    const declarationBaseNumber = String(invoice.shipmentRef ?? "")
+      .replace(/^\s*\(\d+\)\s*/, "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 14);
+    const attachment = { declarationBaseNumber, storedName, fileHash, fileSize };
+    if (await verifyLocalAttachment(attachment)) req.resume();
+    else await receiveVerifiedAttachment(attachment, req);
+    return res.json({ ok: true, storedName, fileHash, relativePath: `attachments/declarations/${declarationBaseNumber}/${storedName}` });
+  } catch (error) {
+    console.error("Web attachment upload failed:", error);
+    return res.status(422).json({ error: "Unable to store the attachment" });
+  }
+});
 
 router.post("/invoice-attachments/file/:syncId", async (req, res) => {
   try {
