@@ -3,6 +3,7 @@ import { settingsAccessGroups, parseSettingsAccess, defaultSettingsAccess } from
 import CompactSettingsStyle from "@/components/layout/CompactSettingsStyle";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { PasswordInput } from "@/components/ui/password-input";
+import { useAuth } from "@/lib/auth-context";
 import DeviceIdentitySettings from "@/components/DeviceIdentitySettings";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
 import { useEffect, useRef, useState } from "react";
@@ -479,6 +480,8 @@ export default function DeveloperSettingsPage() {
   const tr = (ar: string, en: string) => (isAR ? ar : en);
   const { toast } = useToast();
   const [password, setPassword] = useState("");
+  const { user } = useAuth();
+  const canManageInternalBackup = user?.role === "admin" || user?.role === "developer_support";
   const [unlocked, setUnlocked] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("security");
   const [licenseFolder, setLicenseFolder] = useState<string | null>(null);
@@ -538,6 +541,78 @@ export default function DeveloperSettingsPage() {
   const [isSavingCurrentDataRoot, setIsSavingCurrentDataRoot] = useState(false);
   const [isBackupReadinessAnalyzing, setIsBackupReadinessAnalyzing] = useState(false);
   const [isBackupDirectoryCreating, setIsBackupDirectoryCreating] = useState(false);
+  const [internalBackup, setInternalBackup] = useState<{
+    path: string;
+    lastSuccessfulAt: string | null;
+    automaticEnabled: boolean;
+    automaticError: string | null;
+  } | null>(null);
+  const [internalBackupPassword, setInternalBackupPassword] = useState("");
+  const [isCreatingInternalBackup, setIsCreatingInternalBackup] = useState(false);
+  const [isVerifyingInternalBackup, setIsVerifyingInternalBackup] = useState(false);
+  const [isChangingInternalBackupAutomatic, setIsChangingInternalBackupAutomatic] = useState(false);
+
+  useEffect(() => {
+    if (!unlocked || activeTab !== "diagnostics" || diagnosticsSection !== "backup" || !canManageInternalBackup) return;
+    let active = true;
+    const refresh = () => {
+      window.electronAPI?.getInternalBackupStatus?.().then(result => {
+        if (active && result.ok) setInternalBackup(result);
+      }).catch(console.error);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [unlocked, activeTab, diagnosticsSection, canManageInternalBackup]);
+
+  async function changeInternalBackupPause(paused: boolean) {
+    setIsChangingInternalBackupAutomatic(true);
+    try {
+      const result = await window.electronAPI?.setInternalBackupPaused?.(paused, sessionStorage.getItem("auth_token") || "");
+      if (!result?.ok) throw new Error(result?.error || tr("تعذر حفظ إعداد النسخ التلقائي", "Could not save automatic backup setting"));
+      setInternalBackup(result);
+      toast({ title: paused ? tr("تم إيقاف النسخ التلقائي حتى إعادة فتح Ledger", "Automatic backup paused until Ledger restarts")
+        : tr("تم استئناف النسخ التلقائي", "Automatic backup resumed") });
+    } catch (error) {
+      toast({ title: tr("تعذر حفظ إعداد النسخ التلقائي", "Could not save automatic backup setting"),
+        description: String(error), variant: "destructive" });
+    } finally {
+      setIsChangingInternalBackupAutomatic(false);
+    }
+  }
+
+  async function verifyInternalBackup() {
+    setIsVerifyingInternalBackup(true);
+    try {
+      const result = await window.electronAPI?.verifyInternalBackup?.();
+      if (!result?.ok) throw new Error(result?.error || tr("تعذر التحقق من النسخة الداخلية", "Could not verify internal backup"));
+      setInternalBackup(result);
+      toast({ title: tr("النسخة الداخلية سليمة", "Internal backup integrity check passed") });
+    } catch (error) {
+      toast({ title: tr("فشل التحقق من النسخة الداخلية", "Internal backup verification failed"), description: String(error), variant: "destructive" });
+    } finally {
+      setIsVerifyingInternalBackup(false);
+    }
+  }
+
+  async function createInternalBackup() {
+    setIsCreatingInternalBackup(true);
+    try {
+      const result = await window.electronAPI?.createInternalBackup?.(internalBackupPassword);
+      if (!result?.ok) throw new Error(result?.error || tr("تعذر إنشاء النسخة الداخلية", "Could not create internal backup"));
+      setInternalBackup(result);
+      toast({ title: tr("تم إنشاء النسخة الداخلية والتحقق منها", "Internal backup created and verified") });
+    } catch (error) {
+      toast({ title: tr("تعذر إنشاء النسخة الداخلية", "Could not create internal backup"), description: String(error), variant: "destructive" });
+    } finally {
+      setInternalBackupPassword("");
+      setIsCreatingInternalBackup(false);
+    }
+  }
+
   const [isBackupVerifying, setIsBackupVerifying] = useState(false);
   const [onlineDatabaseConnected, setOnlineDatabaseConnected] = useState(false);
   const [savedMessage, setSavedMessage] = useState("");
@@ -625,6 +700,12 @@ export default function DeveloperSettingsPage() {
   const [backupReadinessAnalysis, setBackupReadinessAnalysis] = useState<BackupReadinessResult | null>(null);
   const [backupManifestResult, setBackupManifestResult] = useState<BackupManifestResult | null>(null);
   const [backupDirectoryResult, setBackupDirectoryResult] = useState<BackupDirectoryResult | null>(null);
+  const latestManualBackupAt = backupDirectoryResult?.ok ? backupDirectoryResult.manifest.createdAt : null;
+  const latestInternalBackupAt = canManageInternalBackup && window.electronAPI?.verifyInternalBackup
+    ? internalBackup?.lastSuccessfulAt : null;
+  const verifyInternalFirst = !!latestInternalBackupAt &&
+    (!latestManualBackupAt || Date.parse(latestInternalBackupAt) >= Date.parse(latestManualBackupAt));
+  const canVerifyLatestBackup = verifyInternalFirst || backupDirectoryResult?.ok === true;
   const [backupVerificationResult, setBackupVerificationResult] = useState<BackupVerificationResult | null>(null);
   const [settings, setSettings] = useState<DeveloperSettings>(defaultSettings);
   const [storageInfo, setStorageInfo] = useState<any>(null);
@@ -728,6 +809,7 @@ export default function DeveloperSettingsPage() {
 
     let idleTimer: ReturnType<typeof setTimeout>;
     const lockDeveloper = () => {
+      window.electronAPI?.developerLock?.().catch(console.error);
       clearDeveloperUnlockSession();
       setUnlocked(false);
       setPassword("");
@@ -3416,7 +3498,58 @@ export default function DeveloperSettingsPage() {
                 </div>
               </div>
 
-              <p className="mb-3 text-sm text-muted-foreground">{isAR ? "إنشاء النسخة يحفظ قاعدة البيانات وملف وصفها دون ملفات المرفقات. التحقق متاح للنسخة المنشأة في هذه الجلسة." : "Creating a backup saves the database and its manifest without attachment files. Verification applies to the backup created in this session."}</p>
+              <p className="mb-3 text-sm text-muted-foreground">{isAR ? "إنشاء النسخة يحفظ قاعدة البيانات وملف وصفها دون ملفات المرفقات. زر التحقق يختار الأحدث بين النسخة الداخلية والنسخة اليدوية المنشأة في هذه الجلسة." : "Creating a backup saves the database and its manifest without attachment files. Verification selects the newer of the internal backup and the manual backup created in this session."}</p>
+              {canManageInternalBackup && window.electronAPI?.createInternalBackup && (
+                <div className="mb-3 space-y-2 rounded-lg border border-border bg-background p-3">
+                  <p className="text-sm font-semibold">{tr("النسخة الداخلية لقاعدة العمل", "Internal work database backup")}</p>
+                  {internalBackup && (
+                    <>
+                      <p dir="ltr" className="break-all text-xs">{internalBackup.path}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {tr("آخر نسخة سليمة", "Last verified backup")}{" "}
+                        {internalBackup.lastSuccessfulAt
+                          ? new Date(internalBackup.lastSuccessfulAt).toLocaleString(lang)
+                          : tr("لم تُنشأ بعد", "Not created yet")}
+                      </p>
+                    </>
+                  )}
+                  {internalBackup?.automaticError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {tr("تعذر التحديث التلقائي. آخر نسخة سليمة ما زالت محفوظة.", "Automatic update failed. The previous verified backup was kept.")}{" "}
+                      {internalBackup.automaticError}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <PasswordInput isAR={isAR} value={internalBackupPassword}
+                      onChange={event => setInternalBackupPassword(event.target.value)}
+                      aria-label={tr("كلمة مرور المطوّر", "Developer password")}
+                      placeholder={tr("كلمة مرور المطوّر", "Developer password")}
+                      autoComplete="off" className="max-w-xs" />
+                    <Button type="button" size="sm" variant="outline"
+                      disabled={!internalBackupPassword || isCreatingInternalBackup || isVerifyingInternalBackup || isChangingInternalBackupAutomatic}
+                      onClick={() => void createInternalBackup()}>
+                      {isCreatingInternalBackup
+                        ? tr("جارٍ إنشاء النسخة…", "Creating backup…")
+                        : tr("إنشاء نسخة داخلية", "Create internal backup")}
+                    </Button>
+                  </div>
+                  {internalBackup && window.electronAPI?.setInternalBackupPaused && (
+                    <div className="flex flex-wrap items-center gap-2">
+                        <Button type="button" size="sm" variant="outline"
+                          disabled={isChangingInternalBackupAutomatic || isCreatingInternalBackup || isVerifyingInternalBackup}
+                          onClick={() => void changeInternalBackupPause(internalBackup.automaticEnabled)}>
+                          {internalBackup.automaticEnabled
+                            ? tr("إيقاف النسخ مؤقتًا", "Pause automatic backup")
+                            : tr("استئناف النسخ التلقائي", "Resume automatic backup")}
+                        </Button>
+                        <span className="text-xs text-muted-foreground">
+                          {internalBackup.automaticEnabled ? tr("النسخ التلقائي مفعّل", "Automatic backup enabled")
+                            : tr("متوقف حتى إعادة فتح Ledger", "Paused until Ledger restarts")}
+                        </span>
+                    </div>
+                  )}
+                </div>
+              )}
               {(backupManifestResult || backupDirectoryResult) && (
                 <div className="space-y-3">
                   {backupManifestResult && (
@@ -3474,12 +3607,12 @@ export default function DeveloperSettingsPage() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={verifyLatestBackupDirectory}
-                  disabled={isBackupVerifying || isBackupDirectoryCreating || !backupDirectoryResult?.ok}
+                  onClick={verifyInternalFirst ? verifyInternalBackup : verifyLatestBackupDirectory}
+                  disabled={!canVerifyLatestBackup || isBackupVerifying || isVerifyingInternalBackup || isBackupDirectoryCreating || isCreatingInternalBackup}
                   className="gap-2"
                 >
-                  <RefreshCw className={cn("h-3.5 w-3.5", isBackupVerifying && "animate-spin")} />
-                  {isBackupVerifying ? (isAR ? "جار التحقق..." : "Verifying...") : (isAR ? "التحقق من النسخة المنشأة في هذه الجلسة" : "Verify Backup Created This Session")}
+                  <RefreshCw className={cn("h-3.5 w-3.5", (isBackupVerifying || isVerifyingInternalBackup) && "animate-spin")} />
+                  {isBackupVerifying || isVerifyingInternalBackup ? tr("جارٍ التحقق…", "Verifying…") : tr("التحقق من آخر نسخة", "Verify latest backup")}
                 </Button>
               </div>
 

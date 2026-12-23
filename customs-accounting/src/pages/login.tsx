@@ -72,6 +72,10 @@ type ElectronAPI = {
 };
 
 export default function LoginPage() {
+  useEffect(() => {
+    window.electronAPI?.developerLock?.().catch(console.error);
+  }, []);
+
   const { login, verifyOtp, resendOtp } = useAuth();
   const [, setLocation] = useLocation();
   const { lang, setLang } = useLanguage();

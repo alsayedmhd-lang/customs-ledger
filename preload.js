@@ -93,6 +93,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   listPeerEndpoints: (channel = "lan") => ipcRenderer.invoke("device:peer-endpoints", channel),
   setPeerEndpoint: (deviceId, address, channel = "lan") => ipcRenderer.invoke("device:peer-set-endpoint", deviceId, address, channel),
   testPeerEndpoint: (deviceId, address, channel = "lan") => ipcRenderer.invoke("device:peer-test-endpoint", deviceId, address, channel),
+  developerLock: () => ipcRenderer.invoke("developer:lock"),
   developerUnlock: (password) =>
     ipcRenderer.invoke("developer:unlock", password),
 
@@ -114,6 +115,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
   analyzeDataRootMigration: () => ipcRenderer.invoke("data-root:analyze-migration"),
   analyzeBackupReadiness: () => ipcRenderer.invoke("backup:analyze-readiness"),
   createBackupManifest: () => ipcRenderer.invoke("backup:create-manifest"),
+  verifyInternalBackup: () => ipcRenderer.invoke("backup:verify-internal"),
+  setInternalBackupPaused: (paused, token) => ipcRenderer.invoke("backup:set-internal-paused", paused, token),
+  getInternalBackupStatus: () => ipcRenderer.invoke("backup:internal-status"),
+  createInternalBackup: (password) => ipcRenderer.invoke("backup:create-internal", password),
   createBackupDirectory: () => ipcRenderer.invoke("backup:create-directory"),
   verifyBackupDirectory: (backupDir) =>
     ipcRenderer.invoke("backup:verify-directory", backupDir),

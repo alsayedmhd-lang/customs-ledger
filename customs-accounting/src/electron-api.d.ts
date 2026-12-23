@@ -46,6 +46,11 @@ declare global {
       }>>;
       listPeerEndpoints?: () => Promise<Array<{ deviceId: string; name: string | null; address: string }>>;
       setPeerEndpoint?: (deviceId: string, address: string) => Promise<{ ok: boolean }>;
+      verifyInternalBackup?: () => Promise<LedgerInternalBackupResult>;
+      developerLock?: () => Promise<void>;
+      setInternalBackupPaused?: (paused: boolean, token: string) => Promise<LedgerInternalBackupResult>;
+      getInternalBackupStatus?: () => Promise<LedgerInternalBackupResult>;
+      createInternalBackup?: (password: string) => Promise<LedgerInternalBackupResult>;
       getLicenseDeviceId?: () => Promise<string>;
 
       getLicenseStorage?: () => Promise<LedgerLicenseStorageResult>;
@@ -106,4 +111,9 @@ declare global {
 
 type LedgerLicenseStorageResult =
   | { ok: true; folder: string | null; externalPolicy: "keep" | "reactivate"; path: string }
+  | { ok: false; error?: string };
+
+
+type LedgerInternalBackupResult =
+  | { ok: true; path: string; lastSuccessfulAt: string | null; size?: number; automaticEnabled: boolean; automaticError: string | null }
   | { ok: false; error?: string };

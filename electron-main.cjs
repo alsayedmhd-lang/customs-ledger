@@ -574,7 +574,10 @@ function probeLedgerBackend(port) {
     req.on('error', () => finish(false));
   });
 }
+let activeDesktopDatabasePath;
+
 function startLedgerBackendRecovery(options) {
+  activeDesktopDatabasePath = options.appDataDbPath;
   const port = getLedgerBackendPort(options.apiPath);
   ledgerBrowserPort = port;
   ledgerBackendSupervisor = createLedgerBackendSupervisor({
@@ -583,6 +586,7 @@ function startLedgerBackendRecovery(options) {
     log: appendBackendLog,
   });
   ledgerBackendSupervisor.start();
+  scheduleInternalBackup();
   const { powerMonitor } = require('electron');
   powerMonitor.on('resume', () => void ledgerBackendSupervisor.check('resume'));
   powerMonitor.on('unlock-screen', () => void ledgerBackendSupervisor.check('unlock'));
@@ -980,6 +984,44 @@ function createBackupManifest() {
   };
 }
 
+function assertBackupIntegrity(database) {
+  const results = database.pragma("integrity_check");
+  if (results.length !== 1 || results[0].integrity_check !== "ok") {
+    throw new Error("Backup integrity check failed / فشل فحص سلامة النسخة");
+  }
+}
+
+function getBackupDatabaseConstructor() {
+  return app.isPackaged
+    ? require(path.join(process.resourcesPath, "api-server", "node_modules", "better-sqlite3"))
+    : require("better-sqlite3");
+}
+
+async function backupAndVerifyDatabase(sourcePath, databasePath, standalone = false) {
+  let sourceDatabase;
+  let backupDatabase;
+  try {
+    const Database = getBackupDatabaseConstructor();
+    sourceDatabase = new Database(sourcePath, { readonly: true, fileMustExist: true });
+    await sourceDatabase.backup(databasePath);
+    sourceDatabase.close();
+    sourceDatabase = null;
+    backupDatabase = new Database(databasePath, { readonly: !standalone, fileMustExist: true });
+    if (standalone && backupDatabase.pragma("journal_mode = DELETE", { simple: true }) !== "delete") {
+      throw new Error("Could not finalize the standalone database snapshot");
+    }
+    assertBackupIntegrity(backupDatabase);
+    backupDatabase.close();
+    backupDatabase = null;
+    const databaseSizeBytes = fs.statSync(databasePath).size;
+    if (databaseSizeBytes <= 0) throw new Error("Backup database is empty");
+    return databaseSizeBytes;
+  } finally {
+    if (backupDatabase?.open) backupDatabase.close();
+    if (sourceDatabase?.open) sourceDatabase.close();
+  }
+}
+
 async function createBackupDirectory() {
   const manifest = createBackupManifest();
   if (!manifest.database.exists) throw new Error("Database file does not exist / ملف قاعدة البيانات غير موجود");
@@ -989,25 +1031,8 @@ async function createBackupDirectory() {
   fs.mkdirSync(backupDir);
   const manifestPath = path.join(backupDir, "manifest.json");
   const databasePath = path.join(backupDir, "local.db");
-  let sourceDatabase;
-  let backupDatabase;
   try {
-    const Database = app.isPackaged
-      ? require(path.join(process.resourcesPath, "api-server", "node_modules", "better-sqlite3"))
-      : require("better-sqlite3");
-    sourceDatabase = new Database(manifest.database.path, { readonly: true, fileMustExist: true });
-    await sourceDatabase.backup(databasePath);
-    sourceDatabase.close();
-    sourceDatabase = null;
-    backupDatabase = new Database(databasePath, { readonly: true, fileMustExist: true });
-    const results = backupDatabase.pragma("integrity_check");
-    if (results.length !== 1 || results[0].integrity_check !== "ok") {
-      throw new Error("Backup integrity check failed / فشل فحص سلامة النسخة");
-    }
-    backupDatabase.close();
-    backupDatabase = null;
-    const databaseSizeBytes = fs.statSync(databasePath).size;
-    if (databaseSizeBytes <= 0) throw new Error("Backup database is empty");
+    const databaseSizeBytes = await backupAndVerifyDatabase(manifest.database.path, databasePath);
     manifest.database.backupFile = "local.db";
     manifest.database.backupSizeBytes = databaseSizeBytes;
     manifest.backup.type = "database-only";
@@ -1015,8 +1040,6 @@ async function createBackupDirectory() {
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     return { ok: true, backupDir, manifestPath, databasePath, databaseCopied: true, databaseSizeBytes, manifest };
   } catch (error) {
-    if (backupDatabase?.open) backupDatabase.close();
-    if (sourceDatabase?.open) sourceDatabase.close();
     // Remove only the new, incomplete backup created by this operation.
     fs.rmSync(backupDir, { recursive: true, force: true });
     throw error;
@@ -2211,7 +2234,13 @@ function readPackagedEnvValue(key) {
   }
 }
 
-ipcMain.handle("developer:unlock", async (_event, password) => {
+const desktopDeveloperSessions = new WeakSet();
+
+ipcMain.handle("developer:lock", event => {
+  if (canAccessInternalBackup(event)) desktopDeveloperSessions.delete(event.sender);
+});
+
+ipcMain.handle("developer:unlock", async (event, password) => {
   const expectedPassword =
     process.env.DEVELOPER_PASSWORD || readPackagedEnvValue("DEVELOPER_PASSWORD");
 
@@ -2219,6 +2248,7 @@ ipcMain.handle("developer:unlock", async (_event, password) => {
     return { ok: false };
   }
 
+  if (canAccessInternalBackup(event)) desktopDeveloperSessions.add(event.sender);
   return { ok: true };
 });
 
@@ -2336,6 +2366,195 @@ ipcMain.handle("backup:create-directory", async () => {
     };
   }
 });
+
+let internalBackupInProgress = false;
+const internalBackupIntervalMs = 30_000;
+let internalBackupTimer;
+let internalBackupWatcher;
+let internalBackupSourceIdentity;
+let lastBackedUpDataVersion;
+let automaticBackupError = null;
+let internalBackupShuttingDown = false;
+
+let internalBackupPaused = false;
+
+function closeInternalBackupWatcher() {
+  if (internalBackupWatcher?.open) internalBackupWatcher.close();
+  internalBackupWatcher = undefined;
+  internalBackupSourceIdentity = undefined;
+  lastBackedUpDataVersion = undefined;
+}
+
+function scheduleInternalBackup() {
+  if (internalBackupShuttingDown || internalBackupTimer || internalBackupPaused) return;
+  internalBackupTimer = setTimeout(async () => {
+    internalBackupTimer = undefined;
+    try {
+      await checkForAutomaticBackup();
+    } catch (error) {
+      automaticBackupError = error.message || String(error);
+      console.error("[LEDGER][INTERNAL BACKUP]", automaticBackupError);
+      closeInternalBackupWatcher();
+    } finally {
+      scheduleInternalBackup();
+    }
+  }, internalBackupIntervalMs);
+  internalBackupTimer.unref();
+}
+
+async function checkForAutomaticBackup() {
+  if (internalBackupShuttingDown || internalBackupPaused ||
+      !activeDesktopDatabasePath || internalBackupInProgress) return;
+
+  const stat = fs.statSync(activeDesktopDatabasePath, { bigint: true });
+  const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+  if (!internalBackupWatcher || internalBackupSourceIdentity !== identity) {
+    closeInternalBackupWatcher();
+    const Database = getBackupDatabaseConstructor();
+    internalBackupWatcher = new Database(activeDesktopDatabasePath, { readonly: true, fileMustExist: true });
+    internalBackupSourceIdentity = identity;
+  }
+
+  const dataVersion = internalBackupWatcher.pragma("data_version", { simple: true });
+  if (dataVersion === lastBackedUpDataVersion && getInternalBackupInfo().lastSuccessfulAt) return;
+  const result = await createInternalBackup();
+  if (!result.ok) throw new Error(result.error);
+
+  lastBackedUpDataVersion = dataVersion;
+  automaticBackupError = null;
+}
+
+function stopAutomaticInternalBackup() {
+  internalBackupShuttingDown = true;
+  clearTimeout(internalBackupTimer);
+  internalBackupTimer = undefined;
+  closeInternalBackupWatcher();
+}
+
+
+function internalBackupPath() {
+  return path.join(app.getPath("userData"), "backups", "internal", "local.db");
+}
+
+function canAccessInternalBackup(event) {
+  return mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
+    event.senderFrame === mainWindow.webContents.mainFrame;
+}
+
+function getInternalBackupInfo() {
+  const path = internalBackupPath();
+  let lastSuccessfulAt = null;
+  try {
+    const stat = fs.lstatSync(path);
+    if (stat.isFile() && stat.size > 0) lastSuccessfulAt = stat.mtime.toISOString();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return { ok: true, path, lastSuccessfulAt, automaticEnabled: !internalBackupPaused, automaticError: automaticBackupError };
+}
+
+ipcMain.handle("backup:internal-status", event => {
+  if (!canAccessInternalBackup(event)) return { ok: false };
+  try {
+    return getInternalBackupInfo();
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+ipcMain.handle("backup:verify-internal", event => {
+  if (!canAccessInternalBackup(event)) return { ok: false };
+  if (internalBackupInProgress) return { ok: false, error: "Internal backup is already running" };
+  let database;
+  try {
+    const info = getInternalBackupInfo();
+    if (!info.lastSuccessfulAt) return { ok: false, error: "Internal backup file was not found" };
+    const Database = getBackupDatabaseConstructor();
+    database = new Database(info.path, { readonly: true, fileMustExist: true });
+    assertBackupIntegrity(database);
+    return info;
+  } catch (error) {
+    return { ok: false, error: error.message };
+  } finally {
+    if (database?.open) database.close();
+  }
+});
+
+ipcMain.handle("backup:set-internal-paused", async (event, paused, token) => {
+  if (!canAccessInternalBackup(event) || typeof paused !== "boolean") return { ok: false };
+  try {
+    if (!desktopDeveloperSessions.has(event.sender)) {
+      if (typeof token !== "string" || !token || !ledgerBrowserPort) {
+        return { ok: false, error: "An active developer or administrator session is required" };
+      }
+      const response = await fetch(`http://127.0.0.1:${ledgerBrowserPort}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok || (await response.json()).role !== "admin") {
+        return { ok: false, error: "An active developer or administrator session is required" };
+      }
+    }
+    if (!canAccessInternalBackup(event) || internalBackupShuttingDown) return { ok: false };
+    if (internalBackupInProgress) return { ok: false, error: "Internal backup is already running" };
+
+    internalBackupPaused = paused;
+    if (paused) {
+      clearTimeout(internalBackupTimer);
+      internalBackupTimer = undefined;
+      closeInternalBackupWatcher();
+    } else {
+      scheduleInternalBackup();
+    }
+    return getInternalBackupInfo();
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+ipcMain.handle("backup:create-internal", async (event, password) => {
+  if (!canAccessInternalBackup(event)) return { ok: false };
+  const expected = process.env.DEVELOPER_PASSWORD || readPackagedEnvValue("DEVELOPER_PASSWORD");
+  if (!expected || password !== expected) return { ok: false, error: "Invalid developer password" };
+  return createInternalBackup();
+});
+
+async function createInternalBackup() {
+  if (!activeDesktopDatabasePath) return { ok: false, error: "Ledger database is not active" };
+  if (internalBackupInProgress) return { ok: false, error: "Internal backup is already running" };
+
+  internalBackupInProgress = true;
+  let temporaryFolder;
+  try {
+    const destination = internalBackupPath();
+    const folder = path.dirname(destination);
+    await fs.promises.mkdir(folder, { recursive: true });
+    const realFolder = await fs.promises.realpath(folder);
+    const realDestination = path.join(realFolder, path.basename(destination));
+    const source = await fs.promises.realpath(activeDesktopDatabasePath);
+    const samePath = process.platform === "win32"
+      ? source.toLowerCase() === realDestination.toLowerCase()
+      : source === realDestination;
+    if (samePath) throw new Error("The backup path is the active database path");
+
+    temporaryFolder = await fs.promises.mkdtemp(path.join(realFolder, ".snapshot-"));
+    const temporaryDatabase = path.join(temporaryFolder, "local.db");
+    await backupAndVerifyDatabase(source, temporaryDatabase, true);
+    const stat = await fs.promises.stat(temporaryDatabase);
+    await fs.promises.rename(temporaryDatabase, realDestination);
+    automaticBackupError = null;
+    return { ok: true, path: destination, lastSuccessfulAt: stat.mtime.toISOString(), size: stat.size,
+      automaticEnabled: !internalBackupPaused, automaticError: null };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  } finally {
+    if (temporaryFolder) {
+      await fs.promises.rm(temporaryFolder, { recursive: true, force: true }).catch(console.error);
+    }
+    internalBackupInProgress = false;
+  }
+}
 
 ipcMain.handle("backup:verify-directory", async (_event, backupDir) => {
   try {
@@ -3769,6 +3988,7 @@ app.on("before-quit", (event) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
     return;
   }
+  stopAutomaticInternalBackup();
   ledgerBackendSupervisor?.stop();
   app.isQuittingForPrint = true;
   closeAllPrintPreviewWindows();
