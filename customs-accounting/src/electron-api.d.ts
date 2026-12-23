@@ -6,6 +6,9 @@ declare global {
       saveSummaryExcel?: (fileName: string, bytes: Uint8Array) => Promise<{ success: boolean; canceled?: boolean; error?: string; filePath?: string }>;
       saveCurrentPagePDF?: (fileName: string, options?: { preferCSSPageSize?: boolean }) => Promise<{ success: boolean; canceled?: boolean; error?: string; filePath?: string }>;
       getAppVersion?: () => Promise<string>;
+      getAppZoom?: () => Promise<number>;
+      adjustAppZoom?: (direction: "in" | "out") => void;
+      onAppZoomChanged?: (callback: (factor: number) => void) => () => void;
       openLedgerInBrowser?: () => Promise<boolean>;
       copyLedgerHealthReport?: (report: string) => Promise<boolean>;
       saveLedgerHealthReport?: (report: string) => Promise<"opened" | "saved" | "canceled" | "failed">;
@@ -45,10 +48,19 @@ declare global {
       setPeerEndpoint?: (deviceId: string, address: string) => Promise<{ ok: boolean }>;
       getLicenseDeviceId?: () => Promise<string>;
 
+      getLicenseStorage?: () => Promise<LedgerLicenseStorageResult>;
+      chooseLicenseFolder?: () => Promise<string | null>;
+      saveLicenseStorage?: (settings: {
+        folder: string | null;
+        externalPolicy: "keep" | "reactivate";
+        password: string;
+      }) => Promise<LedgerLicenseStorageResult>;
+
       getLicenseStatus?: () => Promise<{
         valid?: boolean;
         status?: string;
         reason?: string;
+        licensePath?: string;
         customerName?: string;
         licenseId?: string;
         hardwareId?: string;
@@ -90,3 +102,8 @@ declare global {
     };
   }
 }
+
+
+type LedgerLicenseStorageResult =
+  | { ok: true; folder: string | null; externalPolicy: "keep" | "reactivate"; path: string }
+  | { ok: false; error?: string };

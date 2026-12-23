@@ -55,6 +55,13 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return () => ipcRenderer.removeListener("ledger-health:print-failed", listener);
   },
   getAppVersion: () => ipcRenderer.invoke("app:get-version"),
+  getAppZoom: () => ipcRenderer.invoke("app:get-zoom"),
+  adjustAppZoom: (direction) => ipcRenderer.send("app:zoom-wheel", direction),
+  onAppZoomChanged: (callback) => {
+    const listener = (_event, factor) => callback(factor);
+    ipcRenderer.on("app:zoom-changed", listener);
+    return () => ipcRenderer.removeListener("app:zoom-changed", listener);
+  },
   openLedgerInBrowser: () => ipcRenderer.invoke("app:open-browser"),
 
   getDeviceIdentity: () =>
@@ -91,6 +98,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
 
   getLicenseDeviceId: () =>
     ipcRenderer.invoke("license:get-device-id"),
+
+  getLicenseStorage: () => ipcRenderer.invoke("license-storage:get"),
+  chooseLicenseFolder: () => ipcRenderer.invoke("license-storage:choose-folder"),
+  saveLicenseStorage: (settings) => ipcRenderer.invoke("license-storage:save", settings),
 
   getLicenseStatus: () =>
     ipcRenderer.invoke("license:get-status"),
@@ -134,6 +145,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
       declarationBaseNumber,
       storedName,
     }),
+  showAttachmentFolder: (base) => ipcRenderer.invoke("attachment:show-folder", base),
+  recoverAttachmentFile: (payload) => ipcRenderer.invoke("attachment:recover-file", payload),
   openAttachmentFile: (payload) =>
     ipcRenderer.invoke("attachment:open-file", payload),
   saveSummaryExcel: (fileName, bytes) => ipcRenderer.invoke("save-summary-excel", fileName, bytes),

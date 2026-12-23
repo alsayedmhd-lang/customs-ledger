@@ -40,7 +40,6 @@ let mainWindow;
 let mainCloseAfterPrinting = false;
 let updateInfo;
 let updateDownloaded = false;
-let updateInstallType = null;
 const printPreviewWindows = new Set();
 const printPreviewWebContentsIds = new Set();
 const printPreviewJobs = new Map();
@@ -137,7 +136,14 @@ function setAppZoomFactor(zoomFactor, options = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
   appZoomFactor = Number(clampZoomFactor(zoomFactor).toFixed(2));
-  mainWindow.webContents.setZoomFactor(appZoomFactor);
+  const contents = mainWindow.webContents;
+  if (Math.abs(contents.getZoomFactor() - appZoomFactor) > 0.001) {
+    contents.setZoomFactor(appZoomFactor);
+  }
+
+  if (options.save !== false || options.notify) {
+    contents.send("app:zoom-changed", appZoomFactor);
+  }
 
   if (options.save !== false) {
     saveUserPreferences({ zoomFactor: appZoomFactor });
@@ -1135,13 +1141,46 @@ function consumeUpdateInstallMarker() {
   }
 }
 
-function createWindow() {
+function getConfiguredStartupDatabase() {
+  const configPath = path.join(app.getPath("userData"), "storage-config.json");
+  let configText;
+  try {
+    configText = fs.readFileSync(configPath, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error(`تعذرت قراءة إعدادات التخزين / Cannot read storage settings.\n${configPath}`, { cause: error });
+  }
+
+  let dataRoot;
+  try {
+    const config = JSON.parse(configText);
+    dataRoot = typeof config?.dataRoot === "string" ? config.dataRoot.trim() : "";
+    if (!dataRoot || !path.isAbsolute(dataRoot)) throw new Error("Invalid dataRoot");
+  } catch (error) {
+    throw new Error(`إعدادات مسار التخزين غير صالحة / Invalid storage settings.\n${configPath}`, { cause: error });
+  }
+
+  const databasePath = path.join(dataRoot, "database", "local.db");
+  try {
+    if (!fs.statSync(databasePath).isFile()) throw new Error("Expected a file");
+    fs.accessSync(databasePath, fs.constants.R_OK | fs.constants.W_OK);
+  } catch (error) {
+    throw new Error(`تعذر الوصول إلى قاعدة البيانات المحفوظة / Cannot access the configured database.\n${databasePath}`, { cause: error });
+  }
+  return databasePath;
+}
+
+function createWindow(configuredDatabasePath) {
   const basePath = app.isPackaged ? process.resourcesPath : __dirname;
   const apiPath = path.join(basePath, "api-server");
   const serverFile = path.join(apiPath, "dist", "index.cjs");
   const starterDbPath = path.join(apiPath, "lib", "db", "local.db");
-  const userDataPath = resolveDataRoot();
-  const appDataDbPath = getResolvedDatabasePath();
+  const appDataDbPath = configuredDatabasePath ?? getResolvedDatabasePath();
+  if (configuredDatabasePath) {
+    const dataRoot = path.dirname(path.dirname(configuredDatabasePath));
+    ensureDataRootFolders(dataRoot);
+    hideDataRoot(dataRoot);
+  }
 
   appendBackendLog(`Resolved starter DB: ${starterDbPath}`);
   appendBackendLog(`Starter DB exists: ${fs.existsSync(starterDbPath)}`);
@@ -1150,11 +1189,7 @@ function createWindow() {
   console.log("AppData DB path:", appDataDbPath);
   console.log("Starter DB path:", starterDbPath);
 
-  if (!fs.existsSync(userDataPath)) {
-    fs.mkdirSync(userDataPath, { recursive: true });
-  }
-
-  if (!fs.existsSync(appDataDbPath)) {
+  if (!configuredDatabasePath && !fs.existsSync(appDataDbPath)) {
     if (!fs.existsSync(starterDbPath)) {
       throw new Error(`Starter SQLite database not found: ${starterDbPath}`);
     }
@@ -1170,6 +1205,7 @@ function createWindow() {
       height: 900,
       minWidth: 800,   // تمنع تشوه العناصر والخطوط عند تصغير النافذة جداً
       minHeight: 600,  // تمنع تشوه العناصر والخطوط عند تصغير النافذة جداً
+      title: "Ledger",
       autoHideMenuBar: true,
       webPreferences: {
         nodeIntegration: false,
@@ -1183,6 +1219,9 @@ function createWindow() {
     });
 
 
+  // Document titles still supply print and PDF filenames.
+  mainWindow.on("page-title-updated", (event) => event.preventDefault());
+
   mainWindow.on("minimize", () => mainWindow.webContents.send("ledger-health:window-minimized"));
   mainWindow.on('restore', () => void ledgerBackendSupervisor.check('restore'));
   mainWindow.on('focus', () => void ledgerBackendSupervisor.check('focus'));
@@ -1193,7 +1232,10 @@ function createWindow() {
   setAppZoomFactor(userPreferences.zoomFactor, { save: false });
 
   const restoreAppZoom = () => setAppZoomFactor(appZoomFactor, { save: false });
-  mainWindow.webContents.on("did-finish-load", restoreAppZoom);
+  mainWindow.on("resize", restoreAppZoom);
+  mainWindow.webContents.on("did-finish-load", () =>
+    setAppZoomFactor(appZoomFactor, { save: false, notify: true })
+  );
   for (const event of ["maximize", "unmaximize", "enter-full-screen", "leave-full-screen"]) {
     mainWindow.on(event, restoreAppZoom);
   }
@@ -2736,6 +2778,7 @@ ipcMain.handle("attachment:open-file", async (_event, input) => {
     }
     return {
       ok: false,
+      missing: !outsideRootSeen,
       error: outsideRootSeen ? "Attachment path is outside storage root" : "Attachment file not found locally or on linked devices",
     };
   } catch (error) {
@@ -2743,6 +2786,121 @@ ipcMain.handle("attachment:open-file", async (_event, input) => {
     logAttachmentOpen(logContext);
     console.error("Attachment open error:", error);
     return { ok: false, error: error.message };
+  }
+});
+
+async function matchesAttachmentRecoveryFile(file, payload, names) {
+  const stat = await fs.promises.lstat(file).catch(() => null);
+  if (!stat?.isFile() || (payload.fileSize !== null && stat.size !== payload.fileSize)) return false;
+  if (!payload.fileHash) return names.includes(path.basename(file).toLowerCase());
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex") === payload.fileHash;
+}
+
+ipcMain.handle("attachment:show-folder", async (event, declarationBaseNumber) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame) return { ok: false };
+
+  const base = safeDeclarationBaseNumber(declarationBaseNumber);
+  if (!base || base !== declarationBaseNumber) return { ok: false };
+  try {
+    const root = await fs.promises.realpath(getAttachmentsRoot());
+    const folder = await fs.promises.realpath(path.join(root, "declarations", base));
+    if (!isPathInside(root, folder) || !(await fs.promises.stat(folder)).isDirectory()) return { ok: false };
+    const error = await shell.openPath(folder);
+    return error ? { ok: false } : { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
+ipcMain.handle("attachment:recover-file", async (event, input) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame) return { ok: false };
+
+  const payload = normalizeAttachmentOpenPayload(input);
+  const extensions = ["pdf", "jpg", "jpeg", "png", "doc", "docx", "xls", "xlsx"];
+  const supported = name => extensions.includes(path.extname(name).slice(1).toLowerCase());
+  const names = [...new Set([payload.storedName, safeStoredAttachmentName(input?.fileName)]
+    .filter(Boolean).map(name => name.toLowerCase()))];
+  if (!payload.declarationBaseNumber || !payload.storedName ||
+      /[:*?"<>|\x00-\x1f]/.test(payload.storedName) || !supported(payload.storedName)) {
+    return { ok: false, error: "Invalid attachment metadata" };
+  }
+
+  const fsp = fs.promises;
+  let temp;
+  try {
+    const root = path.resolve(resolveDataRoot(), "attachments");
+    const dir = path.join(root, "declarations", payload.declarationBaseNumber);
+    const destination = path.join(dir, payload.storedName);
+    if (await fsp.lstat(destination).then(() => true, error => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    })) return { ok: false, error: "An attachment already exists in the Ledger folder" };
+
+    const drives = process.platform === "win32" ? [..."CDEFGHIJKLMNOPQRSTUVWXYZ"] : [];
+    const matches = [];
+    for (const drive of drives) {
+      const folder = path.join(drive + ":\\", "ProgramLedgerData", "attachments", "declarations", payload.declarationBaseNumber);
+      if (folder.toLowerCase() === dir.toLowerCase()) continue;
+      const entries = await fsp.readdir(folder, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !supported(entry.name) || !names.includes(entry.name.toLowerCase())) continue;
+        const candidate = path.join(folder, entry.name);
+        if (await matchesAttachmentRecoveryFile(candidate, payload, names).catch(() => false)) matches.push(candidate);
+      }
+    }
+
+    const ar = input?.arabic === true;
+    const cancel = ar ? "إلغاء" : "Cancel";
+    let selected;
+    if (matches.length) {
+      const visible = matches.slice(0, 5);
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: "question",
+        message: ar ? "اختر المرفق الذي تريد إرجاعه إلى مجلد Ledger" : "Choose the attachment to restore to the Ledger folder",
+        detail: visible.map((file, index) => `${index + 1}. ${file}`).join("\n"),
+        buttons: [...visible.map((_, index) => String(index + 1)), ar ? "اختيار ملف…" : "Choose file…", cancel],
+        defaultId: visible.length + 1,
+        cancelId: visible.length + 1,
+        noLink: true,
+      });
+      if (choice.response === visible.length + 1) return { ok: false, canceled: true };
+      selected = visible[choice.response];
+    }
+    if (!selected) {
+      const choice = await dialog.showOpenDialog(mainWindow, {
+        title: ar ? "حدد ملف المرفق" : "Locate attachment file",
+        properties: ["openFile"],
+        filters: [{ name: ar ? "مرفقات Ledger" : "Ledger attachments", extensions }],
+      });
+      if (choice.canceled || !choice.filePaths[0]) return { ok: false, canceled: true };
+      selected = choice.filePaths[0];
+    }
+    if (!supported(selected) || !(await matchesAttachmentRecoveryFile(selected, payload, names))) {
+      return { ok: false, error: ar ? "الملف المختار لا يطابق المرفق" : "The selected file does not match the attachment" };
+    }
+
+    await fsp.mkdir(dir, { recursive: true });
+    const realRoot = await fsp.realpath(root);
+    const realDir = await fsp.realpath(dir);
+    if (!isPathInside(realRoot, realDir)) throw new Error("Invalid attachment folder");
+    temp = path.join(realDir, `.ledger-recover-${crypto.randomUUID()}.tmp`);
+    await fsp.copyFile(selected, temp, fs.constants.COPYFILE_EXCL);
+    const tempStat = await fsp.stat(temp);
+    const selectedStat = await fsp.lstat(selected);
+    if (!selectedStat.isFile() || tempStat.size !== selectedStat.size ||
+        (payload.fileHash && !(await matchesAttachmentRecoveryFile(temp, payload, names)))) {
+      throw new Error("The attachment changed during recovery");
+    }
+    await fsp.link(temp, path.join(realDir, payload.storedName));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  } finally {
+    if (temp) await fsp.rm(temp, { force: true }).catch(() => undefined);
   }
 });
 
@@ -2934,6 +3092,11 @@ ipcMain.handle("update:quit-for-installer", async () => {
       error: error?.message || String(error),
     };
   }
+});
+
+ipcMain.handle("app:get-zoom", (event) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return 1;
+  return appZoomFactor;
 });
 
 ipcMain.on("app:zoom-wheel", (event, direction) => {
@@ -3380,29 +3543,108 @@ ipcMain.handle("license:get-device-id", () => {
   return generateLicenseDeviceId();
 });
 
-function invalidateLicenseForExternalInstall() {
-  try {
-    const licensePath = path.join(
-      resolveDataRoot(),
-      "license",
-      "license.json"
-    );
+function licensePreferencesPath() {
+  return path.join(app.getPath("userData"), "license-storage.json");
+}
 
-    if (fs.existsSync(licensePath)) {
-      fs.rmSync(licensePath, { force: true });
-      console.log("[UPDATE] External installation detected. License removed.");
-    }
+function readLicensePreferences() {
+  let raw;
+  try {
+    raw = fs.readFileSync(licensePreferencesPath(), "utf8");
   } catch (error) {
-    console.error("[UPDATE][LICENSE INVALIDATION ERROR]", error);
+    if (error.code !== "ENOENT") throw error;
+    return { folder: null, externalPolicy: "keep", reactivationRequired: false };
+  }
+  const settings = JSON.parse(raw);
+  if (!settings || (settings.folder !== null && (typeof settings.folder !== "string" || !path.isAbsolute(settings.folder))) ||
+      !["keep", "reactivate"].includes(settings.externalPolicy) ||
+      typeof settings.reactivationRequired !== "boolean") {
+    throw new Error("Invalid Ledger license storage settings");
+  }
+  return settings;
+}
+
+function writeLicensePreferences(settings) {
+  const target = licensePreferencesPath();
+  const temp = target + "." + crypto.randomUUID() + ".tmp";
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  try {
+    fs.writeFileSync(temp, JSON.stringify(settings, null, 2), { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, target);
+  } finally {
+    fs.rmSync(temp, { force: true });
   }
 }
 
-function getLicenseStatus() {
+function resolveLicensePath(settings) {
+  return path.join(settings.folder ?? path.join(resolveDataRoot(), "license"), "license.json");
+}
+
+function isLicenseSettingsWindow(event) {
+  return mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents &&
+    event.senderFrame === mainWindow.webContents.mainFrame;
+}
+
+ipcMain.handle("license-storage:get", event => {
+  if (!isLicenseSettingsWindow(event)) return { ok: false };
   try {
-    const licensePath = path.join(resolveDataRoot(), "license", "license.json");
+    const settings = readLicensePreferences();
+    return { ok: true, folder: settings.folder, externalPolicy: settings.externalPolicy, path: resolveLicensePath(settings) };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+ipcMain.handle("license-storage:choose-folder", async event => {
+  if (!isLicenseSettingsWindow(event)) return null;
+  const result = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
+  return result.canceled ? null : result.filePaths[0] ?? null;
+});
+
+ipcMain.handle("license-storage:save", (event, input) => {
+  if (!isLicenseSettingsWindow(event)) return { ok: false };
+  const expected = process.env.DEVELOPER_PASSWORD || readPackagedEnvValue("DEVELOPER_PASSWORD");
+  if (!expected || input?.password !== expected) return { ok: false, error: "Invalid developer password" };
+  if (!["keep", "reactivate"].includes(input.externalPolicy) ||
+      (input.folder !== null && (typeof input.folder !== "string" || !path.isAbsolute(input.folder)))) {
+    return { ok: false, error: "Invalid license storage settings" };
+  }
+
+  try {
+    const current = readLicensePreferences();
+    const next = { ...current, folder: input.folder, externalPolicy: input.externalPolicy };
+    const source = resolveLicensePath(current);
+    const target = resolveLicensePath(next);
+    const equivalent = process.platform === "win32"
+      ? source.toLowerCase() === target.toLowerCase()
+      : source === target;
+    if (!equivalent) {
+      if (!getLicenseStatus(true).valid) throw new Error("Activate the current license before moving it");
+      const content = fs.readFileSync(source);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      try {
+        fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+      } catch (error) {
+        if (error.code !== "EEXIST" || !fs.readFileSync(target).equals(content)) throw error;
+      }
+    }
+    writeLicensePreferences(next);
+    return { ok: true, folder: next.folder, externalPolicy: next.externalPolicy, path: target };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+function getLicenseStatus(ignoreReactivation = false) {
+  try {
+    const settings = readLicensePreferences();
+    const licensePath = resolveLicensePath(settings);
+    if (!ignoreReactivation && settings.reactivationRequired) {
+      return { valid: false, reason: "LICENSE_REACTIVATION_REQUIRED", licensePath };
+    }
 
     if (!fs.existsSync(licensePath)) {
-      return { valid: false, reason: "LICENSE_FILE_NOT_FOUND" };
+      return { valid: false, reason: "LICENSE_FILE_NOT_FOUND", licensePath };
     }
 
     const license = JSON.parse(fs.readFileSync(licensePath, "utf-8"));
@@ -3464,12 +3706,20 @@ ipcMain.handle("license:save-current", async (_event, license) => {
       };
     }
 
-    const licenseDir = path.join(resolveDataRoot(), "license");
-    const licensePath = path.join(licenseDir, "license.json");
+    const settings = readLicensePreferences();
+    const licensePath = resolveLicensePath(settings);
+    const licenseDir = path.dirname(licensePath);
+    if (settings.reactivationRequired && (license.deviceId !== generateLicenseDeviceId() ||
+        !(new Date(`${license.expiryDate}T23:59:59`) >= new Date()))) {
+      return { success: false, message: "A valid license for this device is required" };
+    }
 
     fs.mkdirSync(licenseDir, { recursive: true });
     fs.writeFileSync(licensePath, JSON.stringify(license, null, 2), "utf-8");
 
+    if (settings.reactivationRequired) {
+      writeLicensePreferences({ ...settings, reactivationRequired: false });
+    }
     return { success: true, licensePath };
   } catch (error) {
     return { success: false, message: String(error) };
@@ -3478,13 +3728,37 @@ ipcMain.handle("license:save-current", async (_event, license) => {
 );
 
 app.whenReady().then(() => {
-  updateInstallType = consumeUpdateInstallMarker();
-
-  if (updateInstallType === "external") {
-    invalidateLicenseForExternalInstall();
+  let configuredDatabasePath;
+  try {
+    configuredDatabasePath = getConfiguredStartupDatabase();
+  } catch (error) {
+    console.error("[LEDGER][STARTUP STORAGE]", error);
+    dialog.showMessageBoxSync({
+      type: "error",
+      title: "Ledger",
+      message: "تعذر فتح بيانات Ledger / Ledger could not open its data",
+      detail: `${error.message}\n\nتحقق من البارتشن ومسار قاعدة البيانات، ثم افتح Ledger مرة أخرى.\nCheck the drive and database path, then reopen Ledger.`,
+      buttons: ["إغلاق / Close"],
+      noLink: true,
+    });
+    app.quit();
+    return;
   }
 
-  createWindow();
+  if (consumeUpdateInstallMarker() === "external") {
+    try {
+      const settings = readLicensePreferences();
+      if (settings.externalPolicy === "reactivate" && !settings.reactivationRequired) {
+        writeLicensePreferences({ ...settings, reactivationRequired: true });
+      }
+    } catch (error) {
+      dialog.showErrorBox("Ledger", error.message);
+      app.quit();
+      return;
+    }
+  }
+
+  createWindow(configuredDatabasePath);
   setupApplicationMenu();
 });
 

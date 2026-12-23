@@ -481,6 +481,44 @@ export default function DeveloperSettingsPage() {
   const [password, setPassword] = useState("");
   const [unlocked, setUnlocked] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("security");
+  const [licenseFolder, setLicenseFolder] = useState<string | null>(null);
+  const [licensePath, setLicensePath] = useState("");
+  const [externalInstallPolicy, setExternalInstallPolicy] = useState<"keep" | "reactivate">("keep");
+  const [licenseStoragePassword, setLicenseStoragePassword] = useState("");
+  const [licenseStorageBusy, setLicenseStorageBusy] = useState(false);
+
+  useEffect(() => {
+    if (!unlocked || activeTab !== "security") return;
+    let active = true;
+    window.electronAPI?.getLicenseStorage?.().then(result => {
+      if (active && result.ok) {
+        setLicenseFolder(result.folder);
+        setLicensePath(result.path);
+        setExternalInstallPolicy(result.externalPolicy);
+      }
+    }).catch(console.error);
+    return () => { active = false; };
+  }, [unlocked, activeTab]);
+
+  async function saveLicenseStorage() {
+    setLicenseStorageBusy(true);
+    try {
+      const result = await window.electronAPI?.saveLicenseStorage?.({
+        folder: licenseFolder,
+        externalPolicy: externalInstallPolicy,
+        password: licenseStoragePassword,
+      });
+      if (!result?.ok) throw new Error(result?.error || tr("تعذر حفظ الإعدادات", "Could not save settings"));
+      setLicensePath(result.path);
+      toast({ title: tr("تم حفظ إعدادات الترخيص", "License settings saved") });
+    } catch (error) {
+      toast({ title: tr("تعذر حفظ إعدادات الترخيص", "Could not save license settings"), description: String(error), variant: "destructive" });
+    } finally {
+      setLicenseStoragePassword("");
+      setLicenseStorageBusy(false);
+    }
+  }
+
   const [databaseSection, setDatabaseSection] = useState("local");
   const [diagnosticsSection, setDiagnosticsSection] = useState("system");
   const [error, setError] = useState("");
@@ -2259,6 +2297,42 @@ export default function DeveloperSettingsPage() {
 <details data-settings-fold className="overflow-hidden rounded-2xl border border-border/70 bg-card shadow-sm">
             <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 text-[13px] font-semibold">{tr("بيانات الترخيص", "License Details")}<span aria-hidden="true" className="ms-auto text-muted-foreground">⌄</span></summary>
             <CardContent className="grid grid-cols-1 gap-4 px-4 pb-4 md:grid-cols-2 xl:grid-cols-3">
+              {window.electronAPI?.saveLicenseStorage && (
+                <div className="col-span-full space-y-3 rounded-xl border border-border/60 bg-muted/20 p-3">
+                  <Label>{tr("مكان حفظ الترخيص وطريقة التثبيت", "License location and installation")}</Label>
+                  {licensePath && <p dir="ltr" className="break-all text-xs text-muted-foreground">{licensePath}</p>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button type="button" variant="outline" size="sm" disabled={licenseStorageBusy} onClick={async () => {
+                      try {
+                        const folder = await window.electronAPI?.chooseLicenseFolder?.();
+                        if (folder) setLicenseFolder(folder);
+                      } catch {
+                        toast({ title: tr("تعذر فتح اختيار المجلد", "Could not open folder picker"), variant: "destructive" });
+                      }
+                    }}>{tr("اختيار مجلد الترخيص", "Choose license folder")}</Button>
+                    <Button type="button" variant="outline" size="sm" disabled={licenseStorageBusy} onClick={() => setLicenseFolder(null)}>
+                      {tr("استخدام مجلد بيانات Ledger", "Use Ledger data folder")}
+                    </Button>
+                    <span dir="auto" className="break-all text-xs">
+                      {licenseFolder ?? tr("مجلد بيانات Ledger", "Ledger data folder")}
+                    </span>
+                  </div>
+                  <Label htmlFor="external-install-policy">{tr("بعد التثبيت الخارجي", "After external installation")}</Label>
+                  <select id="external-install-policy" className="w-full rounded-md border bg-background p-2 text-sm"
+                    value={externalInstallPolicy} disabled={licenseStorageBusy}
+                    onChange={event => setExternalInstallPolicy(event.target.value === "reactivate" ? "reactivate" : "keep")}>
+                    <option value="keep">{tr("الاحتفاظ بالتفعيل في الحالتين", "Keep activation for both installation methods")}</option>
+                    <option value="reactivate">{tr("الاحتفاظ بالتفعيل عند التحديث من داخل Ledger فقط", "Keep activation only for updates from inside Ledger")}</option>
+                  </select>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <PasswordInput isAR={isAR} value={licenseStoragePassword} onChange={event => setLicenseStoragePassword(event.target.value)}
+                      aria-label={tr("كلمة مرور المطوّر", "Developer password")} placeholder={tr("كلمة مرور المطوّر", "Developer password")}
+                      autoComplete="off" className="max-w-xs" />
+                    <Button type="button" size="sm" disabled={licenseStorageBusy || !licenseStoragePassword}
+                      onClick={() => void saveLicenseStorage()}>{tr("حفظ إعدادات الترخيص", "Save license settings")}</Button>
+                  </div>
+                </div>
+              )}
               {licenseFields.map(([key, labelAr, labelEn]) => (
                 <div key={key} className="space-y-2 rounded-xl border border-border/60 bg-muted/20 p-3">
                   <Label>{tr(labelAr, labelEn)}</Label>

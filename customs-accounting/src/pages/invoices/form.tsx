@@ -1,3 +1,4 @@
+import { saveBrowserAttachment, selectBrowserAttachments } from "@/lib/browser-invoice-attachments";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { reportLedgerHealth } from "@/lib/ledger-health";
 import { invoicePrintRestriction } from "@/lib/invoice-print-restriction";
@@ -46,7 +47,7 @@ import {
   getGetInvoiceQueryKey,
   CreateInvoiceRequestStatus,
 } from "@workspace/api-client-react";
-import { formatCurrency, dateInputProps, formatDate, formatDateTime, dateDirection } from "@/lib/utils";
+import { formatCurrency, dateInputProps, formatDate, formatDateTime, dateDirection, normalizeOptionSearch } from "@/lib/utils";
 import { fetchPrintAdvancePayments, getInvoicePaymentNoteGroups } from "@/lib/invoice-payment-notes";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
@@ -57,6 +58,7 @@ import {
   Plus,
   Trash2,
   ExternalLink,
+  Search,
   Loader2,
   Upload,
   Save,
@@ -215,6 +217,7 @@ type InvoiceAttachment = {
 
 type AttachmentSaveResult = {
   ok: boolean;
+  missing?: boolean;
   relativePath?: string;
   fileHash?: string;
   fullPath?: string;
@@ -235,7 +238,8 @@ type AttachmentSelectResult = {
 function isValidDeclarationNumber(value: string | null | undefined) {
   const number = String(value ?? "").trim()
     .replace(/^\(\d+\)\s*/, "")
-    .replace(/\s*\(\d+\)$/, "");
+    .replace(/(?:\s*\(\s*\d+\s*\))+$/, "")
+    .replace(/\s*[-/]\s*\d+$/, "");
   return /^[a-zA-Z0-9]{14}$/.test(number) && /[0-9]/.test(number);
 }
 
@@ -313,6 +317,7 @@ function SuggestionInput({
   resizable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<string[]>([]);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -337,26 +342,35 @@ function SuggestionInput({
   }, [open, resizable]);
   const dragRef = useRef<{ y: number; height: number } | null>(null);
   const refreshSuggestions = () => setSuggestions(readSuggestions(storageKey));
-  const visibleSuggestions = suggestions;
+  const searchTerm = normalizeOptionSearch(query);
+  const visibleSuggestions = searchTerm
+    ? suggestions.filter(suggestion => normalizeOptionSearch(suggestion).includes(searchTerm))
+    : suggestions;
+  const visibleHeight = Math.min(listHeight, maximumHeight, visibleSuggestions.length * 36);
 
   return (
     <div className="relative" ref={containerRef}
       onBlur={(event) => {
-        if (resizable && !event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false);
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false);
       }}>
       <input
         value={value ?? ""}
         onFocus={() => {
           refreshSuggestions();
+          setQuery("");
           setOpen(true);
         }}
         onChange={(event) => {
           onChange(event.target.value);
-          refreshSuggestions();
+          setQuery(event.target.value);
           setOpen(true);
         }}
-        onBlur={resizable ? undefined : () => setTimeout(() => setOpen(false), 100)}
-        onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}
+        onKeyDown={(event) => {
+          if (open && event.key === "Escape" && !event.nativeEvent.isComposing) {
+            event.stopPropagation();
+            setOpen(false);
+          }
+        }}
         placeholder={placeholder}
         className={className}
         dir={dir}
@@ -374,19 +388,19 @@ function SuggestionInput({
           onMouseDown={resizable ? (event) => event.preventDefault() : undefined}
         >
           <div style={resizable ? {
-            height: Math.min(listHeight, maximumHeight, visibleSuggestions.length * 36),
+            height: visibleHeight,
             overflowY: "scroll", overscrollBehavior: "contain", scrollbarGutter: "stable",
           } : undefined}>
           {visibleSuggestions.map((suggestion) => (
             <div
               key={suggestion}
               style={resizable ? { height: 36, boxSizing: "border-box" } : undefined}
-              className="flex items-center gap-2 border-b border-border/50 last:border-b-0 hover:bg-muted"
+              className="ledger-select-option flex items-center gap-2 border-b border-border/50 last:border-b-0"
             >
               <button
                 type="button"
-                onMouseDown={(event) => {
-                  event.preventDefault();
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
                   onChange(suggestion);
                   setOpen(false);
                 }}
@@ -397,8 +411,8 @@ function SuggestionInput({
               <button
                 type="button"
                 aria-label="Remove suggestion"
-                onMouseDown={(event) => {
-                  event.preventDefault();
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
                   removeSuggestion(storageKey, suggestion);
                   refreshSuggestions();
                   setOpen(true);
@@ -415,7 +429,7 @@ function SuggestionInput({
               role="separator" aria-orientation="horizontal" tabIndex={0}
               aria-label={dir === "rtl" ? "اسحب لتغيير ارتفاع القائمة" : "Drag to resize list"}
               aria-valuemin={36} aria-valuemax={maximumHeight}
-              aria-valuenow={Math.min(listHeight, maximumHeight, visibleSuggestions.length * 36)}
+              aria-valuenow={visibleHeight}
               className="flex h-5 items-center justify-center border-t border-border bg-muted"
               style={{ cursor: "ns-resize", touchAction: "none", userSelect: "none" }}
               onKeyDown={(event) => {
@@ -427,7 +441,7 @@ function SuggestionInput({
               onPointerDown={(event) => {
                 event.preventDefault();
                 event.currentTarget.setPointerCapture(event.pointerId);
-                dragRef.current = { y: event.clientY, height: Math.min(listHeight, maximumHeight, visibleSuggestions.length * 36) };
+                dragRef.current = { y: event.clientY, height: visibleHeight };
               }}
               onPointerMove={(event) => {
                 const drag = dragRef.current;
@@ -677,6 +691,7 @@ export default function InvoiceForm() {
     setPendingAttachments(next);
   };
   const openingAttachmentIdsRef = useRef(new Set<number>());
+  const [missingAttachmentIds, setMissingAttachmentIds] = useState<Set<number>>(new Set());
   const [openingAttachmentIds, setOpeningAttachmentIds] = useState<Set<number>>(new Set());
   const [attachmentLayout, setAttachmentLayoutState] = useState<AttachmentLayout>(defaultAttachmentLayout);
   const attachmentLayoutRef = useRef(attachmentLayout);
@@ -1492,7 +1507,7 @@ export default function InvoiceForm() {
   const warnInvalidDeclaration = () => {
     toast({
       title: isAR ? "رقم البيان غير صحيح" : "Invalid declaration number",
-      description: isAR ? "أدخل رقم البيان الجمركي الأساسي من 14 حرفًا أو رقمًا، ويجب أن يتضمن أرقامًا؛ لا تكتب اسم الشركة أو نصًا وصفيًا." : "Enter the 14-character alphanumeric customs declaration number including digits, not a company name or descriptive text.",
+      description: isAR ? "أدخل رقم بيان أساسيًا من 14 حرفًا أو رقمًا يتضمن أرقامًا. يمكنك إضافة لاحقة مثل ‎-1 أو ‎/1 أو (1)." : "Enter a 14-character alphanumeric declaration containing digits. You can add a suffix such as -1, /1, or (1).",
       variant: "destructive",
       duration: 10000,
     });
@@ -1899,7 +1914,6 @@ export default function InvoiceForm() {
           ? [{ attachment, value: row.nature.trim() }] : [];
       });
       const api = (window as any).electronAPI;
-      if (pendingAttachmentsRef.current.length > 0 && !api?.saveAttachmentFile) throw new Error(isAR ? "واجهة المرفقات غير متاحة" : "Attachment bridge is unavailable");
       const token = sessionStorage.getItem("auth_token");
       for (const { attachment, value } of natureEdits) {
         const response = await fetch(`${getAttachmentApiBase()}/${attachment.id}`, {
@@ -1917,7 +1931,9 @@ export default function InvoiceForm() {
       const complete = !pendingAttachmentsRef.current.length || await persistPendingInvoiceAttachments(
         [...pendingAttachmentsRef.current].sort((a, b) => rowOrder.indexOf(pendingRowKey(a)) - rowOrder.indexOf(pendingRowKey(b))), context,
         {
-          saveFile: (input) => api.saveAttachmentFile(input),
+          saveFile: (input, entry) => entry.browserFile
+            ? saveBrowserAttachment(getAttachmentApiBase(), context.invoiceId, input.storedName, entry.browserFile, token)
+            : api.saveAttachmentFile(input),
           registerFile: async (body, entry) => {
             const response = await fetch(getAttachmentApiBase(), {
               method: "POST",
@@ -1985,14 +2001,13 @@ export default function InvoiceForm() {
       return;
     }
     const api = (window as any).electronAPI;
-    if (!api?.selectAttachmentFile || !api?.saveAttachmentFile) {
-      toast({ title: isAR ? "واجهة المرفقات غير متاحة" : "Attachment bridge is unavailable", variant: "destructive" });
-      return;
-    }
     uploadLockRef.current = true;
     try {
       setAttachmentBusy(true);
-      const selected: AttachmentSelectResult & { files?: AttachmentSelectResult[] } = await api.selectAttachmentFile();
+      const selected: AttachmentSelectResult & { files?: (AttachmentSelectResult & { browserFile?: File })[] } =
+        api?.selectAttachmentFile && api?.saveAttachmentFile
+          ? await api.selectAttachmentFile()
+          : await selectBrowserAttachments();
       if (selected.error) throw new Error(selected.error);
       if (selected.canceled) return;
       const next = [...pendingAttachmentsRef.current];
@@ -2000,7 +2015,9 @@ export default function InvoiceForm() {
       const previousFile = attachmentsRef.current.find(file => attachmentFileRow(attachmentLayoutRef.current, file) === rowKey);
       const category = currentRow?.nature === undefined && previousFile?.category ? previousFile.category : (nature.trim() || "other");
       const rejected: string[] = [];
-      for (const file of selected.files?.length ? selected.files : [selected]) {
+      const files: (AttachmentSelectResult & { browserFile?: File })[] =
+        selected.files?.length ? selected.files : [selected];
+      for (const file of files) {
         const extension = (file.ext || getFileExtension(file.fileName || "")).toLowerCase();
         if (!file.filePath || !file.fileName || !ALLOWED_ATTACHMENT_EXTENSIONS.has(extension) || !Number.isFinite(file.size) || Number(file.size) <= 0 || Number(file.size) > ATTACHMENT_MAX_SIZE_BYTES) {
           rejected.push(file.fileName || "?");
@@ -2008,7 +2025,7 @@ export default function InvoiceForm() {
         }
         if (next.some(entry => entry.filePath === file.filePath)) continue;
         next.push({
-          key: crypto.randomUUID(), rowKey, filePath: file.filePath, fileName: file.fileName, size: Number(file.size),
+          key: crypto.randomUUID(), rowKey, filePath: file.filePath, browserFile: file.browserFile, fileName: file.fileName, size: Number(file.size),
           extension, category, selectedBase: base,
           storedName: `${crypto.randomUUID()}-${sanitizeStoredFileName(file.fileName)}`,
         });
@@ -2029,6 +2046,15 @@ export default function InvoiceForm() {
 
   const openPendingAttachment = async (entry: PendingInvoiceAttachment) => {
     try {
+      if (entry.browserFile) {
+        const url = URL.createObjectURL(entry.browserFile);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = entry.fileName;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        return;
+      }
       const api = (window as any).electronAPI;
       if (!api?.openSelectedAttachmentFile) throw new Error(isAR ? "واجهة فتح المستند غير متاحة" : "Document opening is unavailable");
       const result = await api.openSelectedAttachmentFile(entry.filePath);
@@ -2038,24 +2064,51 @@ export default function InvoiceForm() {
     }
   };
 
-  const handleOpenAttachment = async (attachment: InvoiceAttachment) => {
-    if (!attachment.relativePath || openingAttachmentIdsRef.current.has(attachment.id)) return;
+  const handleOpenAttachment = async (attachment: InvoiceAttachment, recover = false) => {
+    if (openingAttachmentIdsRef.current.has(attachment.id)) return;
     const api = (window as any).electronAPI;
-    if (!api?.openAttachmentFile) {
-      toast({
-        title: isAR ? "واجهة المرفقات غير متاحة" : "Attachment bridge is not available",
-        variant: "destructive",
-      });
-      return;
-    }
     // Lock synchronously before React renders, including rapid double clicks.
     openingAttachmentIdsRef.current.add(attachment.id);
     setOpeningAttachmentIds(new Set(openingAttachmentIdsRef.current));
     const progress = toast({
-      title: isAR ? "جارٍ فتح المرفق…" : "Opening attachment…",
+      title: recover ? (isAR ? "جارٍ البحث عن المرفق…" : "Searching for attachment…") : (isAR ? "جارٍ فتح المرفق…" : "Opening attachment…"),
       duration: Infinity,
     });
     try {
+      if (recover) {
+        const recovery = await api.recoverAttachmentFile({ ...attachment, arabic: isAR });
+        if (recovery.canceled) return;
+        if (!recovery.ok) throw new Error(recovery.error || (isAR ? "تعذرت استعادة المرفق" : "Could not restore attachment"));
+      }
+      if (!api?.openAttachmentFile) {
+        const token = sessionStorage.getItem("auth_token");
+        if (!token || !attachment.syncId) {
+          throw new Error(isAR ? "يلزم تسجيل الدخول وتوفر بيانات مزامنة المرفق" : "Sign-in and attachment sync metadata are required");
+        }
+        const response = await fetch(`${getAttachmentApiBase()}/file/${encodeURIComponent(attachment.syncId)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        });
+        if (response.status === 404) {
+          throw new Error(isAR ? "ملف المرفق غير متوفر على خادم الويب" : "The attachment file is unavailable on the web server");
+        }
+        if (!response.ok) throw new Error(isAR ? `تعذّر تنزيل المرفق (${response.status})` : `Attachment download failed (${response.status})`);
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = attachment.fileName || "attachment";
+        document.body.append(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        }
+        return;
+      }
+      if (!attachment.relativePath) {
+        throw new Error(isAR ? "مسار المرفق غير متوفر" : "Attachment path is unavailable");
+      }
       const result: AttachmentSaveResult = await api.openAttachmentFile({
         relativePath: attachment.relativePath,
         syncId: attachment.syncId,
@@ -2064,6 +2117,14 @@ export default function InvoiceForm() {
         storedName: attachment.storedName,
         declarationBaseNumber: attachment.declarationBaseNumber,
       });
+      if (result.ok || result.missing) {
+        setMissingAttachmentIds(previous => {
+          const next = new Set(previous);
+          if (result.missing) next.add(attachment.id);
+          else next.delete(attachment.id);
+          return next;
+        });
+      }
       if (!result.ok) throw new Error(result.error || (isAR ? "تعذر فتح الملف" : "Failed to open file"));
     } catch (error) {
       progress.dismiss();
@@ -3305,6 +3366,26 @@ export default function InvoiceForm() {
                 </span>
               </span>
               <span className="inline-flex shrink-0 items-center gap-2">
+                {user?.role !== "client" && (window as any).electronAPI?.showAttachmentFolder && (
+                  <button
+                    type="button"
+                    className="rounded-md border border-border bg-background px-2 py-1 text-xs font-medium"
+                    onClick={async (event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const base = attachmentDeclarationBase(String(getValues("shipmentRef") || ""));
+                      try {
+                        const result = await (window as any).electronAPI.showAttachmentFolder(base);
+                        if (result?.ok) return;
+                      } catch (error) {
+                        console.error("Could not open attachment folder:", error);
+                      }
+                      toast({ title: isAR ? "مجلد مرفقات البيان غير متاح" : "Declaration attachment folder is unavailable", variant: "destructive" });
+                    }}
+                  >
+                    {isAR ? "إظهار مجلد المرفقات" : "Show attachment folder"}
+                  </button>
+                )}
                 {user?.role !== "client" && (
                   <button
                     type="button"
@@ -3376,6 +3457,11 @@ export default function InvoiceForm() {
                                 aria-label={isAR ? `فتح ${file.fileName}` : `Open ${file.fileName}`} className={attachmentButtonCls}>
                                 {opening ? <Loader2 className="h-4 w-4 animate-spin" /> : <ExternalLink className="h-4 w-4" />}
                               </button>
+                              {!readOnly && missingAttachmentIds.has(file.id) && (window as any).electronAPI?.recoverAttachmentFile &&
+                                <button type="button" onClick={() => void handleOpenAttachment(file, true)} disabled={disabled || opening}
+                                  title={isAR ? "البحث عن المرفق" : "Find attachment"} aria-label={isAR ? "البحث عن المرفق" : "Find attachment"} className={attachmentButtonCls}>
+                                  <Search className="h-4 w-4" />
+                                </button>}
                               {!readOnly && <button type="button" onClick={() => void handleDeleteAttachment(file.id)} disabled={disabled || opening}
                                 title={isAR ? "حذف المستند فقط" : "Delete document only"} aria-label={isAR ? `حذف ${file.fileName}` : `Delete ${file.fileName}`} className={attachmentDeleteButtonCls}><Trash2 className="h-4 w-4" /></button>}
                             </div>;

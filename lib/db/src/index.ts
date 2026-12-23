@@ -21,7 +21,10 @@ if (provider === "sqlite") {
     throw new Error("SQLITE_DB_PATH must be set when DB_PROVIDER=sqlite");
   }
 
-  sqlite = new Database(sqlitePath);
+  // Electron prepares the database before launch. Recovery restarts must open that file.
+  sqlite = new Database(sqlitePath, {
+    fileMustExist: Boolean(process.env.LEDGER_ELECTRON_USER_DATA),
+  });
 
   // Startup migration: globally unique user identity.
   // Existing users remain unchanged until identity reconciliation.

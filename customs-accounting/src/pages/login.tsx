@@ -67,7 +67,7 @@ type ElectronAPI = {
   getAppVersion?: () => Promise<string>;
   developerUnlock?: (password: string) => Promise<{ ok?: boolean } | null | undefined>;
   getLicenseDeviceId?: () => Promise<string>;
-  getLicenseStatus?: () => Promise<{ valid?: boolean } | null | undefined>;
+  getLicenseStatus?: () => Promise<{ valid?: boolean; licensePath?: string } | null | undefined>;
   saveCurrentLicense?: (license: unknown) => Promise<{ ok?: boolean; success?: boolean; message?: string } | null | undefined>;
 };
 
@@ -128,6 +128,7 @@ export default function LoginPage() {
   const [appVersion, setAppVersion] = useState(BUILD_VERSION);
 
   const [licenseDeviceId, setLicenseDeviceId] = useState("");
+  const [missingLicensePath, setMissingLicensePath] = useState("");
   const [licenseNotConfigured, setLicenseNotConfigured] = useState(true);
   const [licenseText, setLicenseText] = useState("");
   const [licenseMessage, setLicenseMessage] = useState("");
@@ -183,6 +184,7 @@ export default function LoginPage() {
           setLicenseDeviceId(id);
         }
 
+        setMissingLicensePath(status?.licensePath || "");
         setLicenseNotConfigured(!status?.valid);
       } catch (error) {
         console.error("Failed to load license status", error);
@@ -617,6 +619,23 @@ export default function LoginPage() {
               )}
               {licenseNotConfigured && !IS_HOSTED_LEDGER && (
                 <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-3">
+                  {missingLicensePath && (
+                    <div className="space-y-2">
+                      <p dir="ltr" className="break-all text-xs">{missingLicensePath}</p>
+                      <button type="button" className="rounded-lg border px-3 py-1 text-xs"
+                        onClick={async () => {
+                          try {
+                            const status = await window.electronAPI?.getLicenseStatus?.();
+                            setMissingLicensePath(status?.licensePath || "");
+                            setLicenseNotConfigured(!status?.valid);
+                          } catch (error) {
+                            console.error("Failed to recheck license", error);
+                          }
+                        }}>
+                        {isAR ? "إعادة فحص الترخيص" : "Recheck license"}
+                      </button>
+                    </div>
+                  )}
                   <div className="text-sm font-bold text-amber-700 dark:text-amber-300">
                     {isAR
                       ? "تفعيل نسخة العميل"
