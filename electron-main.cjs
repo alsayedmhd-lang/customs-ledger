@@ -1,4 +1,22 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu, shell, clipboard } = require("electron");
+const fs = require("fs");
+const path = require("path");
+const restoreTestArgument = process.argv.find(arg => arg.startsWith("--ledger-restore-test="));
+const restoreTestProfile = restoreTestArgument?.slice("--ledger-restore-test=".length);
+const isRestoreTest = Boolean(restoreTestArgument);
+if (isRestoreTest) {
+  const testRoot = path.resolve(restoreTestProfile, "..");
+  const tempRoot = path.resolve(app.getPath("temp"));
+  if (!restoreTestProfile || restoreTestProfile !== path.join(testRoot, "profile") ||
+      path.dirname(testRoot).toLowerCase() !== tempRoot.toLowerCase() ||
+      !path.basename(testRoot).startsWith("Ledger-Desktop-Restore-") ||
+      !fs.existsSync(path.join(restoreTestProfile, "storage-config.json"))) {
+    app.exit(1);
+    return;
+  }
+}
+let pendingRestoreTest;
+let restoreTestBackendReady = false;
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
 // Acquire the lock before update handling, IPC registration or backend startup.
 const ledgerHasInstanceLock = app.requestSingleInstanceLock();
@@ -6,6 +24,7 @@ if (!ledgerHasInstanceLock) {
   app.exit(0);
   return;
 }
+if (isRestoreTest) app.setPath("userData", restoreTestProfile);
 let ledgerDuplicateNoticeOpen = false;
 function notifyLedgerAlreadyRunning() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -32,8 +51,6 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const { autoUpdater } = require("electron-updater");
 const { spawn } = require("child_process");
-const path = require("path");
-const fs = require("fs");
 const { execFileSync } = require("child_process");
 let backendProcess;
 let mainWindow;
@@ -586,7 +603,7 @@ function startLedgerBackendRecovery(options) {
     log: appendBackendLog,
   });
   ledgerBackendSupervisor.start();
-  scheduleInternalBackup();
+  if (!isRestoreTest) scheduleInternalBackup();
   const { powerMonitor } = require('electron');
   powerMonitor.on('resume', () => void ledgerBackendSupervisor.check('resume'));
   powerMonitor.on('unlock-screen', () => void ledgerBackendSupervisor.check('unlock'));
@@ -608,7 +625,7 @@ function startBackend({ apiPath, serverFile, appDataDbPath, backendPort }) {
   app.isPackaged
     ? process.execPath
     : path.join(__dirname, "node_modules", "electron", "dist", "electron.exe"),
-  [serverFile],
+  isRestoreTest ? [path.join(restoreTestProfile, "start-backend.cjs"), serverFile] : [serverFile],
   {
     cwd: apiPath,
     windowsHide: true,
@@ -622,12 +639,21 @@ function startBackend({ apiPath, serverFile, appDataDbPath, backendPort }) {
       DB_PROVIDER: "sqlite",
       APP_DATA_ROOT: path.dirname(path.dirname(appDataDbPath)),
       LEDGER_ELECTRON_USER_DATA: app.getPath("userData"),
-      LEDGER_BROWSER_FRONTEND_DIR: browserFrontendDir,
+      LEDGER_BROWSER_FRONTEND_DIR: isRestoreTest ? "" : browserFrontendDir,
     },
     detached: false,
   });
 
   const child = backendProcess;
+  if (isRestoreTest) {
+    child.once("message", message => {
+      if (message?.type === "ledger-restore-test-listening") restoreTestBackendReady = true;
+    });
+    child.once("exit", () => {
+      restoreTestBackendReady = false;
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+    });
+  }
   child.on("message", (message) => {
     if (message?.type !== "ledger-browser-license-request" || !child.connected) return;
     child.send({
@@ -1228,7 +1254,7 @@ function createWindow(configuredDatabasePath) {
       height: 900,
       minWidth: 800,   // تمنع تشوه العناصر والخطوط عند تصغير النافذة جداً
       minHeight: 600,  // تمنع تشوه العناصر والخطوط عند تصغير النافذة جداً
-      title: "Ledger",
+      title: isRestoreTest ? "Ledger — نسخة اختبار / Restore Test" : "Ledger",
       autoHideMenuBar: true,
       webPreferences: {
         nodeIntegration: false,
@@ -1274,7 +1300,13 @@ function createWindow(configuredDatabasePath) {
       detail: "Unsaved changes will be lost if you close Ledger.",
       noLink: true,
     });
-    if (choice === 1) event.preventDefault();
+    if (choice === 1) {
+      event.preventDefault();
+    } else if (pendingRestoreTest) {
+      const testRoot = path.dirname(pendingRestoreTest);
+      pendingRestoreTest = undefined;
+      fs.promises.rm(testRoot, { recursive: true, force: true }).catch(console.error);
+    }
   });
 
   mainWindow.on("close", (event) => {
@@ -1368,13 +1400,32 @@ function createWindow(configuredDatabasePath) {
     }
   });
 
-  setTimeout(() => {
+  const loadFrontend = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     const indexPath = resolveFrontendIndexPath();
     if (!app.isPackaged) {
       console.log("FRONTEND INDEX PATH =", indexPath);
     }
     mainWindow.loadFile(indexPath);
-  }, 3000);
+  };
+
+  if (isRestoreTest) {
+    const deadline = Date.now() + 30000;
+    const waitForTestBackend = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (restoreTestBackendReady) {
+        loadFrontend();
+      } else if (Date.now() < deadline) {
+        setTimeout(waitForTestBackend, 250);
+      } else {
+        dialog.showErrorBox("Ledger", "تعذر تشغيل قاعدة الاختبار / Restore test database did not start");
+        mainWindow.close();
+      }
+    };
+    waitForTestBackend();
+  } else {
+    setTimeout(loadFrontend, 3000);
+  }
 }
 
 function buildApplicationMenuTemplate() {
@@ -2480,6 +2531,67 @@ ipcMain.handle("backup:verify-internal", event => {
   }
 });
 
+ipcMain.handle("backup:open-restore-test", async (event, password) => {
+  if (!app.isPackaged || isRestoreTest || !canAccessInternalBackup(event)) {
+    return { ok: false, error: "Restore testing is available in the packaged Ledger Desktop app" };
+  }
+  const expected = process.env.DEVELOPER_PASSWORD || readPackagedEnvValue("DEVELOPER_PASSWORD");
+  if (!expected || password !== expected) return { ok: false, error: "Invalid developer password" };
+  if (internalBackupInProgress || pendingRestoreTest || internalBackupShuttingDown) {
+    return { ok: false, error: "A backup operation is already running" };
+  }
+
+  internalBackupInProgress = true;
+  let testRoot;
+  try {
+    const backup = getInternalBackupInfo();
+    if (!backup.lastSuccessfulAt) throw new Error("Internal backup file was not found");
+    const license = readLicensePreferences();
+    if (!getLicenseStatus().valid) throw new Error("Activate Ledger before opening a restore test");
+
+    testRoot = await fs.promises.mkdtemp(path.join(app.getPath("temp"), "Ledger-Desktop-Restore-"));
+    const profile = path.join(testRoot, "profile");
+    const dataRoot = path.join(testRoot, "data");
+    const databaseDir = path.join(dataRoot, "database");
+    const licenseDir = path.join(dataRoot, "license");
+    await fs.promises.mkdir(profile);
+    await fs.promises.mkdir(databaseDir, { recursive: true });
+    await fs.promises.mkdir(licenseDir);
+    await backupAndVerifyDatabase(backup.path, path.join(databaseDir, "local.db"), true);
+    await fs.promises.copyFile(resolveLicensePath(license), path.join(licenseDir, "license.json"));
+    await fs.promises.writeFile(path.join(profile, "start-backend.cjs"), restoreTestBackendSource);
+    await fs.promises.writeFile(path.join(profile, "storage-config.json"), JSON.stringify({ dataRoot }));
+
+    if (!canAccessInternalBackup(event) || internalBackupShuttingDown) {
+      throw new Error("Ledger is closing");
+    }
+    pendingRestoreTest = profile;
+    setImmediate(() => mainWindow?.close());
+    return { ok: true };
+  } catch (error) {
+    if (testRoot) await fs.promises.rm(testRoot, { recursive: true, force: true }).catch(console.error);
+    return { ok: false, error: error.message };
+  } finally {
+    internalBackupInProgress = false;
+  }
+});
+
+const restoreTestBackendSource = `
+const net = require("node:net");
+const originalListen = net.Server.prototype.listen;
+const port = Number(process.env.PORT);
+net.Server.prototype.listen = function (...args) {
+  const first = args[0];
+  const requestedPort = first && typeof first === "object" ? first.port : first;
+  if (Number(requestedPort) !== port) throw new Error("Unexpected listener in restore test");
+  const callback = args.find(arg => typeof arg === "function");
+  this.once("listening", () => process.send?.({ type: "ledger-restore-test-listening" }));
+  return originalListen.call(this, { port, host: "127.0.0.1" }, callback);
+};
+process.argv.splice(1, 1);
+require(process.argv[1]);
+`;
+
 ipcMain.handle("backup:set-internal-paused", async (event, paused, token) => {
   if (!canAccessInternalBackup(event) || typeof paused !== "boolean") return { ok: false };
   try {
@@ -2654,6 +2766,7 @@ ipcMain.handle("storage:choose-data-root", async () => {
 });
 
 ipcMain.handle("storage:save-data-root", async (_event, targetPath) => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   try {
     const fs = require("fs");
     const path = require("path");
@@ -2693,6 +2806,7 @@ ipcMain.handle("storage:save-data-root", async (_event, targetPath) => {
 });
 
 ipcMain.handle("storage:save-current-data-root", async (_event, expectedDataRoot) => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   try {
     const currentDataRoot = path.resolve(resolveDataRoot());
     const requestedDataRoot = expectedDataRoot ? path.resolve(String(expectedDataRoot)) : currentDataRoot;
@@ -3204,6 +3318,7 @@ if (compareVersions(installerVersion, currentVersion) <= 0) {
 });
 
 ipcMain.handle("update:run-installer", async (_event, installerPath) => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   try {
     if (typeof installerPath !== "string" || !installerPath.trim()) {
       return {
@@ -3295,6 +3410,7 @@ ipcMain.handle("update:run-installer", async (_event, installerPath) => {
 });
 
 ipcMain.handle("update:quit-for-installer", async () => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   try {
     setImmediate(() => {
       app.quit();
@@ -3671,6 +3787,7 @@ ipcMain.handle("save-current-page-pdf", async (event, fileName, options) => {
 });
 
 ipcMain.handle("check-for-updates", async () => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   if (!app.isPackaged) {
     const payload = { message: "Updates are only available in the packaged app." };
     sendUpdateStatus("update-error", payload);
@@ -3683,6 +3800,7 @@ ipcMain.handle("check-for-updates", async () => {
 });
 
 ipcMain.handle("download-update", async () => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   if (!app.isPackaged) {
     const payload = { message: "Updates are only available in the packaged app." };
     sendUpdateStatus("update-error", payload);
@@ -3694,6 +3812,7 @@ ipcMain.handle("download-update", async () => {
 });
 
 ipcMain.handle("install-update", async () => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   if (!updateDownloaded) {
     return { success: false, message: "No downloaded update is ready to install." };
   }
@@ -3821,6 +3940,7 @@ ipcMain.handle("license-storage:choose-folder", async event => {
 });
 
 ipcMain.handle("license-storage:save", (event, input) => {
+  if (isRestoreTest) return { ok: false, success: false, error: "Unavailable in a restore test" };
   if (!isLicenseSettingsWindow(event)) return { ok: false };
   const expected = process.env.DEVELOPER_PASSWORD || readPackagedEnvValue("DEVELOPER_PASSWORD");
   if (!expected || input?.password !== expected) return { ok: false, error: "Invalid developer password" };
@@ -3950,6 +4070,12 @@ app.whenReady().then(() => {
   let configuredDatabasePath;
   try {
     configuredDatabasePath = getConfiguredStartupDatabase();
+    if (isRestoreTest) {
+      const expectedDatabase = path.join(path.dirname(restoreTestProfile), "data", "database", "local.db");
+      if (configuredDatabasePath !== expectedDatabase) {
+        throw new Error("The restore test database is unavailable");
+      }
+    }
   } catch (error) {
     console.error("[LEDGER][STARTUP STORAGE]", error);
     dialog.showMessageBoxSync({
@@ -3964,7 +4090,7 @@ app.whenReady().then(() => {
     return;
   }
 
-  if (consumeUpdateInstallMarker() === "external") {
+  if (!isRestoreTest && consumeUpdateInstallMarker() === "external") {
     try {
       const settings = readLicensePreferences();
       if (settings.externalPolicy === "reactivate" && !settings.reactivationRequired) {
@@ -4000,5 +4126,9 @@ app.on("window-all-closed", () => {
     backendProcess.kill();
   }
 
+  if (pendingRestoreTest) {
+    app.relaunch({ args: [`--ledger-restore-test=${pendingRestoreTest}`] });
+    pendingRestoreTest = undefined;
+  }
   app.quit();
 });

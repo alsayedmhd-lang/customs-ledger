@@ -547,6 +547,7 @@ export default function DeveloperSettingsPage() {
     automaticEnabled: boolean;
     automaticError: string | null;
   } | null>(null);
+  const [isOpeningRestoreTest, setIsOpeningRestoreTest] = useState(false);
   const [internalBackupPassword, setInternalBackupPassword] = useState("");
   const [isCreatingInternalBackup, setIsCreatingInternalBackup] = useState(false);
   const [isVerifyingInternalBackup, setIsVerifyingInternalBackup] = useState(false);
@@ -581,6 +582,24 @@ export default function DeveloperSettingsPage() {
         description: String(error), variant: "destructive" });
     } finally {
       setIsChangingInternalBackupAutomatic(false);
+    }
+  }
+
+  async function openInternalBackupRestoreTest() {
+    const confirmed = window.confirm(tr(
+      "سيُغلق Ledger ويفتح نسخة الاختبار. بعد الفحص أغلقها وافتح Ledger من اختصارك المعتاد. هل تريد المتابعة؟",
+      "Ledger will close and open the test copy. After checking it, close it and reopen Ledger from your usual shortcut. Continue?",
+    ));
+    if (!confirmed) return;
+    setIsOpeningRestoreTest(true);
+    try {
+      const result = await window.electronAPI?.openInternalBackupRestoreTest?.(internalBackupPassword);
+      if (!result?.ok) throw new Error(result?.error || tr("تعذر فتح نسخة الاختبار", "Could not open the test copy"));
+    } catch (error) {
+      toast({ title: tr("تعذر فتح نسخة الاختبار", "Could not open the test copy"), description: String(error), variant: "destructive" });
+    } finally {
+      setInternalBackupPassword("");
+      setIsOpeningRestoreTest(false);
     }
   }
 
@@ -3526,12 +3545,22 @@ export default function DeveloperSettingsPage() {
                       placeholder={tr("كلمة مرور المطوّر", "Developer password")}
                       autoComplete="off" className="max-w-xs" />
                     <Button type="button" size="sm" variant="outline"
-                      disabled={!internalBackupPassword || isCreatingInternalBackup || isVerifyingInternalBackup || isChangingInternalBackupAutomatic}
+                      disabled={!internalBackupPassword || isCreatingInternalBackup || isVerifyingInternalBackup || isChangingInternalBackupAutomatic || isOpeningRestoreTest}
                       onClick={() => void createInternalBackup()}>
                       {isCreatingInternalBackup
                         ? tr("جارٍ إنشاء النسخة…", "Creating backup…")
                         : tr("إنشاء نسخة داخلية", "Create internal backup")}
                     </Button>
+                    {window.electronAPI?.openInternalBackupRestoreTest && (
+                      <Button type="button" size="sm" variant="outline"
+                        disabled={!internalBackup?.lastSuccessfulAt || !internalBackupPassword || isOpeningRestoreTest ||
+                          isCreatingInternalBackup || isVerifyingInternalBackup || isChangingInternalBackupAutomatic}
+                        onClick={() => void openInternalBackupRestoreTest()}>
+                        {isOpeningRestoreTest
+                          ? tr("جارٍ تجهيز نسخة الاختبار…", "Preparing test copy…")
+                          : tr("فتح نسخة احتياطية للاختبار", "Open Backup for Testing")}
+                      </Button>
+                    )}
                   </div>
                   {internalBackup && window.electronAPI?.setInternalBackupPaused && (
                     <div className="flex flex-wrap items-center gap-2">

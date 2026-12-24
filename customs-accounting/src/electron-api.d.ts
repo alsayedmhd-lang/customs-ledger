@@ -46,6 +46,7 @@ declare global {
       }>>;
       listPeerEndpoints?: () => Promise<Array<{ deviceId: string; name: string | null; address: string }>>;
       setPeerEndpoint?: (deviceId: string, address: string) => Promise<{ ok: boolean }>;
+      openInternalBackupRestoreTest?: (password: string) => Promise<{ ok: boolean; error?: string }>;
       verifyInternalBackup?: () => Promise<LedgerInternalBackupResult>;
       developerLock?: () => Promise<void>;
       setInternalBackupPaused?: (paused: boolean, token: string) => Promise<LedgerInternalBackupResult>;

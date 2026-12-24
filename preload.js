@@ -115,6 +115,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   analyzeDataRootMigration: () => ipcRenderer.invoke("data-root:analyze-migration"),
   analyzeBackupReadiness: () => ipcRenderer.invoke("backup:analyze-readiness"),
   createBackupManifest: () => ipcRenderer.invoke("backup:create-manifest"),
+  openInternalBackupRestoreTest: (password) => ipcRenderer.invoke("backup:open-restore-test", password),
   verifyInternalBackup: () => ipcRenderer.invoke("backup:verify-internal"),
   setInternalBackupPaused: (paused, token) => ipcRenderer.invoke("backup:set-internal-paused", paused, token),
   getInternalBackupStatus: () => ipcRenderer.invoke("backup:internal-status"),
