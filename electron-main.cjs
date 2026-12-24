@@ -1190,7 +1190,7 @@ function consumeUpdateInstallMarker() {
   }
 }
 
-function getConfiguredStartupDatabase() {
+async function getConfiguredStartupDatabase() {
   const configPath = path.join(app.getPath("userData"), "storage-config.json");
   let configText;
   try {
@@ -1213,10 +1213,74 @@ function getConfiguredStartupDatabase() {
   try {
     if (!fs.statSync(databasePath).isFile()) throw new Error("Expected a file");
     fs.accessSync(databasePath, fs.constants.R_OK | fs.constants.W_OK);
+    return databasePath;
   } catch (error) {
+    if (error.code === "ENOENT" && !isRestoreTest) {
+      return recoverMissingStartupDatabase(dataRoot, databasePath);
+    }
     throw new Error(`تعذر الوصول إلى قاعدة البيانات المحفوظة / Cannot access the configured database.\n${databasePath}`, { cause: error });
   }
-  return databasePath;
+}
+
+async function assertRecoveryDestinationEmpty(databasePath) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const file = databasePath + suffix;
+    try {
+      await fs.promises.lstat(file);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+    throw new Error(`يوجد ملف قاعدة بيانات في المسار المحدد / A database file already exists.\n${file}`);
+  }
+}
+
+async function recoverMissingStartupDatabase(dataRoot, databasePath) {
+  try {
+    if (!(await fs.promises.stat(dataRoot)).isDirectory()) throw new Error("Expected a directory");
+  } catch (error) {
+    throw new Error(`مسار بيانات العمل غير متاح. تحقق من القرص وأعد فتح Ledger. / The configured data folder is unavailable.\n${dataRoot}`, { cause: error });
+  }
+
+  await assertRecoveryDestinationEmpty(databasePath);
+  const backup = getInternalBackupInfo();
+  if (!backup.lastSuccessfulAt) {
+    throw new Error(`قاعدة العمل مفقودة ولا توجد نسخة احتياطية داخلية. / The work database is missing and no internal backup is available.\n${databasePath}`);
+  }
+
+  const { response } = await dialog.showMessageBox({
+    type: "warning",
+    title: "Ledger",
+    message: "ملف قاعدة العمل مفقود. هل تريد استعادة النسخة الداخلية؟",
+    detail: [
+      `تاريخ النسخة / Backup date: ${new Date(backup.lastSuccessfulAt).toLocaleString()}`,
+      `مسار الاستعادة / Restore destination: ${databasePath}`,
+      "ستُستعاد البيانات المحفوظة حتى تاريخ النسخة. / Data will be restored as of the backup date.",
+    ].join("\n"),
+    buttons: ["إغلاق / Close", "استعادة قاعدة العمل / Restore Work Database"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (response !== 1) return undefined;
+
+  const databaseDir = path.dirname(databasePath);
+  try {
+    await fs.promises.mkdir(databaseDir);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const temporaryFolder = await fs.promises.mkdtemp(path.join(databaseDir, ".restore-"));
+  try {
+    const candidate = path.join(temporaryFolder, "local.db");
+    await backupAndVerifyDatabase(backup.path, candidate, true);
+    await assertRecoveryDestinationEmpty(databasePath);
+    // A hard link publishes the complete file and fails if the destination already exists.
+    await fs.promises.link(candidate, databasePath);
+    return databasePath;
+  } finally {
+    await fs.promises.rm(temporaryFolder, { recursive: true, force: true }).catch(console.error);
+  }
 }
 
 function createWindow(configuredDatabasePath) {
@@ -4066,10 +4130,14 @@ ipcMain.handle("license:save-current", async (_event, license) => {
 }
 );
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   let configuredDatabasePath;
   try {
-    configuredDatabasePath = getConfiguredStartupDatabase();
+    configuredDatabasePath = await getConfiguredStartupDatabase();
+    if (configuredDatabasePath === undefined) {
+      app.quit();
+      return;
+    }
     if (isRestoreTest) {
       const expectedDatabase = path.join(path.dirname(restoreTestProfile), "data", "database", "local.db");
       if (configuredDatabasePath !== expectedDatabase) {
