@@ -3237,6 +3237,35 @@ ipcMain.handle("attachment:show-folder", async (event, declarationBaseNumber) =>
   }
 });
 
+async function chooseAttachmentRecoveryMatch(matches, ar) {
+  const pageSize = 5;
+  const pageCount = Math.ceil(matches.length / pageSize);
+  let page = 0;
+  while (matches.length) {
+    const start = page * pageSize;
+    const visible = matches.slice(start, start + pageSize);
+    const options = visible.map((file, index) => ({ label: String(start + index + 1), file }));
+    if (page > 0) options.push({ label: ar ? "السابق" : "Previous", page: page - 1 });
+    if (page + 1 < pageCount) options.push({ label: ar ? "التالي" : "Next", page: page + 1 });
+    options.push({ label: ar ? "اختيار ملف…" : "Choose file…" });
+    const cancelId = options.length;
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: "question",
+      message: ar ? "اختر المرفق المطابق" : "Choose the matching attachment",
+      detail: visible.map((file, index) => `${start + index + 1}. ${file}`).join("\n"),
+      buttons: [...options.map(option => option.label), ar ? "إلغاء" : "Cancel"],
+      defaultId: cancelId,
+      cancelId,
+      noLink: true,
+    });
+    const option = options[choice.response];
+    if (!option) return { canceled: true };
+    if (option.page === undefined) return { file: option.file };
+    page = option.page;
+  }
+  return {};
+}
+
 ipcMain.handle("attachment:recover-file", async (event, input) => {
   if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
       event.senderFrame !== mainWindow.webContents.mainFrame) return { ok: false };
@@ -3263,35 +3292,28 @@ ipcMain.handle("attachment:recover-file", async (event, input) => {
     })) return { ok: false, error: "An attachment already exists in the Ledger folder" };
 
     const drives = process.platform === "win32" ? [..."CDEFGHIJKLMNOPQRSTUVWXYZ"] : [];
+    const folders = [dir, ...drives.map(drive =>
+      path.join(drive + ":\\", "ProgramLedgerData", "attachments", "declarations", payload.declarationBaseNumber)
+    )];
+    const scannedFolders = new Set();
     const matches = [];
-    for (const drive of drives) {
-      const folder = path.join(drive + ":\\", "ProgramLedgerData", "attachments", "declarations", payload.declarationBaseNumber);
-      if (folder.toLowerCase() === dir.toLowerCase()) continue;
+    for (const folder of folders) {
+      const normalizedFolder = process.platform === "win32" ? folder.toLowerCase() : folder;
+      if (scannedFolders.has(normalizedFolder)) continue;
+      scannedFolders.add(normalizedFolder);
       const entries = await fsp.readdir(folder, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
-        if (!entry.isFile() || !supported(entry.name) || !names.includes(entry.name.toLowerCase())) continue;
+        if (!entry.isFile() || !supported(entry.name) ||
+            (!payload.fileHash && !names.includes(entry.name.toLowerCase()))) continue;
         const candidate = path.join(folder, entry.name);
         if (await matchesAttachmentRecoveryFile(candidate, payload, names).catch(() => false)) matches.push(candidate);
       }
     }
 
     const ar = input?.arabic === true;
-    const cancel = ar ? "إلغاء" : "Cancel";
-    let selected;
-    if (matches.length) {
-      const visible = matches.slice(0, 5);
-      const choice = await dialog.showMessageBox(mainWindow, {
-        type: "question",
-        message: ar ? "اختر المرفق الذي تريد إرجاعه إلى مجلد Ledger" : "Choose the attachment to restore to the Ledger folder",
-        detail: visible.map((file, index) => `${index + 1}. ${file}`).join("\n"),
-        buttons: [...visible.map((_, index) => String(index + 1)), ar ? "اختيار ملف…" : "Choose file…", cancel],
-        defaultId: visible.length + 1,
-        cancelId: visible.length + 1,
-        noLink: true,
-      });
-      if (choice.response === visible.length + 1) return { ok: false, canceled: true };
-      selected = visible[choice.response];
-    }
+    const choice = await chooseAttachmentRecoveryMatch(matches, ar);
+    if (choice.canceled) return { ok: false, canceled: true };
+    let selected = choice.file;
     if (!selected) {
       const choice = await dialog.showOpenDialog(mainWindow, {
         title: ar ? "حدد ملف المرفق" : "Locate attachment file",
