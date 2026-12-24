@@ -553,12 +553,19 @@ export default function DeveloperSettingsPage() {
   const [isVerifyingInternalBackup, setIsVerifyingInternalBackup] = useState(false);
   const [isChangingInternalBackupAutomatic, setIsChangingInternalBackupAutomatic] = useState(false);
 
+  const showInternalBackupStatus = canManageInternalBackup && Boolean(window.electronAPI?.getInternalBackupStatus);
+  const internalBackupDate = internalBackup?.lastSuccessfulAt
+    ? new Date(internalBackup.lastSuccessfulAt).toLocaleString(lang)
+    : null;
+
   useEffect(() => {
-    if (!unlocked || activeTab !== "diagnostics" || diagnosticsSection !== "backup" || !canManageInternalBackup) return;
+    const showsBackup = activeTab === "diagnostics" && diagnosticsSection === "backup";
+    const showsLocalDatabase = activeTab === "database" && databaseSection === "local";
+    if (!unlocked || !showInternalBackupStatus || (!showsBackup && !showsLocalDatabase)) return;
     let active = true;
     const refresh = () => {
       window.electronAPI?.getInternalBackupStatus?.().then(result => {
-        if (active && result.ok) setInternalBackup(result);
+        if (active) setInternalBackup(result.ok ? result : null);
       }).catch(console.error);
     };
     refresh();
@@ -567,7 +574,26 @@ export default function DeveloperSettingsPage() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [unlocked, activeTab, diagnosticsSection, canManageInternalBackup]);
+  }, [unlocked, activeTab, databaseSection, diagnosticsSection, showInternalBackupStatus]);
+
+  async function showActiveDatabaseFile() {
+    const title = tr("تعذر إظهار ملف قاعدة البيانات", "Could not show the database file");
+    try {
+      const result = await window.electronAPI?.showActiveDatabaseFile?.();
+      if (!result?.ok) throw new Error(result?.error || title);
+    } catch (error) {
+      toast({ title, description: String(error), variant: "destructive" });
+    }
+  }
+
+  async function openInternalBackupFolder() {
+    try {
+      const result = await window.electronAPI?.openInternalBackupFolder?.();
+      if (!result?.ok) throw new Error(result?.error || tr("تعذر فتح مجلد النسخة الداخلية", "Could not open the internal backup folder"));
+    } catch (error) {
+      toast({ title: tr("تعذر فتح مجلد النسخة الداخلية", "Could not open the internal backup folder"), description: String(error), variant: "destructive" });
+    }
+  }
 
   async function changeInternalBackupPause(paused: boolean) {
     setIsChangingInternalBackupAutomatic(true);
@@ -2598,11 +2624,21 @@ export default function DeveloperSettingsPage() {
               <InfoRow isAR={isAR} label={tr("مسار SQLite", "SQLite path")} value={settings.sqlitePath} />
               <InfoRow isAR={isAR} label={tr("حالة قاعدة البيانات", "Database status")} value={settings.databaseStatus} />
               <InfoRow isAR={isAR} label={tr("حجم قاعدة البيانات", "Database size")} value={formatBytes(settings.databaseSize, isAR)} />
-              <InfoRow isAR={isAR} label={tr("آخر نسخة احتياطية", "Last backup")} value={settings.lastBackupAt} />
+              {showInternalBackupStatus ? (
+                <InfoRow isAR={isAR} label={tr("آخر نسخة داخلية", "Last internal backup")}
+                  value={internalBackupDate ?? (internalBackup ? tr("لم تُنشأ بعد", "Not created yet") : undefined)} />
+              ) : (
+                <InfoRow isAR={isAR} label={tr("آخر نسخة احتياطية", "Last backup")} value={settings.lastBackupAt} />
+              )}
               <InfoRow isAR={isAR} label={tr("حالة API المحلي", "Local API status")} value={readinessStatus.apiStatus === "connected" ? tr("يستجيب", "Responding") : tr("لا يستجيب", "Not responding")} />
             </div>
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" onClick={() => { void checkDatabase(); void loadReadinessStatus(); }} disabled={isReadinessLoading} className="gap-2"><RefreshCw className={cn("h-4 w-4", isReadinessLoading && "animate-spin")} />{tr("فحص الاتصال", "Check connection")}</Button>
+              {window.electronAPI?.showActiveDatabaseFile && (
+                <Button type="button" variant="outline" onClick={() => void showActiveDatabaseFile()}>
+                  {tr("إظهار ملف قاعدة البيانات", "Show Database File")}
+                </Button>
+              )}
               <Button type="button" variant="outline" onClick={copyDatabasePath} className="gap-2"><Copy className="h-4 w-4" />{tr("نسخ مسار قاعدة البيانات", "Copy database path")}</Button>
             </div>
 
@@ -3523,12 +3559,18 @@ export default function DeveloperSettingsPage() {
                   <p className="text-sm font-semibold">{tr("النسخة الداخلية لقاعدة العمل", "Internal work database backup")}</p>
                   {internalBackup && (
                     <>
-                      <p dir="ltr" className="break-all text-xs">{internalBackup.path}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p dir="ltr" className="min-w-0 break-all text-xs">{internalBackup.path}</p>
+                        {window.electronAPI?.openInternalBackupFolder && (
+                          <Button type="button" size="sm" variant="outline" disabled={!internalBackup.lastSuccessfulAt}
+                            onClick={() => void openInternalBackupFolder()}>
+                            {tr("فتح مجلد النسخة الداخلية", "Open Internal Backup Folder")}
+                          </Button>
+                        )}
+                      </div>
                       <p className="text-xs text-muted-foreground">
                         {tr("آخر نسخة سليمة", "Last verified backup")}{" "}
-                        {internalBackup.lastSuccessfulAt
-                          ? new Date(internalBackup.lastSuccessfulAt).toLocaleString(lang)
-                          : tr("لم تُنشأ بعد", "Not created yet")}
+                        {internalBackupDate ?? tr("لم تُنشأ بعد", "Not created yet")}
                       </p>
                     </>
                   )}

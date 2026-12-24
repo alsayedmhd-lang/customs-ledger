@@ -118,6 +118,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   openInternalBackupRestoreTest: (password) => ipcRenderer.invoke("backup:open-restore-test", password),
   verifyInternalBackup: () => ipcRenderer.invoke("backup:verify-internal"),
   setInternalBackupPaused: (paused, token) => ipcRenderer.invoke("backup:set-internal-paused", paused, token),
+  showActiveDatabaseFile: () => ipcRenderer.invoke("storage:show-active-database"),
+  openInternalBackupFolder: () => ipcRenderer.invoke("backup:open-internal-folder"),
   getInternalBackupStatus: () => ipcRenderer.invoke("backup:internal-status"),
   createInternalBackup: (password) => ipcRenderer.invoke("backup:create-internal", password),
   createBackupDirectory: () => ipcRenderer.invoke("backup:create-directory"),

@@ -50,6 +50,8 @@ declare global {
       verifyInternalBackup?: () => Promise<LedgerInternalBackupResult>;
       developerLock?: () => Promise<void>;
       setInternalBackupPaused?: (paused: boolean, token: string) => Promise<LedgerInternalBackupResult>;
+      showActiveDatabaseFile?: () => Promise<{ ok: boolean; error?: string }>;
+      openInternalBackupFolder?: () => Promise<{ ok: boolean; error?: string }>;
       getInternalBackupStatus?: () => Promise<LedgerInternalBackupResult>;
       createInternalBackup?: (password: string) => Promise<LedgerInternalBackupResult>;
       getLicenseDeviceId?: () => Promise<string>;

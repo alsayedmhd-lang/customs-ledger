@@ -2577,6 +2577,31 @@ ipcMain.handle("backup:internal-status", event => {
   }
 });
 
+ipcMain.handle("storage:show-active-database", event => {
+  if (!canAccessInternalBackup(event)) return { ok: false };
+  try {
+    if (!activeDesktopDatabasePath || !fs.statSync(activeDesktopDatabasePath).isFile()) {
+      return { ok: false, error: "Active database file was not found" };
+    }
+    shell.showItemInFolder(activeDesktopDatabasePath);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
+ipcMain.handle("backup:open-internal-folder", async event => {
+  if (!canAccessInternalBackup(event)) return { ok: false };
+  try {
+    const backup = getInternalBackupInfo();
+    if (!backup.lastSuccessfulAt) return { ok: false, error: "Internal backup file was not found" };
+    const error = await shell.openPath(path.dirname(backup.path));
+    return error ? { ok: false, error } : { ok: true };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+});
+
 ipcMain.handle("backup:verify-internal", event => {
   if (!canAccessInternalBackup(event)) return { ok: false };
   if (internalBackupInProgress) return { ok: false, error: "Internal backup is already running" };
