@@ -69,3 +69,15 @@ build/*
 electron-stdout.log
 electron-stderr.log
 /update-backups/
+
+# Ledger local key and backup copies
+/lib/security/jwt-secret.key
+/backups/
+/release-backup-*/
+*.bak
+*.bak.*
+*.before-*.bak
+*.tsx.*-backup-*
+*.ts.*-backup-*
+*.tsx.backup-*
+*.ts.backup-*
