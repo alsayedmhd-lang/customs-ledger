@@ -1,6 +1,14 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
 
+export function defaultDueAfterWeek(day: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return "";
+  const d = new Date(day + "T00:00:00Z");
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0,10) !== day) return "";
+  d.setUTCDate(d.getUTCDate() + 7);
+  return d.getUTCFullYear() > 9999 ? "" : d.toISOString().slice(0,10);
+}
+
 export type DisplayLanguage = "ar" | "en";
 
 const DISPLAY_LOCALES: Record<DisplayLanguage, string> = {

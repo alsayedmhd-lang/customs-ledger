@@ -1,13 +1,15 @@
+import { readInvoiceStatus } from "./InvoiceStatusFilter";
+import { toggleFilter } from "@/lib/multi-filter";
 import { useContext } from "react";
 import { DocumentPreviewCommand } from "@/components/document-preview";
 import { useEffect, useState, type ReactNode } from "react";
 import { FileDown, Printer, ZoomIn, ZoomOut } from "lucide-react";
 import {
   Menubar, MenubarCheckboxItem, MenubarContent, MenubarItem, MenubarMenu,
-  MenubarSeparator, MenubarShortcut, MenubarTrigger, MenubarRadioGroup, MenubarRadioItem,
+  MenubarSeparator, MenubarShortcut, MenubarTrigger,
 } from "@/components/ui/menubar";
 
-type PrintOptionId = "logo" | "watermark" | "stamp" | "stampPosition" | "receiverSignature" | "accountantSignature" | "advanceAndRemaining";
+type PrintOptionId = "invoiceDueDate" | "chequeStatus" | "chequeClause" | "logo" | "watermark" | "stamp" | "stampPosition" | "receiverSignature" | "accountantSignature" | "advanceAndRemaining";
 
 type PrintOption = {
   id: PrintOptionId;
@@ -43,20 +45,23 @@ export function PrintInvoiceStatusMenu({ isAR, value, onChange }: {
   value: string;
   onChange: (value: string) => void;
 }) {
+  const selected = value === "all" || !value ? "issued,paid" : value;
   const statuses = [
-    ["all", "كل حالات الفاتورة", "All Invoice Statuses"],
-    ["draft", "مسودة", "Draft"],
+    ["all", "الكل (صادرة ومدفوعة)", "All (issued and paid)"],
     ["issued", "صادرة", "Issued"],
     ["paid", "مدفوعة", "Paid"],
-    ["cancelled", "ملغاة", "Cancelled"],
   ];
   return (
     <MenubarMenu>
       <MenubarTrigger>{isAR ? "حالات الفاتورة" : "Invoice Statuses"}</MenubarTrigger>
       <MenubarContent className="print:hidden z-[100] bg-white text-slate-900 opacity-100 animate-none">
-        <MenubarRadioGroup value={value || "all"} onValueChange={(next) => onChange(next === "all" ? "" : next)}>
-          {statuses.map(([id, ar, en]) => <MenubarRadioItem key={id} value={id}>{isAR ? ar : en}</MenubarRadioItem>)}
-        </MenubarRadioGroup>
+        {statuses.map(([id, ar, en]) => (
+          <MenubarCheckboxItem key={id} checked={id === "all" ? value === "all" : selected.split(",").includes(id)}
+            onSelect={event => event.preventDefault()}
+            onCheckedChange={() => onChange(id === "all" ? "all" : readInvoiceStatus(toggleFilter(selected, id, ",", "all")))}>
+            {isAR ? ar : en}
+          </MenubarCheckboxItem>
+        ))}
       </MenubarContent>
     </MenubarMenu>
   );

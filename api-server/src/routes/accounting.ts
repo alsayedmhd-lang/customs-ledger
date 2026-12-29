@@ -152,25 +152,15 @@ import { getLocalDb } from "../utils/local-db";
       }
 
       const invoiceStatus = getInvoiceStatusFilter(req.query.invoiceStatus);
-      const allInvoiceStatuses = req.query.invoiceStatus === "all";
-      const hasStatusFilter = Boolean(invoiceStatus || allInvoiceStatuses);
-      const invoiceRows = clientScope && !hasStatusFilter
-        ? await getLocalDb()
-            .select()
-            .from(invoicesTable)
-            .where(eq(invoicesTable.clientId, clientId))
-        : await getLocalDb()
-            .select()
-            .from(invoicesTable)
-            .where(
-              and(
-                clientId > 0 ? eq(invoicesTable.clientId, clientId) : undefined,
-                isNull(invoicesTable.deletedAt),
-                invoiceStatus
-                  ? eq(invoicesTable.status, invoiceStatus)
-                  : allInvoiceStatuses ? undefined : inArray(invoicesTable.status, ["issued", "paid"]),
-              )
-            );
+      // Restrict the source rows before calculating both opening and current balances.
+      const invoiceRows = await getLocalDb()
+        .select()
+        .from(invoicesTable)
+        .where(and(
+          clientId > 0 ? eq(invoicesTable.clientId, clientId) : undefined,
+          isNull(invoicesTable.deletedAt),
+          inArray(invoicesTable.status, invoiceStatus ?? ["issued", "paid"]),
+        ));
 
       const receiptRows = await getLocalDb()
         .select()
@@ -232,7 +222,7 @@ import { getLocalDb } from "../utils/local-db";
 
       const invoiceIds = new Set(invoiceRows.map((invoice) => invoice.id));
       for (const rec of receiptRows) {
-        if (hasStatusFilter && rec.invoiceId != null && !invoiceIds.has(rec.invoiceId)) continue;
+        if (rec.invoiceId != null && !invoiceIds.has(rec.invoiceId)) continue;
         const allocations = sqlite && rec.invoiceId == null ? readReceiptAllocations(sqlite, rec.id) : [];
         const amount = invoiceStatus && rec.invoiceId == null
           ? allocations.reduce((sum, allocation) => invoiceIds.has(allocation.invoiceId) ? sum + allocation.amount : sum, 0)
@@ -360,6 +350,10 @@ import { getLocalDb } from "../utils/local-db";
         return res.status(404).json({ error: "Invoice not found" });
       }
 
+      if (invoice.status === "cancelled") {
+        return res.status(409).json({ error: "Cancelled invoices are read-only" });
+      }
+
       const toNum = (v: unknown) =>
         v !== undefined && v !== null && v !== "" ? parseFloat(String(v)) : 0;
 
@@ -422,6 +416,13 @@ import { getLocalDb } from "../utils/local-db";
       const isAdmin = req.user!.role === "admin" || req.user!.role === "supervisor";
       const userId = req.user!.userId;
       const filters = [isNull(invoicesTable.deletedAt)];
+      if (req.query.invoiceId !== undefined) {
+        const invoiceId = Number(req.query.invoiceId);
+        if (!Number.isSafeInteger(invoiceId) || invoiceId <= 0) {
+          return res.status(400).json({ error: "Invalid invoice id" });
+        }
+        filters.push(eq(invoicesTable.id, invoiceId));
+      }
 
       if (!isAdmin) {
         filters.push(eq(invoicesTable.createdBy, userId));

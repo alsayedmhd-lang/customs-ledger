@@ -1,7 +1,7 @@
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
+import { InvoiceStatusFilter, matchesStatementStatus } from "@/components/InvoiceStatusFilter";
 import { getClientInvoiceReference, getInvoiceReferenceValue, invoiceReferenceLabels, readInvoiceReference, saveClientInvoiceReference } from "@/lib/client-invoice-reference";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
@@ -94,7 +94,7 @@ export default function ClientDetail() {
         String(inv.shipmentRef || "").toLowerCase().includes(q) ||
         String(inv.billOfLading || "").toLowerCase().includes(q);
 
-      return matchesDate && matchesSearch && (!invoiceStatus || inv.status === invoiceStatus);
+      return matchesDate && matchesSearch && matchesStatementStatus(invoiceStatus, inv.status);
     });
   }, [invoices, search, fromDate, toDate, invoiceStatus]);
 
@@ -178,7 +178,7 @@ export default function ClientDetail() {
               const params = new URLSearchParams({ invoiceReference });
               params.set("from", fromDate);
               params.set("to", toDate);
-              if (invoiceStatus) params.set("invoiceStatus", invoiceStatus);
+              params.set("invoiceStatus", invoiceStatus || "all");
               if (search.trim()) params.set("search", search.trim());
 
               void openPrintPreview(`#/clients/${client.id}/statement?${params.toString()}`);

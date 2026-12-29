@@ -337,7 +337,6 @@ return (
               onChange={(value) => {
                 setInvoiceStatus(value);
               }}
-              includeDefault
               className="w-full h-[38px] border border-border rounded-xl px-3 text-sm bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
             />
           </div>

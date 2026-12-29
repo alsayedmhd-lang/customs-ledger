@@ -19,6 +19,8 @@
   --color-input: hsl(var(--input));
   --color-ring: hsl(var(--ring));
 
+  --color-popover: hsl(var(--card));
+  --color-popover-foreground: hsl(var(--card-foreground));
   --color-card: hsl(var(--card));
   --color-card-foreground: hsl(var(--card-foreground));
 
@@ -553,6 +555,20 @@ input[type="date"][dir="ltr"]::-webkit-datetime-edit-day-field {
 }
 
 @media screen {
+  /* Keep dropdowns opaque even while opening above table rows. */
+  [data-radix-popper-content-wrapper] :is(.bg-popover, [role="menu"], [role="listbox"]),
+  .bg-popover {
+    background-color: hsl(var(--card, 0 0% 100%)) !important;
+    color: hsl(var(--card-foreground, 222 47% 11%)) !important;
+    opacity: 1 !important;
+    animation: none !important;
+    backdrop-filter: none !important;
+  }
+
+  button[aria-haspopup="dialog"][aria-expanded][title].text-start {
+    background-color: hsl(var(--card));
+  }
+
   .dark select,
   .dark select option,
   .dark select optgroup {

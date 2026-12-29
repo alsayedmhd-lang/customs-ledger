@@ -94,6 +94,23 @@ function invoiceReceiptBalanceConflict(
   };
 }
 
+function draftIssueDates(
+  previous: {status?:string|null;issueDate?:string|null;dueDate?:string|null}|undefined,
+  next: {status?:string|null;issueDate?:string|null;dueDate?:string|null},
+  now = new Date()
+) {
+  if (next.status === "draft") return {dueDate:null};
+  if (next.status !== "issued" && next.status !== "paid") return {};
+  if (previous && previous.status !== "draft") return {};
+  const today = now.toLocaleDateString("sv-SE-u-ca-iso8601-nu-latn", {timeZone:"Asia/Qatar"});
+  const issueDate = previous ? today : next.issueDate?.slice(0,10) || today;
+  const date = new Date(issueDate + "T00:00:00Z");
+  if (!Number.isFinite(date.getTime())) throw new Error("Invalid invoice issue date");
+  date.setUTCDate(date.getUTCDate()+7);
+  const dueDate = !previous && next.dueDate ? next.dueDate : date.toISOString().slice(0,10);
+  return {issueDate, dueDate};
+}
+
 function resolveInvoiceStatus(
   requestedStatus: string | undefined,
   paidAmount: number,
@@ -141,6 +158,7 @@ async function generateInvoiceNumber(): Promise<string> {
 }
 
 type ClosingPayment = {
+  updateReceiptDate?: boolean;
   paymentMethod: "cash" | "transfer" | "check";
   notes: string;
   remainingCents: number;
@@ -228,12 +246,18 @@ function createDirectClosingReceipt(input: {
   }
   let receipt: typeof receiptsTable.$inferSelect;
   if (selected) {
+    if (sqlite && selected.paymentMethod === "check" &&
+        sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheques'").get() &&
+        sqlite.prepare("SELECT id FROM ledger_cheques WHERE receiptId = ? LIMIT 1").get(selected.id)) {
+      throw new ClosingPaymentError(409, "سجّل حركة الشيك من سند الشيك أو اختر سندًا آخر.", "Use the cheque register or a different receipt.");
+    }
     const amount = selected.status === "issued"
       ? (Math.round(selected.amount * 100) + Math.round(input.amount * 100)) / 100
       : input.amount;
     receipt = getLocalDb().update(receiptsTable)
       .set(payment ? {
         status: "issued", amount, paymentMethod: payment.paymentMethod,
+        receiptDate: payment.updateReceiptDate === true && payment.paymentMethod !== "check" ? input.receiptDate : selected.receiptDate,
         notes: payment.notes.trim() || null,
       } : { status: "issued" })
       .where(eq(receiptsTable.id, selected.id)).returning().get()!;
@@ -564,6 +588,19 @@ router.get("/invoices", requireAuth, async (req, res) => {
             SELECT SUM(a.amount_cents) FROM advance_receipt_allocations a WHERE a.receipt_id = r.id
           ), 0)
       `).all() as { id: number }[]).map(({ id }) => id)) : null;
+      const includeDrafts=paymentSummaries && req.query.receiptDrafts==="1" && !clientScope;
+      const withCheques=includeDrafts && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheques'").get();
+      const draftMap=new Map<number,{id:number;number:string;cents:number}[]>();
+      if(includeDrafts){
+        const skip=withCheques?"AND NOT EXISTS (SELECT 1 FROM ledger_cheques h WHERE h.receiptId=r.id)":"";
+        const drafts=db.prepare(`SELECT r.invoice_id AS invoiceId,r.id,r.receipt_number AS number,ROUND(r.amount*100) AS cents
+          FROM receipts r WHERE r.invoice_id IS NOT NULL AND r.status='draft' AND r.deleted_at IS NULL
+          ${skip} ORDER BY r.id DESC`).all() as {invoiceId:number;id:number;number:string;cents:number}[];
+        for(const {invoiceId,...draft} of drafts){
+          const list=draftMap.get(invoiceId)??[];
+          list.push(draft);draftMap.set(invoiceId,list);
+        }
+      }
       const summaries = rows.map(({ invoices: invoice }) => {
         const payment = payments.get({
           id: invoice.id, clientId: invoice.clientId, advance: Number(invoice.advancePayment ?? 0),
@@ -576,6 +613,7 @@ router.get("/invoices", requireAuth, async (req, res) => {
         return {
           invoice, id: invoice.id, lastPaymentDate: payment.lastPaymentDate,
           paidCents, remaining: remainingCents / 100,
+          ...(includeDrafts?{receiptDrafts:draftMap.get(invoice.id)??[]}:{}),
           outstanding: issued && remainingCents > 0,
           overdue: issued && remainingCents > 0 && /^\d{4}-\d{2}-\d{2}$/.test(dueDate) && dueDate < today,
           partiallyPaid: issued && paidCents > 0 && remainingCents > 0,
@@ -678,7 +716,7 @@ async function processExcessAdvance(
     });
   }
 
-  const date = new Date().toISOString().slice(0, 10);
+  const date = new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Qatar"});
   const request = {
     requestId: selection.requestId, invoiceId, clientId, amountCents: Math.round(amounts.advance * 100),
     priority: selection.priority, receiptDate: date, paymentMethod: selection.paymentMethod, userId: user.userId, importerExporterName,
@@ -695,6 +733,7 @@ async function processExcessAdvance(
     auditBefore = previous;
     const values = {
       clientId, issueDate: body.issueDate, dueDate: body.dueDate || null,
+      ...draftIssueDates(previous, {status:"issued",issueDate:body.issueDate,dueDate:body.dueDate}),
       status: "issued" as const, subtotal: Number(amounts.subtotal.toFixed(2)),
       taxRate: Number(amounts.taxRate.toFixed(2)), taxAmount: Number(amounts.taxAmount.toFixed(2)),
       advancePayment: 0, total: amounts.total, notes: body.notes ?? null, shipmentRef,
@@ -731,7 +770,7 @@ async function processExcessAdvance(
         .where(eq(customerLedgerTableSqlite.id, prior[0].id)).run();
     } else {
       db.insert(customerLedgerTableSqlite).values({
-        clientId, invoiceId: invoice.id, receiptId: null, entryDate: body.issueDate, entryType: "invoice",
+        clientId, invoiceId: invoice.id, receiptId: null, entryDate: invoice.issueDate, entryType: "invoice",
         descriptionAr: invoiceDescriptionAr(invoice.invoiceNumber), descriptionEn: `Invoice ${invoice.invoiceNumber}`,
         referenceType: "invoice", referenceNumber: invoice.invoiceNumber,
         debit: amounts.total, credit: 0, balanceImpact: amounts.total, createdBy: user.userId,
@@ -867,7 +906,8 @@ router.post("/invoices", requireAuth, async (req, res) => {
               invoiceNumber,
               clientId,
               issueDate,
-              dueDate: dueDate ?? null,
+              dueDate: dueDate || null,
+              ...draftIssueDates(undefined,{status:resolvedStatus,issueDate,dueDate}),
               status: resolvedStatus,
               subtotal: Number(subtotal.toFixed(2)),
               taxRate: Number(parsedTaxRate.toFixed(2)),
@@ -981,7 +1021,7 @@ router.post("/invoices", requireAuth, async (req, res) => {
           if (initialClosingCents > 0) {
             createDirectClosingReceipt({
               clientId, invoiceId: inserted.id, amount: initialClosingCents / 100,
-              receiptDate: new Date().toISOString().split("T")[0],
+              receiptDate: new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Qatar"}),
               createdBy: (closingPayment ? req.user?.userId : inserted.createdBy) ?? null,
               closingPayment,
             });
@@ -1174,7 +1214,7 @@ router.get("/invoices/:id/closing-payment", requireAuth, (req, res) => {
     ? closingReceiptCandidates(id, invoice.clientId) : [];
   const receipts = candidates.map(receipt => ({
     id: receipt.id, number: receipt.receiptNumber, cents: Math.round(receipt.amount * 100),
-    status: receipt.status, method: receipt.paymentMethod, notes: receipt.notes,
+    status: receipt.status, method: receipt.paymentMethod, notes: receipt.notes, date: receipt.receiptDate,
   }));
   return res.json({ receiptCents, receipts });
 });
@@ -1441,6 +1481,49 @@ router.get("/invoices/:id/payment-history", requireAuth, (req, res) => {
     const linkedHistory = activePaymentRows.filter((row) =>
       row.cents > 0 && !recordedReceiptIds.has(row.receiptId)
     );
+    if(req.query.receiptEvents==="1"){
+      const db=sqlite;
+      const events:{kind:string;date:string|number|Date;receiptNumber:string;cents:number;beforeCents?:number;receiptId:number}[]=[];
+      const direct=db.prepare("SELECT id,receipt_number AS number,status,amount,created_at AS created,receipt_date AS day,deleted_at AS removed FROM receipts WHERE invoice_id=? AND client_id=?")
+        .all(invoiceId,invoice.clientId) as {id:number;number:string;status:string;amount:number;created:number;day:string;removed:number|null}[];
+      const tracked=new Set<number>();
+      for(const log of logs){
+        let detail;
+        try{detail=JSON.parse(log.changesJson||"{}").receiptEvent}catch{continue}
+        if(detail&&log.createdAt && direct.some(r=>r.id===detail.receiptId)){
+          events.push({...detail,date:log.createdAt});
+          if(detail.kind==="draft"||detail.kind==="cancel")tracked.add(detail.receiptId);
+        }
+      }
+      const cheques=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheques'").get()
+        ? db.prepare("SELECT h.receiptId AS id,r.receipt_number AS number,h.received,h.deposited,h.cleared,h.returned,h.cents,h.plan,r.invoice_id AS linked FROM ledger_cheques h JOIN receipts r ON r.id=h.receiptId WHERE h.clientId=? AND r.client_id=?").all(invoice.clientId,invoice.clientId) as any[]:[];
+      const chequeIds=new Set<number>();
+      for(const h of cheques){
+        const planned=JSON.parse(h.plan||"[]").find((l:any)=>l.invoiceId===invoiceId);
+        if(h.linked!==invoiceId&&!planned)continue;
+        if(h.cleared&&!activePaymentRows.some(x=>x.receiptId===h.id))continue;
+        chequeIds.add(h.id);
+        for(const kind of ["received","deposited","cleared","returned"]){
+          if(h[kind])events.push({kind,date:h[kind],receiptNumber:h.number,cents:planned?.cents??h.cents,receiptId:h.id});
+        }
+      }
+      for(const row of direct){
+        const base={receiptId:row.id,receiptNumber:row.number,cents:Math.round(row.amount*100)};
+        if(row.removed)events.push({...base,date:row.removed,kind:"trash"});
+        else if(!chequeIds.has(row.id)){
+          if(row.status==="draft"&&!tracked.has(row.id))events.push({...base,date:row.created||row.day,kind:"draft"});
+          if(row.status==="cancelled"&&!tracked.has(row.id))events.push({...base,date:row.day,kind:"cancelledRecord"});
+          if(row.status==="issued"&&!events.some(e=>e.kind==="paid"&&e.receiptId===row.id))
+            events.push({...base,date:row.day,kind:"paid"});
+        }
+      }
+      for(const item of [...movements,...[...historical,...linkedHistory].map(x=>({...x,kind:"apply"}))]){
+        if(item.date&&!chequeIds.has(item.receiptId)&&!direct.some(r=>r.id===item.receiptId))events.push(item);
+      }
+      const stamp=(date:string|number|Date)=>typeof date==="string"&&date.length===10?
+        Date.parse(date+"T23:59:59+03:00"):new Date(date).getTime();
+      return res.json(events.reverse().sort((a,b)=>stamp(b.date)-stamp(a.date)));
+    }
     return res.json([
       ...movements,
       ...[...historical, ...linkedHistory].map((row) => ({ ...row, kind: "apply", historical: true })),
@@ -1888,13 +1971,16 @@ router.put("/invoices/:id", async (req, res) => {
           clientId,
           invoiceId: id,
           amount: closingBalanceCents / 100,
-          receiptDate: new Date().toISOString().split("T")[0],
+          receiptDate: new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Qatar"}),
           createdBy: (closingPayment ? req.user?.userId : updateData.createdBy ?? req.user?.userId) ?? null,
           closingPayment,
         });
         paidCents += closingBalanceCents;
       }
       updateData.status = reopeningPaidInvoice ? "issued" : resolveInvoiceStatus(status, paidCents, invoiceTotalCents);
+      Object.assign(updateData, draftIssueDates(currentInvoice, {
+        status:updateData.status, issueDate, dueDate
+      }));
       const invoice = getLocalDb().update(invoicesTable).set(updateData)
         .where(eq(invoicesTable.id, id)).returning().get();
       if (!invoice) throw new Error("Invoice changed during update");
@@ -2038,7 +2124,7 @@ export function formatInvoice(inv: typeof invoicesTable.$inferSelect & { created
     clientId: inv.clientId,
     clientName,
     issueDate: inv.issueDate,
-    dueDate: inv.dueDate ?? null,
+    dueDate: inv.status === "draft" ? null : inv.dueDate ?? null,
     status: inv.status,
     subtotal: Number(inv.subtotal ?? 0),
     taxRate: Number(inv.taxRate ?? 0),
@@ -2232,7 +2318,7 @@ router.post("/invoices/import", requireAuth, async (req, res) => {
         invoiceNumber: finalInvoiceNumber,
         clientId: safeClientId,
         issueDate: row.issueDate ? String(row.issueDate) : new Date().toISOString().slice(0, 10),
-        dueDate: row.dueDate ? String(row.dueDate) : null,
+        dueDate: existing && shipmentRef && existing.status !== "draft" && row.dueDate ? String(row.dueDate) : null,
         subtotal: Number(row.subtotal ?? 0),
         taxRate: Number(row.taxRate ?? 0),
         taxAmount: Number(row.taxAmount ?? 0),

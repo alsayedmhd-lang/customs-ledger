@@ -8,7 +8,7 @@ import { printFromPreview } from "@/lib/print-from-preview";
 import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { useQuery } from "@tanstack/react-query";
-import { toast } from "sonner";
+import { toast } from "@/hooks/use-toast";
 import { FileDown } from "lucide-react";
 import Barcode from "react-barcode";
 import { A4PrintShell } from "@/components/a4-print-shell";
@@ -296,7 +296,7 @@ export default function CustomerLedgerPrintPage() {
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
       console.error("Customer ledger Excel export failed:", error);
-      toast.error(isAR ? "تعذر تصدير ملخص الحساب إلى Excel." : "Could not export the customer ledger to Excel.");
+      toast({ variant: "destructive", title: isAR ? "تعذر تصدير ملخص الحساب إلى Excel." : "Could not export the customer ledger to Excel." });
     }
   };
 
@@ -652,24 +652,12 @@ export default function CustomerLedgerPrintPage() {
                 })
               )}
 
-              {rows.length < 8 &&
-                Array.from({ length: Math.max(0, 8 - rows.length) }).map((_, i) => (
-                  <tr key={`empty-${i}`} className="border-b border-dashed border-gray-200">
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-3" />
-                    <td className="py-3 px-3" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                  </tr>
-                ))}
             </tbody>
           </table>
         </div>
 
         {/* TOTALS */}
-        <div className="summary-totals relative px-6 pb-3 pt-4 z-10">
+        <div className="summary-totals relative px-6 pb-3 pt-1 z-10">
           <div className="border-t-2 border-gray-700 pt-2 space-y-1">
             <div className="flex justify-between items-center text-sm">
               <span className="text-gray-700">إجمالي المدين / Total Debit</span>

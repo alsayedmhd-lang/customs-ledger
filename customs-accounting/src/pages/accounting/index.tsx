@@ -1,3 +1,6 @@
+import { accountingAmounts, posted, activeStatus } from "@/lib/accounting-profit";
+import { MultiFilter } from "@/components/MultiFilter";
+import { matchesFilter, nameSeparator } from "@/lib/multi-filter";
 import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { TableExport, type ExportColumn } from "@/components/table-export";
 import FeePaymentsReview from "./FeePaymentsReview";
@@ -122,21 +125,22 @@ function calcIncome(row: AccountingRow, e: RowEdit) {
   return (
     row.subtotal -
     p(e.payments) -
-    // return row.total - p(e.payments)
-    (e.transportationPaid ? p(e.transportation) : 0) -
-    (e.laborPaid ? p(e.labor) : 0) -
-    (e.otherExpensesPaid ? p(e.otherExpenses) : 0)
+    p(e.transportation) -
+    p(e.labor) -
+    p(e.otherExpenses)
   );
 }
 
-function calcNetIncome(row: AccountingRow, edit: RowEdit) {
-  return calcIncome(row, edit)
-    - (edit.transportationPaid ? 0 : p(edit.transportation))
-    - (edit.laborPaid ? 0 : p(edit.labor))
-    - (edit.otherExpensesPaid ? 0 : p(edit.otherExpenses));
+function unpaidCosts(row: RowEdit | AccountingRow) {
+  const cents = (value: string | number, paid: boolean) =>
+    paid ? 0 : Math.round(p(String(value)) * 100);
+  const transportation = cents(row.transportation, row.transportationPaid);
+  const labor = cents(row.labor, row.laborPaid);
+  const other = cents(row.otherExpenses, row.otherExpensesPaid);
+  return { transportation, labor, other, total: transportation + labor + other };
 }
 
-type ExtraSummaryFilter = "unpaidInvoices" | "netIncome";
+type ExtraSummaryFilter = "unpaidInvoices" | "netIncome" | "expected" | "operatingExpenses";
 
 function isDirty(row: AccountingRow, e: RowEdit) {
   return (
@@ -463,11 +467,13 @@ export default function AccountingPage() {
   const queryClient = useQueryClient();
   const isClient = user?.role === "client";
 
-  const { data: rows = [], isLoading } = useQuery({
+  const { data: sourceRows, isLoading } = useQuery({
     queryKey: ["accounting"],
     queryFn: fetchAccounting,
     enabled: !isClient && (user?.role === "admin" || can("canViewAccounting")),
   });
+
+  const rows = useMemo(() => (sourceRows ?? []).filter(row => activeStatus(row.status)), [sourceRows]);
 
   const { data: searchInvoices = [] } = useListInvoices();
   const invoiceSearchFields = useMemo(() => new Map(
@@ -476,7 +482,14 @@ export default function AccountingPage() {
 
   const { filter } = useParams<{ filter?: string }>();
   const openedFromInvoice = useRef(Boolean(useParams<{ invoiceId?: string }>().invoiceId || readAccountingInvoiceLink()));
-  const filterScope = openedFromInvoice.current ? null : `accounting:${filter ?? "list"}`;
+  type CostTarget={kind:"invoice"|"client"|"driver"|"place";value:string;at:number};
+  const [costTarget,setCostTarget]=useState<CostTarget|undefined>(() => {
+    const pending=(window as Window & {ledgerCostTarget?:CostTarget}).ledgerCostTarget;
+    return pending && Date.now()-pending.at<15000 ? pending : undefined;
+  });
+  const costVisit=useRef(Boolean(costTarget));
+  useEffect(()=>{delete (window as Window & {ledgerCostTarget?:CostTarget}).ledgerCostTarget},[]);
+  const filterScope = costVisit.current || openedFromInvoice.current ? null : `accounting:${filter ?? "list"}`;
   const [balanceFilter, setBalanceFilter] = useSessionTableFilter(filterScope, "balanceFilter", () => accountingBalanceFields.find(field => field === filter));
   const paymentBalances = useQuery({
     ...invoiceBalancesQuery(user?.id),
@@ -501,9 +514,10 @@ export default function AccountingPage() {
   const [clientFilter, setClientFilter] = useSessionTableFilter(filterScope, "clientFilter", "");
   const [driverFilter, setDriverFilter] = useSessionTableFilter(filterScope, "driverFilter", "");
   const [locationFilter, setLocationFilter] = useSessionTableFilter(filterScope, "locationFilter", "");
-  const [statusFilter, setStatusFilter] = useSessionTableFilter(filterScope, "statusFilter", "");
+  const [statusFilter, setStatusFilter] = useSessionTableFilter(filterScope, "activeInvoiceStatuses", "");
   // نطاق التاريخ الافتراضي: من اول أشهر حتى اليوم
   const [dateFrom, setDateFrom] = useSessionTableFilter(filterScope, "dateFrom", () => {
+    if (costVisit.current) return "";
     if (balanceFilter || linkedInvoiceId) return "";
     const date = new Date();
     date.setDate(1);
@@ -518,6 +532,7 @@ export default function AccountingPage() {
   });
 
   const [dateTo, setDateTo] = useSessionTableFilter(filterScope, "dateTo", () => {
+    if (costVisit.current) return "";
     if (balanceFilter || linkedInvoiceId) return "";
     const date = new Date();
 
@@ -690,6 +705,14 @@ export default function AccountingPage() {
   const filtered = useMemo(
     () =>
       rows.filter((r) => {
+        if (costTarget) {
+          const data=r as unknown as Record<string,unknown>;
+          const actual=costTarget.kind==="invoice" ? data.invoiceNumber :
+            costTarget.kind==="client" ? data.clientName :
+            costTarget.kind==="driver" ? data.driverName :
+            String(data.Notes || data.unloadLocation || "").trim();
+          if(String(actual ?? "").trim()!==costTarget.value) return false;
+        }
         const e = edits[r.id] ?? rowToEdit(r);
 
         const invoiceNumber = normalizeFilterText(r.invoiceNumber);
@@ -715,11 +738,11 @@ export default function AccountingPage() {
           !(searchBase && declarationBase.startsWith(searchBase))
         )
           return false;
-        if (clientFilter && normalizeFilterText(r.clientName) !== normalizeFilterText(clientFilter))
+        if (!matchesFilter(clientFilter, r.clientName, nameSeparator, normalizeFilterText))
           return false;
-        if (driverFilter && driverName !== normalizeFilterText(driverFilter)) return false;
-        if (locationFilter && Notes !== normalizeFilterText(locationFilter)) return false;
-        if (statusFilter && r.status !== statusFilter) return false;
+        if (!matchesFilter(driverFilter, driverName, nameSeparator, normalizeFilterText)) return false;
+        if (!matchesFilter(locationFilter, Notes, nameSeparator, normalizeFilterText)) return false;
+        if (!matchesFilter(statusFilter, r.status)) return false;
         if (dateFrom && issueDate < dateFrom) return false;
         if (dateTo && issueDate > dateTo) return false;
 
@@ -727,20 +750,24 @@ export default function AccountingPage() {
           case "unpaidInvoices":
             return r.status === "issued";
           case "netIncome":
-            return Math.round(calcNetIncome(r, rowToEdit(r)) * 100) !== 0;
+            return accountingAmounts(r, e).realized !== 0;
+          case "operatingExpenses":
+            return unpaidCosts(e).total > 0;
+          case "expected":
+            return accountingAmounts(r, e).expected !== 0;
           case "payments":
             return accountingBalanceCents(r, summaryFilter, paidByInvoice.get(r.id)) > 0;
           case "transportation":
           case "labor":
           case "otherExpenses":
-            return accountingBalanceCents(r, summaryFilter) > 0;
+            return !e[(summaryFilter + "Paid") as "laborPaid" | "transportationPaid" | "otherExpensesPaid"] && p(e[summaryFilter]) > 0;
         }
 
         return true;
       }),
     [
       rows,
-      summaryFilter,
+      summaryFilter, costTarget,
       paidByInvoice,
       invoiceSearchFields,
       search,
@@ -804,7 +831,7 @@ export default function AccountingPage() {
   };
 
   const totalInvoices = useMemo(
-    () => filtered.reduce((s, r) => s + r.total, 0),
+    () => filtered.reduce((s, r) => s + (posted(r.status) ? r.total : 0), 0),
     [filtered],
   );
   const unpaidInvoicesTotal = useMemo(
@@ -815,40 +842,36 @@ export default function AccountingPage() {
     () => filtered.reduce((s, r) => s + p(getEdit(r).payments), 0),
     [filtered, getEdit],
   );
-  const totalTransportation = useMemo(
-    () =>
-      filtered.reduce((s, r) => {
-        const e = getEdit(r);
-        return s + (!e.transportationPaid ? p(e.transportation) : 0);
-      }, 0),
-    [filtered, getEdit],
-  );
-  const totalLabor = useMemo(
-    () =>
-      filtered.reduce((s, r) => {
-        const e = getEdit(r);
-        return s + (!e.laborPaid ? p(e.labor) : 0);
-      }, 0),
-    [filtered, getEdit],
-  );
-  const totalOther = useMemo(
-    () =>
-      filtered.reduce((s, r) => {
-        const e = getEdit(r);
-        return s + (!e.otherExpensesPaid ? p(e.otherExpenses) : 0);
-      }, 0),
-    [filtered, getEdit],
-  );
+  const outstanding = useMemo(() => filtered.reduce((sum, row) => {
+    const costs = unpaidCosts(getEdit(row));
+    sum.transportation += costs.transportation;
+    sum.labor += costs.labor;
+    sum.other += costs.other;
+    return sum;
+  }, { transportation: 0, labor: 0, other: 0 }), [filtered, getEdit]);
+  const totalTransportation = outstanding.transportation / 100;
+  const totalLabor = outstanding.labor / 100;
+  const totalOther = outstanding.other / 100;
+  const totalClaims = (outstanding.transportation + outstanding.labor + outstanding.other) / 100;
+  const profit = useMemo(() => filtered.reduce((sum, row) => {
+    const amounts = accountingAmounts(row, getEdit(row));
+    sum.realized += amounts.realized;
+    sum.expected += amounts.expected;
+    return sum;
+  }, { realized: 0, expected: 0 }), [filtered, getEdit]);
+  const realizedProfit = profit.realized / 100;
   const totalIncome = useMemo(
     () => filtered.reduce((s, r) => s + calcIncome(r, getEdit(r)), 0),
     [filtered, getEdit],
   );
 
+
+
   const anyDirty = useMemo(
     () => rows.some((r) => isDirty(r, edits[r.id] ?? rowToEdit(r))),
     [rows, edits],
   );
-  const hasFilters =
+  const hasFilters = Boolean(costTarget) ||
     summaryFilter ||
     search ||
     clientFilter ||
@@ -858,7 +881,7 @@ export default function AccountingPage() {
     dateFrom ||
     dateTo;
   const selectSummaryFilter = (filter?: typeof summaryFilter) => {
-    if (filter === "unpaidInvoices" || filter === "netIncome") {
+    if (filter === "unpaidInvoices" || filter === "netIncome" || filter === "expected" || filter === "operatingExpenses") {
       setExtraSummaryFilter(filter);
       setBalanceFilter(undefined);
     } else {
@@ -867,6 +890,7 @@ export default function AccountingPage() {
     }
   };
   const clearFilters = () => {
+    setCostTarget(undefined);
     selectSummaryFilter();
     setSearch("");
     setClientFilter("");
@@ -881,10 +905,14 @@ export default function AccountingPage() {
 
   const reportText = (ar: string, en: string) => lang === "ar" ? ar : en;
   const paidLabel = (paid: boolean) => paid ? t("paid") : reportText("غير مسدد", "Unpaid");
+  const realizedLabel = reportText("صافي الدخل المحقق", "Realized net income");
+  const expectedLabel = reportText("صافي الدخل المتوقع", "Expected net income");
+  const costsLabel = reportText("إجمالي المطالبات", "Total payable");
   const exportColumns: ExportColumn<AccountingRow>[] = [
     { id: "index", label: "#", kind: "count", width: 6, value: (_row, index) => index + 1 },
     { id: referenceColumn, label: referenceColumn === "invoiceNumber" ? t("invoiceNumber") : reportText("رقم البيان", "Declaration number"), width: 18, value: row => referenceColumn === "invoiceNumber" ? row.invoiceNumber : invoiceSearchFields.get(row.id)?.shipmentRef },
-    { id: "total", label: t("invoiceAmount"), kind: "amount", width: 14, value: row => row.total },
+    { id: "total", label: reportText("قيمة الصادرة والمدفوعة", "Issued and paid amount"), kind: "amount", width: 14, value: row => posted(row.status) ? row.total : null },
+    { id: "draftAmount", label: reportText("قيمة المسودات", "Draft amount"), kind: "amount", width: 15, value: row => row.status === "draft" ? row.total : null },
     { id: partyColumn, label: partyColumn === "client" ? t("client") : reportText("المستورد/المصدر", "Importer/Exporter"), width: 22, value: row => partyColumn === "client" ? row.clientName : (invoiceSearchFields.get(row.id) as { importerExporterName?: string | null } | undefined)?.importerExporterName },
     { id: "date", label: t("date"), kind: "date", width: 13, value: row => row.issueDate },
     { id: "status", label: t("status"), width: 12, value: row => {
@@ -901,23 +929,27 @@ export default function AccountingPage() {
     { id: "otherExpenses", label: t("otherExpenses"), kind: "amount", width: 14, value: row => row.otherExpenses },
     { id: "otherExpensesPaid", label: reportText("حالة سداد المصاريف", "Expense status"), width: 13, value: row => paidLabel(row.otherExpensesPaid) },
     { id: "income", label: t("income"), kind: "amount", width: 14, value: row => calcIncome(row, rowToEdit(row)) },
+    { id: "realized", label: realizedLabel, kind: "amount", width: 16, value: row => posted(row.status) ? accountingAmounts(row, row).realized / 100 : null },
+    { id: "expected", label: expectedLabel, kind: "amount", width: 16, value: row => row.status === "draft" ? accountingAmounts(row, row).expected / 100 : null },
+    { id: "operatingExpenses", label: costsLabel, kind: "amount", width: 20, value: row => unpaidCosts(row).total / 100 },
   ];
-  const exportStatus = invoiceStatuses.find(option => option.value === statusFilter);
+  const exportStatus = invoiceStatuses.filter(option => statusFilter.split(",").includes(option.value));
   const summaryLabels = {
     unpaidInvoices: lang === "ar" ? "إجمالي الفواتير غير المدفوعة" : "Unpaid invoices total",
     payments: t("payments"),
     transportation: t("unpaidTransportation"),
     labor: t("unpaidLabor"),
     otherExpenses: t("unpaidOtherExpenses"),
-    netIncome: t("netIncome"),
+    netIncome: realizedLabel, expected: expectedLabel, operatingExpenses: costsLabel,
   };
   const exportFilters = [
+    costTarget?.value || "",
     describeDatePeriod(dateFrom, dateTo, lang),
     search && `${reportText("بحث", "Search")}: ${search}`,
-    clientFilter && `${t("client")}: ${clientFilter}`,
-    driverFilter && `${t("driverName")}: ${driverFilter}`,
-    locationFilter && `${t("Notes")}: ${locationFilter}`,
-    exportStatus ? t(exportStatus.value) : "",
+    clientFilter && `${t("client")}: ${clientFilter.split(nameSeparator).join(lang === "ar" ? "، " : ", ")}`,
+    driverFilter && `${t("driverName")}: ${driverFilter.split(nameSeparator).join(lang === "ar" ? "، " : ", ")}`,
+    locationFilter && `${t("Notes")}: ${locationFilter.split(nameSeparator).join(lang === "ar" ? "، " : ", ")}`,
+    exportStatus.map(option => t(option.value)).join(lang === "ar" ? "، " : ", "),
     summaryFilter ? summaryLabels[summaryFilter] : "",
   ];
 
@@ -960,11 +992,20 @@ export default function AccountingPage() {
       icon: "📌",
     },
     {
+      filter: "operatingExpenses", value: totalClaims,
+      color: "text-sky-600", bg: "bg-sky-50/60 dark:bg-sky-900/15", icon: "🧾",
+    },
+    {
+      filter: "expected", value: profit.expected / 100,
+      color: profit.expected < 0 ? "text-red-500" : "text-amber-600",
+      bg: "bg-amber-50/60 dark:bg-amber-900/15", icon: "⏳",
+    },
+    {
       filter: "netIncome",
-      value: (totalIncome - totalTransportation - totalLabor - totalOther),
-      color: (totalIncome - totalTransportation - totalLabor - totalOther) >= 0 ? "text-green-600" : "text-red-500",
+      value: realizedProfit,
+      color: realizedProfit >= 0 ? "text-green-600" : "text-red-500",
       bg:
-        (totalIncome - totalTransportation - totalLabor - totalOther) >= 0
+        realizedProfit >= 0
           ? "bg-green-50/60 dark:bg-green-900/15"
           : "bg-red-50/60 dark:bg-red-900/15",
       icon: "💰",
@@ -1022,7 +1063,7 @@ export default function AccountingPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <TableExport storageKey="accounting" title={t("accounting")} filters={exportFilters}
+          <TableExport storageKey="accounting-profit-v2" title={t("accounting")} filters={exportFilters}
             rows={filtered} columns={exportColumns} lang={lang} fromDate={dateFrom} toDate={dateTo} showAmounts={showAmounts} hasUnsavedChanges={anyDirty} />
           <button
             onClick={() => {
@@ -1060,10 +1101,11 @@ export default function AccountingPage() {
       </div>
 
       {/* ── Summary Cards ── */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-8 gap-3">
         {summaryCards.map((card) => (
           <button
             key={card.filter}
+            title={card.filter === "operatingExpenses" ? reportText("غير المسدد من النقليات والعمالة والمصروفات الأخرى حسب تاريخ الفاتورة، دون المدفوعات", "Unpaid transport, labor and other expenses by invoice date, excluding payments") : undefined}
             type="button"
             aria-pressed={summaryFilter === card.filter}
             onClick={() => selectSummaryFilter(summaryFilter === card.filter ? undefined : card.filter)}
@@ -1103,8 +1145,11 @@ export default function AccountingPage() {
           >
             <Filter className="h-4 w-4 text-primary" />
             <span>{lang === "ar" ? "البحث" : "Search"}</span>
-            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo, summaryFilter].filter(Boolean).length}</span>}
+            {hasFilters && <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs text-primary">{[costTarget, search, clientFilter, driverFilter, locationFilter, statusFilter, dateFrom, dateTo, summaryFilter].filter(Boolean).length}</span>}
           </button>
+          {costTarget && <button type="button" className="inline-flex items-center gap-2 rounded-lg border border-primary/40 bg-primary/5 px-3 py-1 text-sm text-primary hover:bg-primary/10" onClick={()=>setCostTarget(undefined)}>
+            {costTarget.kind==="invoice" ? (lang==="ar"?"رقم الفاتورة":"Invoice no.") : costTarget.kind==="driver" ? (lang==="ar"?"السائق":"Driver") : costTarget.kind==="place" ? (lang==="ar"?"الموقع - المندوب":"Location / representative") : (lang==="ar"?"اسم العميل":"Client")} <bdi>{costTarget.value}</bdi> ×
+          </button>}
           {summaryFilter && (
             <button type="button" onClick={() => selectSummaryFilter()}
               className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
@@ -1138,7 +1183,7 @@ export default function AccountingPage() {
           <div className="flex items-center gap-2">
             <button type="button" onClick={clearFilters} className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10 transition-colors">
               <X className="h-3.5 w-3.5" />
-              {lang === "ar" ? "مسح الفلاتر" : "Clear filters"}
+              {lang === "ar" ? "إعادة الضبط" : "Reset"}
             </button>
             <button
               type="button"
@@ -1171,19 +1216,9 @@ export default function AccountingPage() {
                     <Users className="w-3 h-3" /> {t("client")}
                   </label>
                   <div className="relative">
-                    <select
-                      value={clientFilter}
-                      onChange={(e) => setClientFilter(e.target.value)}
-                      className={selCls}
-                    >
-                      <option value="">{t("allClients")}</option>
-                      {clients.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+                    <MultiFilter value={clientFilter} onChange={setClientFilter} separator={nameSeparator}
+              className={selCls} label={t("allClients")}
+              options={clients.map(item => ({ value: String(item), label: String(item) }))} />
                   </div>
                 </div>
 
@@ -1193,19 +1228,9 @@ export default function AccountingPage() {
                     <Truck className="w-3 h-3" /> {t("driver")}
                   </label>
                   <div className="relative">
-                    <select
-                      value={driverFilter}
-                      onChange={(e) => setDriverFilter(e.target.value)}
-                      className={selCls}
-                    >
-                      <option value="">{t("allDrivers")}</option>
-                      {drivers.map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+                    <MultiFilter value={driverFilter} onChange={setDriverFilter} separator={nameSeparator}
+              className={selCls} label={t("allDrivers")}
+              options={drivers.map(item => ({ value: String(item), label: String(item) }))} />
                   </div>
                 </div>
 
@@ -1215,19 +1240,9 @@ export default function AccountingPage() {
                     <MapPin className="w-3 h-3" /> {t("Notes")}
                   </label>
                   <div className="relative">
-                    <select
-                      value={locationFilter}
-                      onChange={(e) => setLocationFilter(e.target.value)}
-                      className={selCls}
-                    >
-                      <option value="">{t("allLocations")}</option>
-                      {locations.map((l) => (
-                        <option key={l} value={l}>
-                          {l}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+                    <MultiFilter value={locationFilter} onChange={setLocationFilter} separator={nameSeparator}
+              className={selCls} label={t("allLocations")}
+              options={locations.map(item => ({ value: String(item), label: String(item) }))} />
                   </div>
                 </div>
                 <div className="space-y-1.5">
@@ -1235,18 +1250,9 @@ export default function AccountingPage() {
                     {lang === "ar" ? "حالة الفاتورة" : "Invoice status"}
                   </label>
                   <div className="relative">
-                    <select
-                      id="accounting-invoice-status"
-                      value={statusFilter}
-                      onChange={(e) => setStatusFilter(e.target.value)}
-                      className={selCls.replace("rounded-xl", "rounded-full pe-8")}
-                    >
-                      <option value="">{lang === "ar" ? "جميع الحالات" : "All statuses"}</option>
-                      {invoiceStatuses.map(({ value }) => (
-                        <option key={value} value={value}>{t(value)}</option>
-                      ))}
-                    </select>
-                    <ChevronDown className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground" />
+                    <MultiFilter value={statusFilter} onChange={setStatusFilter} id="accounting-invoice-status"
+              className={selCls.replace("rounded-xl", "rounded-full pe-8")} label={lang === "ar" ? "جميع الحالات النشطة" : "All active statuses"}
+              options={invoiceStatuses.filter(item => activeStatus(item.value)).map(({ value }) => ({ value, label: t(value) }))} />
                   </div>
                 </div>
               </div>
@@ -1603,6 +1609,7 @@ export default function AccountingPage() {
                       <td
                         className={`px-3 py-1.5 whitespace-nowrap font-bold border-r border-border/40 ${income >= 0 ? "text-green-600" : "text-red-500"}`}
                       >
+                        {row.status === "draft" && <span className="block text-[10px] text-amber-600">{reportText("متوقع", "Expected")}</span>}
                         {rowAmountsVisible ? formatCurrency(income, currencySymbol, lang) : "••••••"}
                       </td>
 

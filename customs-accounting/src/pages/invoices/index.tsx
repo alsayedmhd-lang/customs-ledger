@@ -1,3 +1,7 @@
+import { useCheques } from "@/pages/receipts/cheques";
+import { InvoiceCostWarning } from "@/components/InvoiceCostWarning";
+import { MultiFilter } from "@/components/MultiFilter";
+import { matchesFilter, nameSeparator } from "@/lib/multi-filter";
 import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { TableExport, type ExportColumn } from "@/components/table-export";
@@ -45,8 +49,36 @@ function getDeclarationBaseNumber(value: string | null | undefined) {
     .slice(0, 14);
 }
 
+function invoiceCalendarDay(now = new Date()) {
+  return now.toLocaleDateString("sv-SE", { timeZone: "Asia/Qatar" });
+}
+
+function dueDateColor(due: string, day: string) {
+  return due.slice(0, 10) < day
+    ? "text-red-700 dark:text-red-400"
+    : "text-green-700 dark:text-green-400";
+}
+
 export default function InvoicesList() {
+  const [dueToday, setDueToday] = useState(() => invoiceCalendarDay());
+  useEffect(() => {
+    let timer: number;
+    function refreshDay() {
+      window.clearTimeout(timer);
+      const day = invoiceCalendarDay();
+      setDueToday(day);
+      const midnight = Date.parse(day + "T00:00:00+03:00") + 86400000;
+      timer = window.setTimeout(refreshDay, Math.max(1000, midnight - Date.now() + 100));
+    }
+    refreshDay();
+    window.addEventListener("focus", refreshDay);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refreshDay);
+    };
+  }, []);
   const { user, can } = useAuth();
+  const {data:cheques}=useCheques();
   const isClient = user?.role === "client";
   const { t, lang } = useLanguage();
   const [referenceColumn, setReferenceColumn] = useState<"shipmentRef" | "billOfLading">(() => {
@@ -194,22 +226,43 @@ export default function InvoicesList() {
 
   const filtersStorageKey = `ledger:invoice-filters:${user?.id ?? "guest"}`;
   const [search, setSearch] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "search", "");
-  const [fromDate, setFromDate] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "fromDate", fromDashboard ? "" : firstDayOfMonth);
-  const [toDate, setToDate] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "toDate", fromDashboard ? "" : today);
+  const [fromDate, setFromDate] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "fromDate", "");
+  const [toDate, setToDate] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "toDate", "");
   const [partiallyPaid, setPartiallyPaid] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "partiallyPaid", showPartial);
   const [outstanding, setOutstanding] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "outstanding", showOutstanding);
   const [hasCredit, setHasCredit] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "hasCredit", false);
   const [overdue, setOverdue] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "overdue", showOverdue);
-  const paymentFiltersActive = partiallyPaid || hasCredit || overdue || outstanding;
+  const [statusFilter, setStatusFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "statusFilter", showAll ? "" : fromDashboard ? "issued" : "due-and-drafts");
+  const dueAndDrafts = statusFilter === "due-and-drafts";
+  const paymentFiltersActive = partiallyPaid || hasCredit || overdue || outstanding || dueAndDrafts;
+  function choosePaymentFilter(checked: boolean, update: (value: boolean) => void) {
+    if (checked) {
+      setFromDate("");
+      setToDate("");
+      if (dueAndDrafts) setStatusFilter("");
+    }
+    update(checked);
+  }
+  function chooseDueAndDrafts(checked: boolean) {
+    if (checked) {
+      setFromDate("");
+      setToDate("");
+      setPartiallyPaid(false);
+      setHasCredit(false);
+      setOverdue(false);
+      setOutstanding(false);
+    }
+    setStatusFilter(checked ? "due-and-drafts" : "");
+  }
   const paymentFilter = useQuery({
-    queryKey: [...getListInvoicesQueryKey(), "payment-filter", partiallyPaid, hasCredit, overdue, outstanding, user?.id],
+    queryKey: [...getListInvoicesQueryKey(), "payment-filter", partiallyPaid, hasCredit, overdue, outstanding, dueAndDrafts, user?.id],
     enabled: paymentFiltersActive,
     refetchOnMount: "always",
     queryFn: async ({ signal }): Promise<number[]> => {
       const params = new URLSearchParams({ paymentFilterIds: "1" });
       if (partiallyPaid) params.set("partiallyPaid", "1");
       if (overdue) params.set("overdue", "1");
-      if (outstanding) params.set("outstanding", "1");
+      if (outstanding || dueAndDrafts) params.set("outstanding", "1");
       if (hasCredit) params.set("hasCredit", "1");
       const token = sessionStorage.getItem("auth_token");
       const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices?${params}`, {
@@ -220,7 +273,7 @@ export default function InvoicesList() {
     },
   });
   const paymentFilterIds = useMemo(() => new Set(paymentFilter.data ?? []), [paymentFilter.data]);
-  const [statusFilter, setStatusFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "statusFilter", showAll ? "" : "issued");
+
   const [salesmanFilter, setSalesmanFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "salesmanFilter", "");
   const [portFilter, setPortFilter] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "portFilter", "");
   const [filtersOpen, setFiltersOpen] = useSessionTableFilter(fromDashboard ? `invoices:${filter ?? "overdue"}` : "invoices:list", "filtersOpen", fromDashboard && !showAll);
@@ -236,14 +289,14 @@ export default function InvoicesList() {
     setSearch("");
     setFromDate(firstDayOfMonth);
     setToDate(today);
-    setStatusFilter("issued");
+    setStatusFilter("");
     setSalesmanFilter("");
     setPortFilter("");
   };
 
   const [showAmounts, setShowAmounts] = useState(false);
-  const { data: paymentSummaries } = useQuery({
-    queryKey: [...getListInvoicesQueryKey(), "payment-summaries"],
+  const { data: paymentSummaries, isError: balancesFailed, isFetching: refreshingBalances } = useQuery({
+    queryKey: [...getListInvoicesQueryKey(), "payment-summaries", user?.id],
     enabled: showAmounts,
     queryFn: async ({ signal }): Promise<Array<{ id: number; lastPaymentDate: string | null; remaining: number; partiallyPaid: boolean }>> => {
       const token = sessionStorage.getItem("auth_token");
@@ -265,7 +318,10 @@ export default function InvoicesList() {
     if (receiptLookupId !== null) return;
     setReceiptLookupId(invoiceId);
     try {
-      setLocation(await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL, sessionStorage.getItem("auth_token")));
+      const destination=await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL || "", sessionStorage.getItem("auth_token"), fetch, isAR, ()=>{
+        void queryClient.invalidateQueries();
+      });
+      if(destination)setLocation(destination);
     } catch {
       toast({ title: tr("تعذر فتح سند القبض", "Unable to open receipt"), variant: "destructive" });
     } finally {
@@ -352,18 +408,18 @@ export default function InvoicesList() {
 
       const matchesFrom = !fromDate || issueDate >= fromDate;
       const matchesTo = !toDate || issueDate <= toDate;
-      const matchesStatus = !statusFilter || i.status === statusFilter;
-      const matchesSalesman = !salesmanFilter || getInvoiceSalesman(i) === salesmanFilter;
-      const matchesPort = !portFilter || i.portOfEntry === portFilter;
+      const matchesStatus = dueAndDrafts ? (i.status === "draft" || i.status === "issued") : matchesFilter(statusFilter, i.status);
+      const matchesSalesman = matchesFilter(salesmanFilter, getInvoiceSalesman(i), nameSeparator);
+      const matchesPort = matchesFilter(portFilter, i.portOfEntry, nameSeparator);
 
-      return (!paymentFiltersActive || paymentFilterIds.has(i.id)) && matchesSearch && matchesFrom && matchesTo && matchesStatus && matchesSalesman && matchesPort;
+      return (!paymentFiltersActive || (dueAndDrafts && i.status === "draft") || paymentFilterIds.has(i.id)) && matchesSearch && matchesFrom && matchesTo && matchesStatus && matchesSalesman && matchesPort;
     });
 
     if (overdue) {
       matches.sort((a, b) => String(a.dueDate ?? "").localeCompare(String(b.dueDate ?? "")));
     }
     return matches;
-  }, [invoices, q, fromDate, toDate, statusFilter, salesmanFilter, portFilter, paymentFiltersActive, paymentFilterIds, overdue]);
+  }, [invoices, q, fromDate, toDate, statusFilter, salesmanFilter, portFilter, paymentFiltersActive, paymentFilterIds, overdue, dueAndDrafts]);
 
   const invoiceStatusStats = [
     {
@@ -392,11 +448,33 @@ export default function InvoicesList() {
     },
   ].map((item) => {
     const statusInvoices = filtered.filter((invoice: any) => invoice.status === item.status);
-    const total = statusInvoices.reduce((sum: number, invoice: any) => sum + (Number(invoice.total) || 0), 0);
+    // Match getOriginalInvoiceTotal in the invoices API, including legacy advances.
+    let netCents = 0;
+    const total = statusInvoices.reduce((sum: number, invoice: any) => {
+      const gross = Number(invoice.subtotal ?? 0) + Number(invoice.taxAmount ?? 0);
+      const original = gross > 0 ? gross : Number(invoice.total ?? 0) + Number(invoice.advancePayment ?? 0);
+      const cents = Math.round(original * 100);
+      netCents += Math.max(0, cents - Math.round(Number(invoice.advancePayment ?? 0) * 100));
+      return sum + cents;
+    }, 0) / 100;
+    let due: number | null = item.status === "draft" || item.status === "cancelled" ? netCents / 100 : null;
+    if (item.status === "issued" && showAmounts && !balancesFailed && !refreshingBalances) {
+      let cents = 0;
+      for (const invoice of statusInvoices) {
+        const value = paymentsByInvoice.get(invoice.id)?.remaining;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+          cents = -1;
+          break;
+        }
+        cents += Math.round(value * 100);
+      }
+      if (cents >= 0) due = cents / 100;
+    }
 
     return {
       ...item,
       count: statusInvoices.length,
+      due,
       total,
     };
   });
@@ -418,9 +496,9 @@ export default function InvoicesList() {
   const exportFilters = [
     describeDatePeriod(fromDate, toDate, lang),
     deferredSearch && `${tr("بحث", "Search")}: ${deferredSearch}`,
-    statusFilter && (invoiceStatusLabel[statusFilter] || statusFilter),
-    salesmanFilter && `${tr("المندوب", "Salesman")}: ${salesmanFilter}`,
-    portFilter && `${tr("منفذ الدخول", "Port of Entry")}: ${portFilter}`,
+    dueAndDrafts ? tr("الافتراضي", "Default") : statusFilter && statusFilter.split(",").map(key => invoiceStatusLabel[key] || key).join(isAR ? "، " : ", "),
+    salesmanFilter && `${tr("المندوب", "Salesman")}: ${salesmanFilter.split(nameSeparator).join(lang === "ar" ? "، " : ", ")}`,
+    portFilter && `${tr("منفذ الدخول", "Port of Entry")}: ${portFilter.split(nameSeparator).join(lang === "ar" ? "، " : ", ")}`,
     partiallyPaid ? tr("المسدّدة جزئيًا", "Partially paid") : "",
     hasCredit ? tr("يوجد رصيد للعميل", "Customer has credit") : "",
     overdue ? tr("الفواتير المتأخرة", "Overdue invoices") : "",
@@ -479,22 +557,48 @@ export default function InvoicesList() {
               key={stat.status}
               initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
-              className="bg-card rounded-2xl border border-border p-5 flex items-center gap-4"
+              dir={lang === "ar" ? "rtl" : "ltr"}
+              className="bg-card rounded-2xl border border-border min-w-0 cursor-pointer hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary aria-pressed:ring-2 aria-pressed:ring-inset aria-pressed:ring-primary aria-pressed:bg-primary/5"
+              data-ledger-filter-card="status"
+              role="button" tabIndex={0}
+              aria-pressed={statusFilter === stat.status}
+              onClick={() => setStatusFilter(statusFilter === stat.status ? "" : stat.status)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  if (!event.repeat) event.currentTarget.click();
+                }
+              }}
+              style={{display:"grid", gridTemplateColumns:"auto minmax(0,1fr)", alignItems:"center", gap:12, padding:"14px 16px"}}
             >
-              <div className={`${stat.iconClassName} p-3 rounded-xl`}>
-                <Icon className="w-6 h-6" />
+              <div style={{display:"flex",alignItems:"center",gap:10}}>
+                <div className={`${stat.iconClassName} rounded-xl`} style={{padding:9}}>
+                  <Icon className="w-5 h-5" />
+                </div>
+                <div className="text-start">
+                  <p className="text-sm text-muted-foreground">{stat.label}</p>
+                  <p className="text-xl font-bold text-foreground">{stat.count}</p>
+                </div>
               </div>
-
-              <div className="min-w-0">
-                <p className="text-sm text-muted-foreground">{stat.label}</p>
-                <p className="text-2xl font-bold text-foreground">{stat.count}</p>
-              </div>
-
-              <div className="ms-auto text-end min-w-0">
-                <p className="text-sm text-muted-foreground">{t("total")}</p>
-                <p className="text-lg font-bold text-foreground truncate">
-                  {showAmounts ? formatCurrency(stat.total, undefined, lang) : hiddenAmount}
-                </p>
+              <div className="text-sm tabular-nums" style={{
+                display:"grid",justifySelf:"end",maxWidth:"100%",minWidth:0,
+                gridTemplateColumns:"minmax(0,auto) minmax(0,auto)",alignItems:"center",
+                columnGap:12,rowGap:6,overflowWrap:"anywhere",lineHeight:1.45
+              }}>
+                <span className="text-muted-foreground">{t("total")}</span>
+                <bdi dir="ltr" style={{textAlign:lang==="ar"?"left":"right"}} className="font-semibold text-foreground">
+                  {showAmounts ? formatCurrency(stat.total, undefined, lang) : "••••••"}
+                </bdi>
+                {stat.status !== "paid" && <>
+                  <span className="text-muted-foreground">{stat.status === "issued" ? tr("المستحق", "Balance due")
+                    : stat.status === "draft" ? tr("المتبقي المتوقع", "Estimated balance")
+                    : tr("الصافي الملغى", "Cancelled net")}</span>
+                  <bdi dir="auto" style={{textAlign:lang==="ar"?"left":"right"}} className={`font-bold ${stat.status !== "issued" || !showAmounts || stat.due === null ? "text-muted-foreground" : stat.due > 0 ? "text-amber-700 dark:text-amber-300" : "text-emerald-700 dark:text-emerald-300"}`}>
+                    {!showAmounts ? "••••••"
+                      : stat.due !== null ? formatCurrency(stat.due, undefined, lang)
+                      : refreshingBalances ? "…" : tr("غير متاح", "Unavailable")}
+                  </bdi>
+                </>}
               </div>
             </motion.div>
           );
@@ -545,7 +649,7 @@ export default function InvoicesList() {
           <div className="flex items-center gap-2">
             <button type="button" onClick={clearFilters} className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10 transition-colors">
               <X className="h-3.5 w-3.5" />
-              {lang === "ar" ? "مسح الفلاتر" : "Clear filters"}
+              {lang === "ar" ? "إعادة الضبط" : "Reset"}
             </button>
             <button
               type="button"
@@ -571,61 +675,37 @@ export default function InvoicesList() {
 
 
 
-            <select
-              value={salesmanFilter}
-              onChange={(e) => setSalesmanFilter(e.target.value)}
-              className="w-full px-4 py-1.5 bg-muted/40 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
-            >
-              <option value="">{tr("المندوب", "Salesman")}</option>
+            <MultiFilter value={salesmanFilter} onChange={setSalesmanFilter} separator={nameSeparator}
+              className="w-full px-4 py-1.5 bg-muted/40 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm" label={tr("المندوب", "Salesman")}
+              options={salesmanOptions.map(item => ({ value: String(item), label: String(item) }))} />
 
-              {salesmanOptions.map((salesman: any) => (
-                <option key={salesman} value={salesman}>
-                  {salesman}
-                </option>
-              ))}
-            </select>
+            <MultiFilter value={portFilter} onChange={setPortFilter} separator={nameSeparator}
+              className="w-full px-4 py-1.5 bg-muted/40 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm" label={tr("منفذ الدخول", "Port of Entry")}
+              options={portOptions.map(item => ({ value: String(item), label: String(item) }))} />
 
-            <select
-              value={portFilter}
-              onChange={(e) => setPortFilter(e.target.value)}
-              className="w-full px-4 py-1.5 bg-muted/40 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
-            >
-              <option value="">{tr("منفذ الدخول", "Port of Entry")}</option>
-
-              {portOptions.map((port: any) => (
-                <option key={port} value={port}>
-                  {port}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-full px-4 py-1.5 bg-muted/40 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm"
-            >
-              <option value="">{t("status")}</option>
-              <option value="draft">{t("draft")}</option>
-              <option value="issued">{t("issued")}</option>
-              <option value="paid">{t("paid")}</option>
-              <option value="cancelled">{t("cancelled")}</option>
-            </select>
+            <MultiFilter value={dueAndDrafts ? "draft,issued" : statusFilter} onChange={setStatusFilter}
+              className="w-full px-4 py-1.5 bg-muted/40 border border-border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all text-sm" label={t("status")}
+              options={[{ value: "draft", label: t("draft") }, { value: "issued", label: t("issued") }, { value: "paid", label: t("paid") }, { value: "cancelled", label: t("cancelled") }]} />
             <div className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-2 lg:col-span-1">
               <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
-                <input type="checkbox" checked={partiallyPaid} onChange={(event) => setPartiallyPaid(event.target.checked)} />
+                <input type="checkbox" checked={dueAndDrafts} onChange={e => chooseDueAndDrafts(e.target.checked)} />
+                {tr("الافتراضي", "Default")}
+              </label>
+              <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
+                <input type="checkbox" checked={partiallyPaid} onChange={(event) => choosePaymentFilter(event.target.checked, setPartiallyPaid)} />
                 {tr("المسدّدة جزئيًا", "Partially paid")}
               </label>
               <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
-                <input type="checkbox" checked={hasCredit} onChange={(event) => setHasCredit(event.target.checked)} />
+                <input type="checkbox" checked={hasCredit} onChange={(event) => choosePaymentFilter(event.target.checked, setHasCredit)} />
                 {tr("يوجد رصيد للعميل", "Customer has credit")}
               </label>
               <div className="flex max-w-full flex-wrap items-center gap-x-3 gap-y-2">
                 <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
-                  <input type="checkbox" checked={overdue} onChange={(event) => setOverdue(event.target.checked)} />
+                  <input type="checkbox" checked={overdue} onChange={(event) => choosePaymentFilter(event.target.checked, setOverdue)} />
                   {tr("الفواتير المتأخرة", "Overdue invoices")}
                 </label>
                 <label className="flex items-center gap-2 whitespace-nowrap px-1 text-sm">
-                  <input type="checkbox" checked={outstanding} onChange={(event) => setOutstanding(event.target.checked)} />
+                  <input type="checkbox" checked={outstanding} onChange={(event) => choosePaymentFilter(event.target.checked, setOutstanding)} />
                   {tr("عليها مبلغ متبقٍ", "Outstanding balance")}
                 </label>
               </div>
@@ -721,6 +801,10 @@ export default function InvoicesList() {
                           {inv.invoiceNumber}
                         </Link>
                       )}
+                      {cheques?.filter(c=>(c.state==="held"||c.state==="pending")&&c.lines.some(l=>l.invoiceId===inv.id)).map(c=>
+                        <Link key={c.id} href="/receipts/dashboard/cheques" className="block text-xs text-amber-600">
+                          {c.state==="held"?tr("شيك مستلم","Cheque held"):tr("تحت التحصيل","Pending clearance")} · CH-{c.id}
+                        </Link>)}
                     </td>
                       <td className="px-4 py-3">
                         {String(inv[referenceColumn] ?? "").trim() ? (
@@ -746,8 +830,8 @@ export default function InvoicesList() {
 
                     <td className="px-4 py-3">
                       <p className="text-sm"><bdi dir={dateDirection(lang)}>{formatDate(inv.issueDate, lang)}</bdi></p>
-                      {inv.dueDate && (
-                        <p className="text-xs text-muted-foreground mt-0.5">
+                      {inv.status !== "draft" && inv.dueDate && (
+                        <p className={`text-xs font-medium mt-0.5 ${dueDateColor(inv.dueDate, dueToday)}`}>
                           {t("dueDate")}: <bdi dir={dateDirection(lang)}>{formatDate(inv.dueDate, lang)}</bdi>
                         </p>
                       )}
@@ -770,20 +854,10 @@ export default function InvoicesList() {
 
                     <td className="px-4 py-3 text-end">
                       <div className="flex items-center justify-center gap-2 whitespace-nowrap">
+                        {inv.status !== "draft" && (
                         <button
                           onClick={() => {
                             if (inv.status === "cancelled") return;
-                            if (inv.status === "draft") {
-                              if (!isClient && can("canEditInvoices")) {
-                                setLocation(`/invoices/${inv.id}/edit`, { state: { printDraftInvoice: inv.id } });
-                              } else {
-                                toast({
-                                  title: tr("يلزم إصدار الفاتورة للطباعة", "Issue the invoice before printing"),
-                                  variant: "destructive",
-                                });
-                              }
-                              return;
-                            }
                             void openPrintPreview(`#/invoices/${inv.id}/receipt`);
                           }}
                           className="p-1.5 text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-950/30 hover:bg-violet-100 dark:hover:bg-violet-900/40 rounded-lg transition-colors"
@@ -794,6 +868,7 @@ export default function InvoicesList() {
                         >
                           {printRestriction ? <Eye className="w-3.5 h-3.5" /> : <Printer className="w-3.5 h-3.5" />}
                         </button>
+                        )}
 
                         <button
                           onClick={() => setCopyId(inv.id)}
@@ -861,6 +936,7 @@ export default function InvoicesList() {
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>{t("confirmDeleteTitle")}</AlertDialogTitle>
+              {deleteId !== null && <InvoiceCostWarning invoiceId={deleteId} />}
               <AlertDialogDescription>{lang === "ar" ? "سيتم تحويل سندات القبض المرتبطة بالفاتورة إلى ملغاة ونقلها إلى سلة المحذوفات أولاً، ثم إلغاء الفاتورة ونقلها إلى السلة. هل تريد المتابعة؟" : "Linked receipts will be cancelled and moved to trash first, then the invoice will be cancelled and moved to trash. Continue?"}</AlertDialogDescription>
             </AlertDialogHeader>
 

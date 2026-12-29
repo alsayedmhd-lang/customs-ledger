@@ -4,7 +4,7 @@ import { getInvoiceStatusFilter } from "../utils/invoice-status-filter";
 import { getLocalDb } from "../utils/local-db";
 import { Router, type IRouter } from "express";
 import { sqlite, clientsTable, invoicesTable, invoiceItemsTable, usersTable, receiptsTable } from "@workspace/db";
-import { and, eq, desc, gte, lte, sql, isNull } from "drizzle-orm";
+import { and, eq, desc, gte, lte, sql, isNull, inArray } from "drizzle-orm";
 
 const router: IRouter = Router();
 
@@ -329,19 +329,16 @@ router.get("/clients/:id/statement", async (req, res) => {
     }
     const fromDate = !asOf && typeof req.query.from === "string" ? req.query.from : "";
     const toDate = asOf || (typeof req.query.to === "string" ? req.query.to : "");
-    const invoiceStatus = asOf ? "" : getInvoiceStatusFilter(req.query.invoiceStatus);
+    const invoiceStatus = asOf ? undefined : getInvoiceStatusFilter(req.query.invoiceStatus);
     const search = !asOf && typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
     const invoiceConditions = [
       sql`${invoicesTable.clientId} = ${id}`,
     ];
 
-    if (asOf) {
-      invoiceConditions.push(isNull(invoicesTable.deletedAt), sql`${invoicesTable.status} IN ('issued', 'paid')`);
-    }
-
-    if (invoiceStatus) {
-      invoiceConditions.push(sql`${invoicesTable.status} = ${invoiceStatus}`, isNull(invoicesTable.deletedAt));
-    }
+    invoiceConditions.push(
+      inArray(invoicesTable.status, invoiceStatus ?? ["issued", "paid"]),
+      isNull(invoicesTable.deletedAt),
+    );
 
     if (fromDate) {
       invoiceConditions.push(sql`${invoicesTable.issueDate} >= ${fromDate}`);

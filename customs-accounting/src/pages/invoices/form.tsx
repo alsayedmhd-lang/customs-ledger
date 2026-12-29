@@ -1,3 +1,4 @@
+import { InvoiceCostWarning } from "@/components/InvoiceCostWarning";
 import { saveBrowserAttachment, selectBrowserAttachments } from "@/lib/browser-invoice-attachments";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { reportLedgerHealth } from "@/lib/ledger-health";
@@ -47,7 +48,7 @@ import {
   getGetInvoiceQueryKey,
   CreateInvoiceRequestStatus,
 } from "@workspace/api-client-react";
-import { formatCurrency, dateInputProps, formatDate, formatDateTime, dateDirection, normalizeOptionSearch } from "@/lib/utils";
+import { defaultDueAfterWeek, formatCurrency, dateInputProps, formatDate, formatDateTime, dateDirection, normalizeOptionSearch } from "@/lib/utils";
 import { fetchPrintAdvancePayments, getInvoicePaymentNoteGroups } from "@/lib/invoice-payment-notes";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
@@ -73,7 +74,9 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 
+import { useReceiptDateChoice } from "@/components/receipt-date-choice";
 type ClosingReceipt = {
+  date: string;
   id: number;
   number: string;
   cents: number;
@@ -83,6 +86,7 @@ type ClosingReceipt = {
 };
 
 type ClosingPayment = {
+  updateReceiptDate?: boolean;
   paymentMethod: "cash" | "transfer" | "check";
   notes: string;
   remainingCents: number;
@@ -637,9 +641,12 @@ export default function InvoiceForm() {
   const isCopyMode = window.location.href.includes("edit-copy");
   const hasInvoiceId = Boolean(id);
   const isEdit = hasInvoiceId && !isCopyMode;
+  const invoiceDueManual = useRef(false);
+  const invoiceToday = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Qatar" });
   const invoiceId = parseInt(id || "0");
   const { lang, isRTL, currencySymbol } = useLanguage();
   const isAR = lang === "ar";
+  const paymentDates = useReceiptDateChoice(isAR);
   const [users, setUsers] = useState<any[]>([]);
   const [focusCopiedShipment, setFocusCopiedShipment] = useState(false);
   const [receiptConflict, setReceiptConflict] = useState<ReceiptCorrectionConflict | null>(null);
@@ -868,7 +875,7 @@ export default function InvoiceForm() {
 
   const { toast: showToast } = useToast();
   const toast = (options: Parameters<typeof showToast>[0]) =>
-    showToast({ ...options, duration: options.duration === Infinity ? Infinity : 10000 });
+    showToast({ ...options, duration: options.variant === "destructive" ? 5000 : 3000 });
   const isDesktop = Boolean(window.electronAPI?.openExternalPrintWindow);
   const canIssueForPrint = user?.role !== "client" && can("canEditInvoices");
   const [closingInvoice, setClosingInvoice] = useState<InvoiceFormValues | null>(null);
@@ -1004,6 +1011,8 @@ export default function InvoiceForm() {
         const complete = await savePendingAttachments(context);
         if (JSON.stringify(getValues()) === submittedValuesRef.current) reset({
             ...getValues(),
+            issueDate: data.issueDate?.slice(0,10) || getValues("issueDate"),
+            dueDate: data.dueDate?.slice(0,10) ?? "",
             shipmentRef: context.declarationNumber,
             advancePayment: data.advancePayment ?? 0,
             status: data.status as InvoiceFormValues["status"],
@@ -1058,6 +1067,8 @@ export default function InvoiceForm() {
           if (complete) markChangesSaved();
           reset({
             ...getValues(),
+            issueDate: data.issueDate?.slice(0,10) || getValues("issueDate"),
+            dueDate: data.dueDate?.slice(0,10) ?? "",
             shipmentRef: context.declarationNumber,
             advancePayment: data.advancePayment ?? 0,
             status: data.status as InvoiceFormValues["status"],
@@ -1159,7 +1170,7 @@ export default function InvoiceForm() {
                 )}
               </div>
             ),
-            duration: Infinity,
+            duration: 5000,
             variant: "destructive",
           });
           return;
@@ -1192,7 +1203,7 @@ export default function InvoiceForm() {
     defaultValues: {
       createdBy: user?.id ? String(user.id) : "",
       clientId: "",
-      issueDate: new Date().toISOString().split("T")[0],
+      issueDate: invoiceToday,
       dueDate: "",
       status: "draft",
       importerExporterName: "",
@@ -1264,7 +1275,7 @@ export default function InvoiceForm() {
         createdBy: String((existingInvoice as any).createdBy ?? ""),
         clientId: String(existingInvoice.clientId ?? ""),
         issueDate: existingInvoice.issueDate.split("T")[0],
-        dueDate: existingInvoice.dueDate
+        dueDate: existingInvoice.status !== "draft" && existingInvoice.dueDate
           ? existingInvoice.dueDate.split("T")[0]
           : "",
         status: existingInvoice.status as any,
@@ -1301,7 +1312,7 @@ export default function InvoiceForm() {
           ...(existingInvoice as any),
           id: undefined,
           invoiceNumber: undefined,
-          issueDate: new Date().toISOString().split("T")[0],
+          issueDate: invoiceToday,
           dueDate: "",
           status: "draft",
           notes: "",
@@ -1319,7 +1330,7 @@ export default function InvoiceForm() {
       createdBy: user?.id ? String(user.id) : "",
       clientId: String(data.clientId ?? ""),
       issueDate: data.issueDate?.split("T")[0] ?? "",
-      dueDate: data.dueDate ? data.dueDate.split("T")[0] : "",
+      dueDate: "",
       status: "draft",
       importerExporterName: data.importerExporterName ?? "",
       taxRate: data.taxRate,
@@ -1509,7 +1520,7 @@ export default function InvoiceForm() {
       title: isAR ? "رقم البيان غير صحيح" : "Invalid declaration number",
       description: isAR ? "أدخل رقم بيان أساسيًا من 14 حرفًا أو رقمًا يتضمن أرقامًا. يمكنك إضافة لاحقة مثل ‎-1 أو ‎/1 أو (1)." : "Enter a 14-character alphanumeric declaration containing digits. You can add a suffix such as -1, /1, or (1).",
       variant: "destructive",
-      duration: 10000,
+      duration: 5000,
     });
   };
 
@@ -1589,6 +1600,7 @@ export default function InvoiceForm() {
         updatePendingAttachments(pendingAttachmentsRef.current.map((entry) => ({ ...entry, selectedBase: base })));
       }
     }
+    if (data.status === "draft") data = {...data, dueDate:null};
     submittedValuesRef.current = JSON.stringify(getValues());
     pendingShipmentRefRef.current = String(data.shipmentRef ?? "").trim();
     pendingSuggestionsRef.current = {
@@ -1651,14 +1663,18 @@ export default function InvoiceForm() {
     setClosingInvoice(values);
   }
 
-  function confirmClosingPayment() {
+  async function confirmClosingPayment() {
     if (!closingInvoice || closingBusy || closingRemaining < 0 ||
         (closingInvoiceId && (!closingQuery.isSuccess || closingQuery.isFetching)) ||
         (closingRemaining > 0 && !can("canEditReceipts")) ||
         (closingReceiptId !== null && !closingReceipt)) return;
+    const updateReceiptDate = closingReceipt && closingRemaining > 0
+      ? await paymentDates.ask(closingReceipt.date, closingMethod) : false;
+    if (updateReceiptDate === null) return;
     setClosingError("");
     saveIntent.current = { status: "paid", preview: "paid" };
     void onSubmit({ ...closingInvoice, status: "paid" }, undefined, undefined, {
+      updateReceiptDate,
       paymentMethod: closingMethod,
       notes: closingNotes,
       remainingCents: closingRemaining,
@@ -1693,7 +1709,7 @@ export default function InvoiceForm() {
       title: isAR ? "لا يمكن حفظ الفاتورة" : "Invoice cannot be saved",
       description: messages.join(" "),
       variant: "destructive",
-      duration: 10000,
+      duration: 5000,
     });
   };
 
@@ -2035,7 +2051,7 @@ export default function InvoiceForm() {
         else setAttachmentLayout(attachmentLayoutRef.current, true);
         updatePendingAttachments(next);
       }
-      if (rejected.length) toast({ title: isAR ? "بعض الملفات غير مدعومة أو تتجاوز 5MB" : "Some files are unsupported or exceed 5MB", description: rejected.join(", "), variant: "destructive", duration: 10000 });
+      if (rejected.length) toast({ title: isAR ? "بعض الملفات غير مدعومة أو تتجاوز 5MB" : "Some files are unsupported or exceed 5MB", description: rejected.join(", "), variant: "destructive", duration: 5000 });
     } catch (error) {
       toast({ title: isAR ? "تعذر اختيار المرفقات" : "Unable to select attachments", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
     } finally {
@@ -2072,7 +2088,7 @@ export default function InvoiceForm() {
     setOpeningAttachmentIds(new Set(openingAttachmentIdsRef.current));
     const progress = toast({
       title: recover ? (isAR ? "جارٍ البحث عن المرفق…" : "Searching for attachment…") : (isAR ? "جارٍ فتح المرفق…" : "Opening attachment…"),
-      duration: Infinity,
+      duration: 5000,
     });
     try {
       if (recover) {
@@ -2215,12 +2231,20 @@ export default function InvoiceForm() {
   };
 
   const handleReceiptClick = async () => {
+    if(receiptLookupPending)return;
+    if(existingInvoice?.status==="draft" && (isDirty || pendingAttachments.length || hasAttachmentNatureEdits || attachmentLayoutDirty || attachmentBusy || updateMut.isPending)){
+      toast({title:isAR?"احفظ تعديلات المسودة أولًا ثم اضغط سند قبض.":"Save your draft changes before creating a receipt."});
+      return;
+    }
     if (!invoiceId) return;
 
     try {
       setReceiptLookupPending(true);
 
-      setLocation(await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL, sessionStorage.getItem("auth_token")));
+      const destination=await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL || "", sessionStorage.getItem("auth_token"), fetch, isAR, ()=>{
+        void queryClient.invalidateQueries();
+      });
+      if(destination)setLocation(destination);
     } catch (error) {
       console.error("Receipt lookup failed:", error);
       toast({
@@ -2407,6 +2431,7 @@ export default function InvoiceForm() {
       dir={isRTL ? "rtl" : "ltr"}
       className="w-full min-w-0 space-y-4 pb-24"
     >
+      {paymentDates.dialog}
       <Dialog open={closingInvoice !== null} onOpenChange={(open) => {
         if (!open && !closingBusy) setClosingInvoice(null);
       }}>
@@ -2459,7 +2484,7 @@ export default function InvoiceForm() {
                   <select className={inputCls} value={closingMethod} onChange={event => setClosingMethod(event.target.value as ClosingPayment["paymentMethod"])}>
                     <option value="cash">{isAR ? "نقدًا" : "Cash"}</option>
                     <option value="transfer">{isAR ? "تحويل بنكي" : "Bank transfer"}</option>
-                    <option value="check">{isAR ? "شيك" : "Cheque"}</option>
+                    <option value="check">{isAR ? "شيك محصّل بالفعل فقط — للمعلّق استخدم سندًا جديدًا" : "Cleared cheque only — register pending cheques via New receipt"}</option>
                   </select>
                 </label>
                 <label className="block space-y-2">
@@ -2497,6 +2522,9 @@ export default function InvoiceForm() {
                 ? (isAR ? "سداد الفاتورة" : "Pay invoice")
                 : (isAR ? "إصدار الفاتورة" : "Issue invoice")}
             </AlertDialogTitle>
+            {invoiceConfirmation?.action === "cancel-with-receipts" && existingInvoice && (
+              <InvoiceCostWarning invoiceId={existingInvoice.id} />
+            )}
             <AlertDialogDescription aria-live="polite">
               {invoiceConfirmation?.action === "print-declined"
                 ? (isAR ? "لا يمكنك معاينة الطباعة قبل الإصدار أو الدفع" : "Print preview is available once the invoice is issued or paid.")
@@ -2636,7 +2664,7 @@ export default function InvoiceForm() {
                   <option value="">{isAR ? "اختر الطريقة" : "Choose a method"}</option>
                   <option value="cash">{isAR ? "نقدًا" : "Cash"}</option>
                   <option value="transfer">{isAR ? "تحويل" : "Transfer"}</option>
-                  <option value="check">{isAR ? "شيك" : "Check"}</option>
+                  <option value="check">{isAR ? "شيك محصّل بالفعل فقط — للمعلّق استخدم سندًا جديدًا" : "Cleared cheque only — register pending cheques via New receipt"}</option>
                 </select>
               </label>
               {advanceImportersQuery.isError && (
@@ -2831,7 +2859,7 @@ export default function InvoiceForm() {
                       ...(existingInvoice as any),
                       id: undefined,
                       invoiceNumber: undefined,
-                      issueDate: new Date().toISOString().split("T")[0],
+                      issueDate: invoiceToday,
                       dueDate: "",
                       status: "draft",
                       notes: "",
@@ -2846,9 +2874,7 @@ export default function InvoiceForm() {
               </button>
 
                 {isEdit && invoiceId && user?.role !== "client" && can("canEditReceipts") && existingInvoice?.status !== "cancelled" && (
-                  <Link
-                    href={`/receipts/new?invoice=${invoiceId}`}
-                  >
+                  <>
                     <button
                       type="button"
                       onClick={(event) => {
@@ -2862,7 +2888,7 @@ export default function InvoiceForm() {
                       <ReceiptText className="w-3.5 h-3.5" />
                       {isAR ? "سند قبض" : "Receipt"}
                     </button>
-                  </Link>
+                  </>
                 )}
 
               <Link href={`/accounting/invoice/${invoiceId}`}>
@@ -2932,7 +2958,11 @@ export default function InvoiceForm() {
               </label>
               <input
                 type="date" {...dateInputProps(lang)}
-                {...register("issueDate")}
+                {...register("issueDate", { onChange: (event) => {
+                  if (!isEdit && watch("status") !== "draft" && !invoiceDueManual.current) {
+                    setValue("dueDate", defaultDueAfterWeek(event.target.value), { shouldDirty: true });
+                  }
+                } })}
                 className={inputCls}
               />
               {errors.issueDate && (
@@ -2948,9 +2978,13 @@ export default function InvoiceForm() {
               </label>
               <input
                 type="date" {...dateInputProps(lang)}
-                {...register("dueDate")}
+                {...register("dueDate", { onChange: () => { invoiceDueManual.current = true; } })}
+                disabled={watch("status") === "draft"}
                 className={inputCls}
               />
+              {watch("status") === "draft" && <p className="mt-1 text-xs text-muted-foreground">
+                {isAR ? "يستحق السداد بعد 7 أيام من إصدار الفاتورة" : "Due 7 days after issue"}
+              </p>}
             </div>
 
            <div className="col-span-2 md:col-span-2">
@@ -2983,6 +3017,12 @@ export default function InvoiceForm() {
                       (isCopyMode || existingInvoice?.status !== "paid")) {
                     void handleSubmit(requestClosingPayment, handleInvoiceValidationError)();
                     return;
+                  }
+                  if (value === "draft") {
+                    invoiceDueManual.current = false;
+                    setValue("dueDate", "");
+                  } else if (watch("status") === "draft" && value === "issued") {
+                    setValue("dueDate", defaultDueAfterWeek(isEdit ? invoiceToday : getValues("issueDate")));
                   }
                   setValue("status", value, { shouldDirty: true, shouldValidate: true, shouldTouch: true });
                 }}

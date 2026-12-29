@@ -1,10 +1,12 @@
+import { accountingAmounts } from "@/lib/accounting-profit";
+import { useCheques, todayQatar } from "@/pages/receipts/cheques";
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { motion } from "framer-motion";
 import { Link } from "wouter";
 import { accountingBalanceCents, invoiceBalancesQuery, walletBalancesQuery } from "@/lib/dashboard-balances";
 import {
-  useListInvoices,
+  useListReceipts, useListInvoices,
   useListClients,
 } from "@workspace/api-client-react";
 import { formatCurrency, formatDate, arabicNums, dateDirection } from "@/lib/utils";
@@ -20,6 +22,10 @@ import { useAuth } from "@/lib/auth-context";
 import { useCompanySettings } from "@/lib/company-settings-context";
 
 interface AccountingRow {
+  driverName?: string | null;
+  Notes?: string | null;
+  invoiceNumber?: string;
+  clientName?: string;
   id: number;
   status: string;
   subtotal: number;
@@ -92,7 +98,7 @@ export default function Dashboard() {
   const { settings, logoSrc } = useCompanySettings();
   const { data: invoices, isLoading: loadingInvoices } = useListInvoices();
   const { data: clients } = useListClients();
-  const { data: accountingRows = [] } = useQuery({
+  const { data: accountingRows = [], isSuccess: accountReady } = useQuery({
     queryKey: ["accounting"],
     queryFn: fetchAccounting,
     enabled:
@@ -145,14 +151,20 @@ export default function Dashboard() {
     target === "online" ? enabledConnections?.onlineEnabled : enabledConnections?.internalEnabled
   );
   const [showAmounts, setShowAmounts] = useState(false);
+  const [selected,setSelected] = useState(-1);
+  const [pin,setPin] = useState(false);
+  const toggleDetails = (id:number) => {
+    if (id===selected || id<0) { setSelected(-1); setPin(false); }
+    else setSelected(id);
+  };
   const invoiceBalances = useQuery({
     ...invoiceBalancesQuery(user?.id),
-    enabled: !!user && showAmounts,
+    enabled: !!user && (showAmounts || [0,1,2,3].includes(selected)),
     refetchInterval: 60_000,
   });
   const walletBalance = useQuery({
     ...walletBalancesQuery(user?.id),
-    enabled: !!user && showAmounts,
+    enabled: !!user && (showAmounts || selected===4),
     refetchInterval: 60_000,
   });
   const balanceValue = (amount: number | undefined, failed: boolean) =>
@@ -331,6 +343,192 @@ export default function Dashboard() {
     },
   ];
 
+  const cheques = useCheques();
+  const receipts = useListReceipts();
+  const today = todayQatar();
+  const weekEnd = new Date(Date.parse(today) + 7 * 86400000).toISOString().slice(0,10);
+  const tr = (ar:string,en:string) => isAR ? ar : en;
+  const prefKey = "ledger.dashboard.cards.v1." + user?.id;
+  type Prefs = { order:number[]; off:number[] };
+  const defaults:Prefs = { order:Array.from({length:18},(_,i)=>i), off:[] };
+  const [prefs,setPrefs] = useState<Prefs>(() => {
+    try {
+      const p = JSON.parse(localStorage.getItem(prefKey) || "null");
+      if (Array.isArray(p?.off) && Array.isArray(p.order) && p.order.length===18 && defaults.order.every(i=>p.order.includes(i))) return p;
+    } catch {}
+    return defaults;
+  });
+  function saveCards(p:Prefs) {
+    setPrefs(p);
+    try {localStorage.setItem(prefKey,JSON.stringify(p))} catch {}
+  }
+  const [editing,setEditing] = useState(false);
+
+  const [from,setFrom] = useState("");
+  const [to,setTo] = useState("");
+  const inRange = (day:string) => day >= (from||today) && day <= (to||today);
+  type Entry = {label:string; cents:number; href:string; costRow?:AccountingRow};
+  const entries:Record<number,Entry[]|undefined> = {};
+  const activeCheques = cheques.isError ? undefined : cheques.data?.filter(c=>c.state==="held" || c.state==="pending");
+  const chequeRows = (match:(c:NonNullable<typeof activeCheques>[number])=>boolean) =>
+    activeCheques?.filter(match).map(c=>({label:[c.client,c.bank,c.serial,c.due].join(" · "),cents:c.cents,href:"/receipts/dashboard/cheques"}));
+  entries[6]=chequeRows(c=>c.state==="pending");
+  entries[7]=chequeRows(c=>!!c.due && c.due<today);
+  entries[8]=chequeRows(c=>c.due>=today && c.due<weekEnd);
+  entries[5]=canViewAccounting && accountReady ? accountingRows.filter(r=>r.status==="draft").map(r=>({
+    label:invoices?.find(i=>i.id===r.id)?.invoiceNumber || "#"+r.id, cents:accountingAmounts(r,r).expected,href:"/invoices/"+r.id+"/edit"
+  })) : undefined;
+  entries[12]=receipts.isError ? undefined : receipts.data?.filter(r=>{
+    const row=r as typeof r & {status?:string;receiptDate?:string;receivedAt?:string};
+    return row.status==="issued" && inRange(String(row.receiptDate||row.receivedAt||"").slice(0,10));
+  }).map(r=>({label:String(r.receiptNumber), cents:Math.round(Number(r.amount)*100),href:"/receipts/"+r.id+"/edit"}));
+  entries[13]=invoices?.filter(i=>(i.status==="issued"||i.status==="paid") && inRange(String(i.issueDate).slice(0,10)))
+    .map(i=>({label:i.invoiceNumber+" · "+i.clientName,cents:Math.round(Number(i.total)*100),href:"/invoices/"+i.id+"/edit"}));
+  const amountText = (n:number)=>formatCurrency(n/100,currencySymbol,lang);
+  function extra(id:number,title:string,icon:typeof FileText,bg:string,iconColor:string,color:string) {
+    const rows=entries[id];
+    return {title,icon,bg,iconColor,color,border:"border-border",href:undefined,
+      value:rows ? amountText(rows.reduce((n,r)=>n+r.cents,0)) : "—",
+      detail:rows ? tr("العدد ","Count ")+arabicNums(rows.length,lang):undefined};
+  }
+  const period=!!(from||to);
+  const cards=[
+    ...stats.slice(0,5),
+    extra(5,tr("المستحقات المتوقعة","Expected receivables"),TrendingUp,"bg-indigo-500/10","text-indigo-500","bg-indigo-500"),
+    extra(6,tr("شيكات تحت التحصيل","Pending cheques"),Wallet,"bg-amber-500/10","text-amber-600","bg-amber-500"),
+    extra(7,tr("شيكات متأخرة","Overdue cheques"),AlertCircle,entries[7]?.length?"bg-red-500/15":"bg-muted","text-red-500",entries[7]?.length?"bg-red-500":"bg-muted"),
+    extra(8,tr("شيكات مستحقة خلال ٧ أيام","Due within 7 days"),Clock,"bg-yellow-500/10","text-yellow-600","bg-yellow-500"),
+    ...stats.slice(5,8),
+    extra(12,period?tr("تحصيلات الفترة","Period collections"):tr("تحصيلات اليوم","Today's collections"),DollarSign,"bg-emerald-500/10","text-emerald-600","bg-emerald-500"),
+    extra(13,period?tr("فواتير الفترة","Period invoices"):tr("فواتير اليوم","Today's invoices"),FileText,"bg-blue-500/10","text-blue-500","bg-blue-500"),
+    ...stats.slice(8)
+  ];
+  const names=[...cards.map(c=>c.title),tr("حالة الاتصال","Connections"),tr("المزامنة","Sync")];
+  const available=(i:number)=>!(i===5 && !canViewAccounting) && !(i>=6 && i<=8 && !(user && user.role!=="client" && (user.role==="admin" || (can("canEditInvoices") && can("canEditReceipts")))));
+  const visible=(i:number)=>available(i)&&!prefs.off.includes(i);
+  const selectedCard = cards[selected];
+  const canExpand = (id:number) => visible(id) && (canViewAccounting || ![1,5,9,10,11].includes(id));
+  const rowsForCard = ():Entry[] | undefined => {
+    if (selected<0 || !canExpand(selected)) return;
+    const bill = (id:number,cents:number):Entry => {
+      const inv=invoiceIndex.get(id);
+      return {label:inv ? [inv.invoiceNumber,inv.clientName].filter(Boolean).join(" · ") : "#"+id,
+        href:"/invoices/"+id+"/edit",cents};
+    };
+    if (selected===15) return clients?.map(c=>({label:c.name,href:"/clients/"+c.id,cents:0}));
+    if (selected===4) {
+      const numbers=new Map(receipts.data?.map(r=>[r.id,r.receiptNumber] as const));
+      return walletBalance.data?.receipts.filter(r=>r.availableCents>0).map(r=>({
+        label:String(numbers.get(r.id) || "#"+r.id),href:"/receipts/"+r.id+"/edit",cents:r.availableCents}));
+    }
+    if (![0,1,2,3,9,10,11,14].includes(selected)) return entries[selected];
+    const invoiceIndex=new Map(invoices?.map(i=>[i.id,i] as const));
+    if (selected===14) return invoices?.map(i=>bill(i.id,0));
+    if ([0,2,3].includes(selected)) {
+      const list=selected===0?outstanding:selected===2?overdue:partiallyPaid;
+      return list?.map(r=>bill(r.id,Math.round(r.remaining*100)));
+    }
+    if (!accountReady || (selected===1 && !balances)) return;
+    const field=selected===1?"payments":selected===9?"transportation":selected===10?"labor":"otherExpenses";
+    return accountingRows.map(r=>({...bill(r.id,accountingBalanceCents(r,field,paidByInvoice.get(r.id))),costRow:r})).filter(r=>r.cents!==0);
+  };
+  const detailRows=rowsForCard();
+  const costColumns = [
+    {id:9, field:"transportation", paid:"transportationPaid", title:tr("النقليات","Transport"), tone:"bg-amber-500/10"},
+    {id:10, field:"labor", paid:"laborPaid", title:tr("العمال","Labor"), tone:"bg-cyan-500/10"},
+    {id:11, field:"otherExpenses", paid:"otherExpensesPaid", title:tr("مصروفات أخرى","Other expenses"), tone:"bg-rose-500/10"},
+  ] as const;
+  const costDetails = (list:Entry[]) => (
+    <div className="ledger-cost-grid">
+      <style>{`
+        .ledger-cost-grid table { width:100%; min-width:960px; border-collapse:separate; border-spacing:0; font-size:13px; line-height:1.45; }
+        .ledger-cost-grid :is(th,td) { padding:10px 12px; text-align:center; vertical-align:middle; border-bottom:1px solid hsl(var(--border)); }
+        .ledger-cost-grid th { position:sticky; top:0; z-index:1; background:hsl(var(--card)); box-shadow:inset 0 -2px #94a3b833; font-weight:600; white-space:nowrap; }
+        .ledger-cost-grid :is(th,td)+:is(th,td) { border-inline-start:1px solid #94a3b824; }
+        .ledger-cost-grid tr:nth-child(even) { background:#94a3b80b; }
+        .ledger-cost-grid tbody tr:hover { background:#0d948510; }
+        .ledger-cost-grid .party { text-align:start; min-width:165px; width:22%; overflow-wrap:anywhere; }
+        .ledger-cost-grid .driver { min-width:100px; width:12%; overflow-wrap:anywhere; }
+        .ledger-cost-grid .note { min-width:135px; width:21%; white-space:pre-wrap; overflow-wrap:anywhere; }
+        .ledger-cost-grid .money { min-width:130px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+        .ledger-cost-grid th.current { box-shadow:inset 0 -3px var(--cost-accent); }
+        .ledger-cost-grid td.current { background:color-mix(in srgb,var(--cost-accent) 7%,transparent); font-weight:700; }
+        .ledger-cost-grid .value { display:inline-flex; align-items:center; justify-content:center; gap:7px; vertical-align:middle; }
+        .ledger-cost-grid .mark { display:inline-grid; place-items:center; flex:none; width:19px; height:19px; border-radius:50%; }
+        .ledger-cost-grid a { display:block; text-align:inherit; }
+      `}</style>
+      <table style={{"--cost-accent":selected===9?"#d97706":selected===10?"#0891b2":"#e11d48"} as import("react").CSSProperties}>
+        <thead><tr>
+          <th scope="col">{tr("رقم الفاتورة","Invoice no.")}</th>
+          <th scope="col" className="party">{tr("اسم العميل","Client")}</th>
+          <th scope="col" className="driver">{tr("اسم السائق","Driver")}</th>
+          <th scope="col" className="note">{tr("الملاحظات","Notes")}</th>
+          {costColumns.map(c=><th scope="col" key={c.id} className={selected===c.id?"money current":"money"}>{c.title}</th>)}
+        </tr></thead>
+        <tbody>{list.map(entry=>{
+          const row=entry.costRow;
+          if(!row) return null;
+          const [number,...client]=entry.label.split(" · ");
+          const costNumber=String(row.invoiceNumber || number).trim();
+          const costClient=String(row.clientName || client.join(" · ")).trim();
+          const data=row as unknown as Record<string,unknown>;
+          const costPlace=String(data.Notes || data.unloadLocation || "").trim();
+          function openCost(kind:"invoice"|"client"|"driver"|"place", value:string){
+            const target={kind,value,at:Date.now()};
+            Object.assign(window,{ledgerCostTarget:target});
+            window.setTimeout(()=>{
+              const w=window as Window & {ledgerCostTarget?:typeof target};
+              if(w.ledgerCostTarget===target) delete w.ledgerCostTarget;
+            },15000);
+          }
+          return <tr key={row.id}>
+            <td className="whitespace-nowrap">
+              {costNumber && costNumber!=="—" ? <Link href="/accounting" onClick={(e) => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) openCost("invoice", costNumber); }} className="font-semibold text-primary hover:underline"><bdi dir="ltr">{row.invoiceNumber || number}</bdi></Link> : "—"}
+            </td>
+            <td className="party font-medium">
+              {costClient && costClient!=="—" ? <Link href="/accounting" onClick={(e) => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) openCost("client", costClient); }} className="hover:text-primary hover:underline"><bdi>{row.clientName || client.join(" · ") || "—"}</bdi></Link> : "—"}
+            </td>
+            <td className="driver">{row.driverName?.trim() ? <Link href="/accounting" onClick={()=>openCost("driver",String(row.driverName).trim())} className="hover:text-primary hover:underline"><bdi>{row.driverName.trim()}</bdi></Link> : "—"}</td>
+            <td className="note">
+              {costPlace && <Link href="/accounting" className="block hover:text-primary hover:underline" onClick={()=>openCost("place",costPlace)}><bdi>{costPlace}</bdi></Link>}
+              {!costPlace && "—"}
+            </td>
+            {costColumns.map(c=>{
+              const cents=selected===c.id?entry.cents:Math.round(Number(row[c.field] || 0)*100);
+              const paid=row[c.paid];
+              const status=paid?tr("مسدد","Paid"):tr("غير مسدد","Unpaid");
+              return <td key={c.id} className={selected===c.id?"money current":"money"}>
+                {!showAmounts?hidden:!cents?<span className="text-muted-foreground">—</span>:
+                  <span className="value">
+                    <bdi>{amountText(cents)}</bdi>
+                    <span role="img" title={status} aria-label={status} className={"mark "+(paid?"bg-emerald-500/15 text-emerald-700 dark:text-emerald-400":"bg-red-500/10 text-red-600 dark:text-red-400")}>
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d={paid?"M2.5 8.5 6 12 13.5 4":"M4 4 12 12 M12 4 4 12"}/>
+                      </svg>
+                    </span>
+                  </span>}
+              </td>;
+            })}
+          </tr>;
+        })}</tbody>
+      </table>
+    </div>
+  );
+  const monetary=selected<14;
+  const detailError=([0,1,2,3].includes(selected)&&invoiceBalances.isError) ||
+    (selected===4&&walletBalance.isError) || ([6,7,8].includes(selected)&&cheques.isError) ||
+    (selected===12&&receipts.isError);
+  const overviewHref=selectedCard?.href || ([6,7,8].includes(selected)?"/receipts/dashboard/cheques":undefined);
+  const detailsButton=(id:number)=><button type="button" aria-expanded={selected===id}
+    className="text-xs rounded-md px-2 py-1 text-primary hover:bg-primary/10 focus-visible:ring-2"
+    onClick={()=>toggleDetails(id)}>{selected===id?tr("إغلاق","Close"):tr("التفاصيل","Details")}</button>;
+  function moveCard(i:number,j:number){
+    if(!prefs.order.includes(i)||!prefs.order.includes(j))return;
+    const order=prefs.order.filter(n=>n!==i);
+    order.splice(prefs.order.indexOf(j),0,i);
+    saveCards({...prefs,order});
+  }
+
   const container = {
     hidden: {},
     show: { transition: { staggerChildren: 0.07 } },
@@ -406,6 +604,8 @@ export default function Dashboard() {
             {isAR ? "الإحصائيات" : "Statistics"}
           </p>
           <button
+            className="ms-auto mx-3 text-xs border rounded-xl px-3 py-1.5" onClick={()=>setEditing(!editing)}>{editing?tr("تم","Done"):tr("ضبط الكروت","Cards")}</button>
+          <button
             onClick={() => setShowAmounts(v => !v)}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-all ${
               showAmounts
@@ -419,17 +619,38 @@ export default function Dashboard() {
               : (isAR ? "إظهار الأرقام" : "Show Numbers")}
           </button>
         </div>
-        <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 215px), 1fr))" }}>
-          {stats.map((s) => (
+        {editing && <div className="mb-3 rounded-xl border p-3 text-sm space-y-3">
+          <div className="flex gap-2 flex-wrap items-center">
+            {tr("فترة الفواتير والتحصيلات","Invoice and collection dates")}
+            <input type="date" className="border bg-background rounded p-1" value={from||today} max={to||today} onChange={e=>setFrom(e.target.value)}/>
+            <input type="date" className="border bg-background rounded p-1" value={to||today} min={from||today} onChange={e=>setTo(e.target.value)}/>
+            <button onClick={()=>{setFrom("");setTo("")}}>{tr("اليوم","Today")}</button>
+            <button className="ms-auto text-primary" onClick={()=>saveCards(defaults)}>{tr("استعادة الترتيب والظهور","Reset layout")}</button>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {prefs.order.filter(available).map((i,pos,list)=><div key={i} draggable onDragStart={e=>e.dataTransfer.setData("text/plain","card-"+i)}
+              onDragOver={e=>e.preventDefault()} onDrop={e=>{const v=e.dataTransfer.getData("text/plain");if(v.startsWith("card-"))moveCard(Number(v.slice(5)),i)}}
+              className="flex gap-2 items-center border rounded-lg p-2 cursor-grab">
+              <label className="flex-1"><input type="checkbox" checked={visible(i)} onChange={()=>saveCards({...prefs,off:visible(i)?[...prefs.off,i]:prefs.off.filter(x=>x!==i)})}/> {names[i]}</label>
+              <button disabled={!pos} onClick={()=>moveCard(i,list[pos-1])}>↑</button>
+              <button disabled={pos===list.length-1} onClick={()=>moveCard(i,list[pos+1])}>↓</button>
+            </div>)}
+          </div>
+        </div>}
+        {period && <p className="text-xs mb-2">{tr("الفواتير والتحصيلات","Invoices and collections")} <bdi>{from||today} — {to||today}</bdi></p>}
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+          {cards.map((s,i) => visible(i) && (
             <motion.div
-              key={s.title}
+              key={i} style={{order:prefs.order.indexOf(i)}}
               variants={item}
-              className={`relative stat-card bg-card border ${s.border} rounded-2xl p-2 shadow-sm`}
+              className={`relative stat-card bg-card border ${selected===i?"ring-2 ring-primary/60":"border-border"} rounded-2xl p-2 shadow-sm`}
             >
               <div className={`flex items-start justify-between ${s.bg} rounded-xl p-1.5`}>
                 <div className="flex-1">
                   <p className="text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
-                    {s.href ? <Link href={s.href} className="hover:underline focus-visible:underline after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-primary">{s.title}</Link> : s.title}
+                    {canExpand(i) ? <button type="button" aria-expanded={selected===i}
+                      className="text-start hover:underline after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-primary"
+                      onClick={()=>toggleDetails(i)}>{s.title}</button> : s.title}
                   </p>
                   <h3 className="text-xl font-semibold text-foreground tracking-tight">
                     {showAmounts ? s.value : hidden}
@@ -443,10 +664,10 @@ export default function Dashboard() {
               <div className={`mt-2 h-1 rounded-full ${s.color}`} />
             </motion.div>
           ))}
-          <motion.div variants={item} className="stat-card bg-card border border-border rounded-2xl p-2 shadow-sm">
+          <motion.div style={{order:prefs.order.indexOf(16),display:visible(16)?undefined:"none"}} variants={item} className="stat-card bg-card border border-border rounded-2xl p-2 shadow-sm">
             <div className="flex items-start justify-between bg-emerald-50 dark:bg-emerald-950/30 rounded-xl p-1.5 min-h-[58px]">
               <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium text-muted-foreground mb-1.5">{isAR ? "حالة الاتصال" : "Connections"}</p>
+                <p className="text-xs font-medium text-muted-foreground mb-1.5">{isAR ? "حالة الاتصال" : "Connections"} {detailsButton(16)}</p>
                 <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px] font-semibold">
                   {(["local", "online", "internal"] as const).filter((key) => key === "local" || (key === "online" ? enabledConnections?.onlineEnabled : enabledConnections?.internalEnabled)).map((key) => {
                     const label = key === "local" ? (isAR ? "محلي" : "Local") : key === "online" ? "Online" : (isAR ? "داخلي" : "Internal");
@@ -462,8 +683,9 @@ export default function Dashboard() {
             </div>
             <div className="mt-2 h-1 rounded-full bg-emerald-500/70" />
           </motion.div>
-          <motion.div variants={item} className="stat-card bg-card border border-border rounded-2xl p-2 shadow-sm">
+          <motion.div style={{order:prefs.order.indexOf(17),display:visible(17)?undefined:"none"}} variants={item} className="stat-card bg-card border border-border rounded-2xl p-2 shadow-sm">
             <div className="bg-sky-50 dark:bg-sky-950/30 rounded-xl p-1.5 min-h-[58px]">
+              <div className="text-center">{detailsButton(17)}</div>
               <div className="flex gap-2">
                 {syncTargets.map(target => {
                   const status = liveSync?.[target];
@@ -501,6 +723,41 @@ export default function Dashboard() {
             <div className="mt-2 h-1 rounded-full bg-sky-500/70" />
           </motion.div>
         </div>
+        {selected>=0 && canExpand(selected) && <section dir={isAR?"rtl":"ltr"}
+          className={"rounded-2xl border border-border bg-card text-sm shadow-sm "+(pin?"fixed bottom-4 inset-x-4 mx-auto max-w-3xl z-40 shadow-xl":"mt-3")}
+          onKeyDown={e=>{if(e.key==="Escape")toggleDetails(-1)}}>
+          <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b bg-muted/30 rounded-t-2xl">
+            <strong>{names[selected]}</strong>
+            {!detailError && detailRows && <span className="rounded-lg px-2 py-1 text-xs bg-muted tabular-nums">{tr("العدد ","Count ")}{arabicNums(detailRows.length,lang)}</span>}
+            {monetary && !detailError && detailRows && <bdi className="font-bold text-primary tabular-nums">{showAmounts?amountText(detailRows.reduce((n,r)=>n+r.cents,0)):hidden}</bdi>}
+            <div className="ms-auto flex items-center gap-3 text-xs font-medium">
+              {overviewHref && <Link href={overviewHref} className="text-primary hover:underline">{tr("عرض الكل","View all")}</Link>}
+              <button type="button" aria-pressed={pin} onClick={()=>setPin(!pin)} className="text-primary">{pin?tr("إلغاء التثبيت","Unpin"):tr("تثبيت","Pin")}</button>
+              <button type="button" className="rounded-lg border px-2 py-1 hover:bg-muted" onClick={()=>toggleDetails(-1)}>{tr("إغلاق","Close")}</button>
+            </div>
+          </div>
+          <div key={selected} className="overflow-y-auto divide-y px-3" style={{maxHeight:"min(34vh, 280px)"}}>
+            {selected===5 && <p className="text-xs text-muted-foreground py-2">{tr("صافي المسودات بعد التكاليف","Drafts net of costs")}</p>}
+            {selected===8 && <p className="text-xs text-muted-foreground py-2">{tr("يشمل اليوم والستة أيام التالية","Today plus six days")}</p>}
+            {selected===16 ? (["local","online","internal"] as const).map(k=>{
+              const v=systemStatus?.connections[k];
+              const enabled=k==="local" || (k==="online"?enabledConnections?.onlineEnabled:enabledConnections?.internalEnabled);
+              return <div key={k} className="flex justify-between py-2"><span>{k==="local"?tr("محلي","Local"):k==="internal"?tr("داخلي","Internal"):"Online"}</span>
+                <span>{systemStatusError || v===undefined?"—":!enabled?tr("غير مفعّل","Disabled"):v?tr("متصل","Connected"):tr("منقطع","Disconnected")}</span></div>;
+            }) : selected===17 ? syncTargets.length ? syncTargets.map(k=>{
+              const v=liveSync?.[k];
+              return <div key={k} className="flex flex-wrap gap-3 py-2"><strong>{k==="online"?"Online":tr("داخلي","Internal")}</strong>
+                {!v || syncStatusError ? "—" : <><span>{tr("معلّق ","Pending ")}{v.pending}</span>
+                {k==="online" && <span>{tr("فشل ","Failed ")}{liveSync?.online.failed}</span>}
+                <span>{tr("آخر مزامنة ","Last sync ")}{v.lastSync?new Date(v.lastSync).toLocaleString(isAR?"ar-QA":"en-US"):"—"}</span></>}</div>;
+            }) : <p className="py-3">{tr("المزامنة غير مفعّلة","Sync disabled")}</p> :
+            detailError || !detailRows ? <p className="py-3">{detailError?tr("تعذّر التحميل","Unavailable"):tr("البيانات غير متاحة حالياً","Data currently unavailable")}</p> :
+            !detailRows.length ? <p className="py-3 text-muted-foreground">{tr("لا توجد نتائج","No results")}</p> :
+            selected>=9 && selected<=11 ? costDetails(detailRows) :
+            detailRows.map((r,k)=><Link key={r.href+"-"+k} href={r.href} className="flex items-center justify-between gap-3 px-2 py-2 hover:bg-muted/50 hover:text-primary">
+              <bdi className="min-w-0 break-words">{r.label}</bdi>{monetary && <bdi className="shrink-0 font-semibold tabular-nums">{showAmounts?amountText(r.cents):hidden}</bdi>}</Link>)}
+          </div>
+        </section>}
       </div>
 
       <motion.button

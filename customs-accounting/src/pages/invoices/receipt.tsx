@@ -10,7 +10,7 @@ import { lookupReceiptPath } from "@/lib/invoice-receipt-link";
 import { toast } from "@/hooks/use-toast";
 import { printFromPreview } from "@/lib/print-from-preview";
 import { useState, useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useParams } from "wouter";
 import { useGetInvoice } from "@workspace/api-client-react";
 import { Calculator, Copy, Receipt } from "lucide-react";
@@ -184,6 +184,7 @@ function InvoicePrintPreview({ invoiceId }: { invoiceId: number }) {
   const { currencySymbol, lang } = useLanguage();
   const { settings: company, logoSrc, stampSrc, watermarkSrc } = useCompanySettings();
   const isAR = lang === "ar";
+  const queryClient = useQueryClient();
   const { user, can } = useAuth();
   const [, setLocation] = useLocation();
   const isClient = user?.role === "client";
@@ -194,6 +195,9 @@ function InvoicePrintPreview({ invoiceId }: { invoiceId: number }) {
   const printEmail = canCustomize && user?.email ? user.email : company.email;
 
   const brandingAccess = getPrintBrandingAccess(user, company.managerSettingsAccess);
+  const [showInvoiceDue, setShowInvoiceDue] = usePrintPreference("invoice_show_due_date", true);
+  const dueDateOption = { id: "invoiceDueDate", label: isAR ? "إظهار تاريخ الاستحقاق" : "Show due date",
+    checked: showInvoiceDue, onChange: setShowInvoiceDue } as const;
   const [showLogo, setShowLogo] = usePrintPreference("invoice_show_logo", true);
   const logo = usePrintLogoAdjustment("invoice", brandingAccess.logo && showLogo, isAR);
   const stamp = usePrintStampSize("invoice", brandingAccess.stamp, isAR);
@@ -278,7 +282,10 @@ const impExpValue =
     if (receiptLookupPending) return;
     setReceiptLookupPending(true);
     try {
-      setLocation(await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL, sessionStorage.getItem("auth_token")));
+      const destination=await lookupReceiptPath(invoiceId, import.meta.env.VITE_API_BASE_URL || "", sessionStorage.getItem("auth_token"), fetch, isAR, ()=>{
+        void queryClient.invalidateQueries();
+      });
+      if(destination)setLocation(destination);
     } catch {
       toast({
         title: isAR ? "تعذّر فتح سند القبض" : "Unable to open receipt",
@@ -324,6 +331,32 @@ const impExpValue =
       );
     }
   }
+
+  
+  const previewPartial =
+    invoice.status === "issued" &&
+    (
+      advancePayments?.remaining != null
+        ? Number(advancePayments.remaining) > 0 &&
+          Number(advancePayments.remaining) <
+          getInvoicePrintNetTotal({...invoice, advancePayment: 0})
+        : Number(invoice.advancePayment ?? 0) > 0 &&
+          getInvoicePrintNetTotal(invoice) > 0
+    );
+
+  const previewStatus = String(invoice.status ?? "draft");
+
+  const previewStatusColor =
+    previewStatus === "cancelled"
+      ? "bg-red-100 border-red-300 text-red-800"
+    : previewPartial
+      ? "bg-orange-100 border-orange-400 text-orange-900"
+    : previewStatus === "paid" ||
+      (false && previewStatus === "issued")
+      ? "bg-green-100 border-green-400 text-green-800"
+    : previewStatus === "issued"
+      ? "bg-blue-500/10 text-blue-600 border-blue-500/30"
+    : "bg-slate-100 border-slate-300 text-slate-700";
 
   const statusLabels = {
     draft: isAR ? "مسودة" : "Draft",
@@ -479,8 +512,10 @@ const impExpValue =
 
       {/* Controls - hidden on print */}
       <div className="print:hidden flex items-center gap-2 border-b border-gray-200 bg-slate-50 px-3 py-1.5 flex-wrap" dir={isAR ? "rtl" : "ltr"}>
-        <span className="print:hidden rounded-full border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800">
-          {isAR ? "حالة الفاتورة" : "Invoice status"}{": "}{statusLabels[invoice.status ?? "draft"]}
+        <span
+          className={"print:hidden inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap " + previewStatusColor}
+        >
+          {isAR ? "حالة الفاتورة" : "Invoice status"}{": "}{previewPartial ? (isAR ? "\u0645\u0633\u062f\u062f\u0629 \u062c\u0632\u0626\u064a\u0627\u064b" : "Partially paid") : statusLabels[invoice.status ?? "draft"]}
         </span>
         <PrintPreviewOptions
           isAR={isAR}
@@ -510,7 +545,8 @@ const impExpValue =
               const fileName = `${invoice.invoiceNumber || "invoice"} - ${invoice.clientName || "client"}`.replace(/[\/\\:*?"<>|]/g, "-");
               void navigator.clipboard?.writeText(fileName).catch(() => {});
               printFromPreview(isAR);
-            }} options={isClient ? [...(((paymentRows.length > 0 || hasInvoiceAdvance)) ? [{ id: "advanceAndRemaining", label: isAR ? "إظهار الدفعة والمتبقي" : "Show payment and balance due", checked: showPaymentDetails, onChange: (checked: boolean) => setShowPaymentDetails(checked) } as const] : [])] : [
+            }} options={isClient ? [dueDateOption, ...(((paymentRows.length > 0 || hasInvoiceAdvance)) ? [{ id: "advanceAndRemaining", label: isAR ? "إظهار الدفعة والمتبقي" : "Show payment and balance due", checked: showPaymentDetails, onChange: (checked: boolean) => setShowPaymentDetails(checked) } as const] : [])] : [
+          dueDateOption,
           ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
           ...(brandingAccess.watermark && company.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
           ...(company.showStampOnInvoices ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: toggleStamp } as const] : []),
@@ -681,7 +717,7 @@ const impExpValue =
               <div className="text-[13px] leading-tight font-bold text-gray-900 mt-1">
               </div>
 
-              {invoice.dueDate && (
+              {showInvoiceDue && invoice.dueDate && (
                 <div className="text-[9px] text-gray-400 mt-0.5 leading-tight">
                   Due Date : <bdi dir="ltr" className="font-mono text-gray-600">{formatPrintDate(invoice.dueDate)}</bdi>
                 </div>

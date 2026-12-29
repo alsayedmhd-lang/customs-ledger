@@ -1,7 +1,7 @@
 import { useSessionTableFilter } from "@/lib/session-table-filters";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { statementReceiptTotals } from "@/lib/statement-receipt-totals";
-import { InvoiceStatusFilter } from "@/components/InvoiceStatusFilter";
+import { InvoiceStatusFilter, matchesStatementStatus } from "@/components/InvoiceStatusFilter";
 import { RowNumberHead, RowNumberCell } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
@@ -37,7 +37,7 @@ export default function StatementsIndex() {
       [id]: !(prev[id] ?? showAmounts),
     }));
   };
-  const [invoiceStatus, setInvoiceStatus] = useSessionTableFilter("statements", "invoiceStatus", "issued");
+  const [invoiceStatus, setInvoiceStatus] = useSessionTableFilter("statements", "statementStatus", "issued");
   const [searchTerm, setSearchTerm] = useSessionTableFilter("statements", "searchTerm", "");
   const [fromDate, setFromDate] = useSessionTableFilter("statements", "fromDate", () => {
     const today = new Date();
@@ -59,7 +59,7 @@ export default function StatementsIndex() {
 
   const clientSummaries: ClientSummary[] = (clients?.map((client: Client) => {
     const invoices = allInvoices?.filter((inv: Invoice) => {
-    if (inv.clientId !== client.id || (invoiceStatus && inv.status !== invoiceStatus)) return false;
+    if (inv.clientId !== client.id || !matchesStatementStatus(invoiceStatus, inv.status)) return false;
 
     const issueDate = String(inv.issueDate || "").slice(0, 10);
 
@@ -274,6 +274,27 @@ export default function StatementsIndex() {
                     <td className="px-5 py-4">
                       <div className="flex items-center justify-center gap-2 whitespace-nowrap">
                         <button
+                      onClick={() => {
+                          void openPrintPreview(
+                            `#/clients/${client.id}/statement?${new URLSearchParams({
+                              from: fromDate,
+                              to: toDate,
+                              invoiceStatus: invoiceStatus || "all",
+                            })}`
+                          );
+                        }}
+                      type="button" title={t("print")} aria-label={`${t("print")} — ${client.name}`} className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg bg-violet-50 dark:bg-violet-950/30 text-violet-600 dark:text-violet-400 hover:bg-violet-100 dark:hover:bg-violet-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+
+                    </button>
+                        <Link href={`/clients/${client.id}`}>
+                          <button type="button" title={t("viewStatement")} aria-label={`${t("viewStatement")} — ${client.name}`} className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg bg-blue-50 dark:bg-blue-950/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                            <BookOpen className="w-3.5 h-3.5" />
+
+                          </button>
+                        </Link>
+                      <button
                           type="button"
                           onClick={() => toggleRowAmounts(client.id)}
                           aria-pressed={rowAmountsVisible(client.id)}
@@ -283,27 +304,6 @@ export default function StatementsIndex() {
                         >
                           {rowAmountsVisible(client.id) ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
-                        <Link href={`/clients/${client.id}`}>
-                          <button type="button" title={t("viewStatement")} aria-label={`${t("viewStatement")} — ${client.name}`} className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg bg-blue-50 dark:bg-blue-950/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
-                            <BookOpen className="w-3.5 h-3.5" />
-
-                          </button>
-                        </Link>
-                      <button
-                      onClick={() => {
-                          void openPrintPreview(
-                            `#/clients/${client.id}/statement?${new URLSearchParams({
-                              from: fromDate,
-                              to: toDate,
-                              invoiceStatus,
-                            })}`
-                          );
-                        }}
-                      type="button" title={t("print")} aria-label={`${t("print")} — ${client.name}`} className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg bg-violet-50 dark:bg-violet-950/30 text-violet-600 dark:text-violet-400 hover:bg-violet-100 dark:hover:bg-violet-900/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-
-                    </button>
                       </div>
                     </td>
                   </tr>

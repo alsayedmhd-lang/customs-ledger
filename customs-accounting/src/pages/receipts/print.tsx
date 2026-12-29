@@ -178,6 +178,8 @@ export default function ReceiptPrint() {
 
   const brandingAccess = getPrintBrandingAccess(user, settings.managerSettingsAccess);
   const stamp = usePrintStampSize("receipt", brandingAccess.stamp, isAR);
+  const [showChequeStatus,setChequeStatus]=usePrintPreference("receipt_show_cheque_status",true);
+  const [showChequeClause,setChequeClause]=usePrintPreference("receipt_cheque_clause",true);
   const [showLogo, setShowLogo] = usePrintPreference("receipt_show_logo", true);
   const logo = usePrintLogoAdjustment("receipt", brandingAccess.logo && showLogo, isAR);
   const [showWatermark, setShowWatermark] = usePrintPreference("receipt_show_watermark", true);
@@ -243,9 +245,34 @@ export default function ReceiptPrint() {
   const amountWordsEn = numberToEnglishWords(Number(receipt.amount));
   const receiptNum = receipt.receiptNumber;
   const allocations = (receipt as { allocations?: { invoiceNumber: string }[] }).allocations ?? [];
-  const invoiceNumbers = receipt.invoiceNumber
+  const cheque=(receipt as {cheque?:{state:string;serial:string;bank:string;received:string;due:string;deposited?:string;returned?:string;cleared?:string;invoices:string[]}}).cheque;
+  const chequeLabel=cheque?({
+    held:isAR?"شيك مستلم":"Cheque received",pending:isAR?"تحت التحصيل":"Pending clearance",
+    returned:isAR?"شيك مرتجع":"Returned cheque",cleared:isAR?"مقبوض":"Cleared",
+  } as Record<string,string>)[cheque.state]:undefined;
+  const conditional=cheque?.state==="held"||cheque?.state==="pending";
+  const invoiceNumbers = cheque&&cheque.state!=="cleared"?cheque.invoices:receipt.invoiceNumber
     ? [receipt.invoiceNumber]
     : [...new Set(allocations.map(({ invoiceNumber }) => invoiceNumber).filter(Boolean))];
+
+  
+  const previewPartial = false;
+
+  const previewStatus = String(receipt.status ?? "draft");
+
+  const previewStatusColor =
+    cheque?.state==="held"?"bg-blue-100 border-blue-300 text-blue-800"
+    : cheque?.state==="pending"?"bg-amber-100 border-amber-300 text-amber-900"
+    : previewStatus === "cancelled"
+      ? "bg-red-100 border-red-300 text-red-800"
+    : previewPartial
+      ? "bg-orange-100 border-orange-400 text-orange-900"
+    : previewStatus === "paid" ||
+      (true && previewStatus === "issued")
+      ? "bg-green-100 border-green-400 text-green-800"
+    : previewStatus === "issued"
+      ? "bg-yellow-200 border-yellow-400 text-yellow-900"
+    : "bg-slate-100 border-slate-300 text-slate-700";
 
   const statusLabels = {
     draft: isAR ? "مسودة" : "Draft",
@@ -287,8 +314,10 @@ export default function ReceiptPrint() {
 
 
         {stamp.error && <span role="alert" className="text-sm text-red-700">{stamp.error}</span>}
-        <span className="print:hidden rounded-full border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800">
-          {isAR ? "حالة السند" : "Receipt status"}{": "}{statusLabels[receipt.status ?? "draft"]}
+        <span
+          className={"print:hidden inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap " + previewStatusColor}
+        >
+          {isAR ? "حالة السند" : "Receipt status"}{": "}{chequeLabel??statusLabels[receipt.status ?? "draft"]}
         </span>
         <PrintPreviewOptions isAR={isAR} onPrint={() => {
             const previousTitle = document.title;
@@ -300,6 +329,8 @@ export default function ReceiptPrint() {
               document.title = previousTitle;
             }, 1000);
           }} options={isClient ? [] : [
+          ...(cheque?[{id:"chequeStatus",label:isAR?"إظهار حالة السند":"Show receipt status",checked:showChequeStatus,onChange:setChequeStatus} as const]:[]),
+          ...(conditional?[{id:"chequeClause",label:isAR?"عبارة التحصيل المشروط":"Cheque clearance clause",checked:showChequeClause,onChange:setChequeClause} as const]:[]),
           ...(brandingAccess.logo ? [{ id: "logo", label: isAR ? "الشعار" : "Logo", checked: showLogo, onChange: setShowLogo } as const] : []),
           ...(brandingAccess.watermark && settings.showWatermark ? [{ id: "watermark", label: isAR ? "الخلفية" : "Watermark", checked: showWatermark, onChange: setShowWatermark } as const] : []),
           ...(settings.showStampOnReceipts ? [{ id: "stamp", label: isAR ? "الختم" : "Stamp", checked: showStamp, onChange: toggleStamp } as const] : []),
@@ -437,7 +468,7 @@ export default function ReceiptPrint() {
                   التاريخ
                 </td>
                 <td className="px-3 py-1.5 font-semibold text-gray-900 text-center border-l border-gray-200">
-                  <bdi dir="ltr">{formatPrintDate(receipt.receiptDate)}</bdi>
+                  <bdi dir="ltr">{formatPrintDate(cheque?.cleared||cheque?.returned||cheque?.deposited||cheque?.received||receipt.receiptDate)}</bdi>
                 </td>
                 <td className="px-3 py-1.5 font-bold text-gray-400 text-left bg-gray-50 tracking-wide">
                   Date
@@ -461,7 +492,7 @@ export default function ReceiptPrint() {
               <tr className="border-b border-dashed border-gray-300">
                 <td className="py-2.5 px-3 text-right" dir="rtl">
                   <span className="font-medium text-gray-800">
-                    {receipt.notes || `استلام مبلغ${receipt.invoiceNumber ? ` مقابل ${receipt.invoiceNumber}` : ""}`}
+                    {cheque?(receipt.notes||"استلام شيك"):receipt.notes || `استلام مبلغ${receipt.invoiceNumber ? ` مقابل ${receipt.invoiceNumber}` : ""}`}
                   </span>
                 </td>
                 <td className="py-2.5 px-3 text-left font-mono font-bold text-gray-800 border-r border-gray-300" dir="ltr">
@@ -471,6 +502,19 @@ export default function ReceiptPrint() {
             </tbody>
           </table>
 
+          {cheque&&<div dir="rtl" className="my-1 border border-gray-300 rounded px-2 py-1 text-xs text-gray-900 break-inside-avoid">
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {showChequeStatus&&<strong>{isAR?"حالة السند":"Receipt status"} · {chequeLabel}</strong>}
+              <span>رقم الشيك <bdi>{cheque.serial}</bdi></span>
+              <span>البنك <bdi>{cheque.bank}</bdi></span>
+              {cheque.received && (cheque.deposited || cheque.returned || cheque.cleared) && <span>{isAR?"الاستلام":"Received"} <bdi dir="ltr">{formatPrintDate(cheque.received)}</bdi></span>}
+              <span>الاستحقاق <bdi dir="ltr">{formatPrintDate(cheque.due)}</bdi></span>
+              {cheque.deposited&&<span>الإيداع <bdi dir="ltr">{formatPrintDate(cheque.deposited)}</bdi></span>}
+              {cheque.cleared&&<span>التحصيل <bdi dir="ltr">{formatPrintDate(cheque.cleared)}</bdi></span>}
+              {cheque.returned&&<strong>تاريخ الارتجاع <bdi dir="ltr">{formatPrintDate(cheque.returned)}</bdi></strong>}
+            </div>
+            {conditional&&showChequeClause&&<p className="mt-1 text-center font-semibold">تم استلام الشيك المذكور أعلاه، ويعتبر السداد نهائيًا بعد تحصيل قيمته من البنك.</p>}
+          </div>}
           <div className="flex justify-between items-center border-t-2 border-double border-gray-700 pt-1.5 mt-0">
             <span className="font-black text-sm text-gray-800">Grand Total / الإجمالي الكلي</span>
             <span className="font-black font-mono text-lg text-gray-900">

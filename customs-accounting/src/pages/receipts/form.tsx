@@ -1,8 +1,10 @@
+import { useReceiptDateChoice } from "@/components/receipt-date-choice";
+import { ChequePanel,chequeUUID,chequeRequest,todayQatar } from "@/pages/receipts/cheques";
 import { openPrintPreview } from "@/lib/open-print-preview";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { reportLedgerHealth } from "@/lib/ledger-health";
-import { invoiceQueryId, invoiceReceiptAmount } from "@/lib/invoice-receipt-link";
-import { useEffect, useRef, useState } from "react";
+import { invoiceQueryId } from "@/lib/invoice-receipt-link";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes";
 import { useLocation, useParams, Link } from "wouter";
 import { Controller, useForm } from "react-hook-form";
@@ -24,7 +26,7 @@ import {
   getListInvoicesQueryKey,
   getGetInvoiceQueryKey,
 } from "@workspace/api-client-react";
-import { formatCurrency, dateInputProps } from "@/lib/utils";
+import { defaultDueAfterWeek, formatCurrency, dateInputProps } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import { useLanguage } from "@/lib/language-context";
 import { ArrowRight, ArrowLeft, Save, Printer } from "lucide-react";
@@ -76,8 +78,15 @@ function receiptFormValues(receipt: Receipt): ReceiptFormValues {
     paymentMethod: receipt.paymentMethod,
     status: receipt.status,
     notes: receipt.notes ?? "",
-    receiptDate: receipt.receiptDate,
+    receiptDate: (receipt as any).cheque?.received ?? receipt.receiptDate,
   };
+}
+
+type ReceiptBalance = {id:number;remaining:number;partiallyPaid:boolean;receiptDrafts:{id:number;number:string;cents:number}[]};
+function receiptChoice(row?:ReceiptBalance){
+  const drafts=row?.receiptDrafts??[];
+  const cents=Math.round((row?.remaining??0)*100)-drafts.reduce((sum,d)=>sum+Math.max(0,d.cents),0);
+  return {drafts,amount:Math.max(0,cents)/100,openId:cents<=0?drafts[0]?.id:undefined};
 }
 
 export default function ReceiptForm() {
@@ -89,16 +98,25 @@ export default function ReceiptForm() {
     request: { cache: "no-store" },
   });
 
+  const [startDraft,setStartDraft]=useState(false);
+  const [editing,setEditing]=useState<Receipt|null>(null);
   if (id && !receipt) {
     return isPending
       ? <p role="status">{lang === "ar" ? "جارٍ تحميل سند القبض…" : "Loading receipt…"}</p>
       : <p role="alert">{lang === "ar" ? "تعذّر تحميل سند القبض" : "Could not load receipt"}</p>;
   }
 
+  if(editing&&editing.id===receiptId)return <ReceiptEditor key={receiptId} existing={editing} startDraft={startDraft}/>;
+  if(id&&receipt&&(receipt as any).cheque)return <div className="space-y-4">
+    <Link href="/receipts">{lang==="ar"?"العودة إلى سندات القبض":"Back to receipts"}</Link>
+    <h1 className="text-xl font-bold">{lang==="ar"?"سند قبض":"Receipt"} · {receipt.receiptNumber}</h1>
+    <Button onClick={()=>setEditing(receipt)}>{lang==="ar"?"تعديل بيانات الشيك والسند":"Edit cheque and receipt"}</Button>
+    <ChequePanel onDraft={()=>{setStartDraft(true);setEditing(receipt)}} key={receiptId} show receiptId={receiptId}/>
+  </div>;
   return <ReceiptEditor key={id ?? "new"} existing={id ? receipt : undefined} />;
 }
 
-function ReceiptEditor({ existing }: { existing?: Receipt }) {
+function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;startDraft?:boolean }) {
   const [, setLocation] = useLocation();
   const isEdit = Boolean(existing);
   const receiptId = existing?.id ?? 0;
@@ -106,7 +124,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
   const initializedInvoiceId = useRef<number | null>(null);
   const { data: clients } = useListClients();
   const { data: invoices } = useListInvoices();
-  const { data: linkedInvoice } = useGetInvoice(invoiceIdFromUrlNumber, {
+  const { data: linkedInvoice, isError: invoiceLoadFailed } = useGetInvoice(invoiceIdFromUrlNumber, {
     query: { queryKey: getGetInvoiceQueryKey(invoiceIdFromUrlNumber), enabled: !isEdit && invoiceIdFromUrlNumber > 0 },
   });
   const receiptQueryKey = getGetReceiptQueryKey(receiptId);
@@ -116,6 +134,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
     showToast({ ...message, duration: 3000 });
   const { lang } = useLanguage();
   const isAR = lang === "ar";
+  const paymentDates = useReceiptDateChoice(isAR);
   const tr = (ar: string, en: string) => (isAR ? ar : en);
 
   const [allocationDraft, setAllocationDraft] = useState<ReceiptFormValues | null>(null);
@@ -167,22 +186,84 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
       paymentMethod: "cash",
       status: "draft",
       notes: "",
-      receiptDate: new Date().toISOString().split("T")[0],
+      receiptDate: todayQatar(),
     },
   });
 
+  const selectedMethod=watch("paymentMethod");
+  const original=(existing as any)?.cheque;
+  const tracking=selectedMethod==="check"&&(!existing||existing.status==="draft"||!!original);
+  const [bank,setBank]=useState<string>(original?.bank??"");
+  const [serial,setSerial]=useState<string>(original?.serial??"");
+  const [manualChequeDue,setDue]=useState<string|null>(original?.due ?? null);
+  const due = manualChequeDue ?? defaultDueAfterWeek(watch("receiptDate") || "");
+  const [deposited,setDeposited]=useState<string>(original?.deposited??(original?.returned?original.received:todayQatar()));
+  const [chequeState,setChequeState]=useState<string>(startDraft?"draft":original?.state??(existing?.paymentMethod==="check"?"draft":"held"));
+  const blank=tracking&&chequeState==="draft";
+  const pending=!blank&&chequeState!=="held"&&!(chequeState==="returned"&&original?.returned&&!original.deposited);
+  const finalState=chequeState==="cleared"||chequeState==="returned";
+  const [finalDate,setFinalDate]=useState<string>(original?.cleared||original?.returned||todayQatar());
+  const [keepPlan,setKeepPlan]=useState(true);
+  const chequeRef=useRef("");
   const { markChangesSaved } = useUnsavedChanges(isDirty, isAR);
 
-  async function issueReceipt(receiptId: number) {
+  async function issueReceipt(receiptId: number, updateReceiptDate: boolean) {
     return customFetch<{
       id: number; clientId: number; clientName: string; invoiceId: number | null;
       invoiceNumber: string | null; amount: number; paymentMethod: "cash" | "transfer" | "check";
       notes: string | null; receiptDate: string; status: "issued";
-    }>(`/api/receipts/${receiptId}/issue`, { method: "POST", responseType: "json" });
+    }>(`/api/receipts/${receiptId}/issue?updateReceiptDate=${updateReceiptDate}`, { method: "POST", responseType: "json" });
   }
 
+  const balances = useQuery({
+    queryKey: [...getListInvoicesQueryKey(), "receipt-outstanding-balances-with-drafts"],
+    queryFn: async ({signal}):Promise<ReceiptBalance[]> => {
+      const response = await fetch(`${import.meta.env.VITE_API_BASE_URL || ""}/api/invoices?paymentSummaries=1&receiptDrafts=1`, {
+        signal, cache:"no-store", headers:{Authorization:"Bearer "+sessionStorage.getItem("auth_token")}
+      });
+      if(!response.ok)throw new Error("Cannot load invoice balances");
+      return response.json();
+    },
+    staleTime:0,refetchOnMount:"always",retry:1,
+  });
+  const byId = useMemo(()=>new Map((balances.data ?? []).map(row=>[Number(row.id),row] as const)),[balances.data]);
+  const linkedChoice=receiptChoice(byId.get(invoiceIdFromUrlNumber));
+  const linkedBalance=linkedChoice.amount;
+  const selectedId=Number(watch("invoiceId")||0);
+  const selectedChoice=receiptChoice(byId.get(selectedId));
+  const [historyOpen,setHistoryOpen]=useState(false);
+  useEffect(()=>setHistoryOpen(false),[selectedId,receiptId]);
+  const events=useQuery({
+    queryKey:["receipts","invoice-receipt-events",selectedId],enabled:historyOpen && selectedId>0,staleTime:0,retry:1,
+    queryFn:async({signal})=>{
+      const res=await fetch(`${import.meta.env.VITE_API_BASE_URL||""}/api/invoices/${selectedId}/payment-history?receiptEvents=1`,
+        {signal,cache:"no-store",headers:{Authorization:"Bearer "+sessionStorage.getItem("auth_token")}});
+      if(!res.ok)throw new Error("Receipt events unavailable");
+      return res.json() as Promise<{receiptId:number;receiptNumber:string;date:string|number;kind:string;cents:number;beforeCents?:number}[]>;
+    }
+  });
+  const eventNames:Record<string,string>={
+    draft:tr("مسودة سند","Draft receipt"),paid:tr("قبض","Received payment"),amount:tr("تعديل المبلغ","Amount changed"),
+    link:tr("ربط السند","Linked receipt"),cancel:tr("إلغاء","Cancelled"),trash:tr("نقل للسلة","Moved to trash"),
+    cancelledRecord:tr("سند ملغى","Cancelled receipt"),apply:tr("تخصيص دفعة","Allocated"),release:tr("إعادة للرصيد","Released"),
+    received:tr("استلام شيك","Cheque received"),deposited:tr("إيداع شيك","Deposited"),cleared:tr("تحصيل شيك","Cleared"),returned:tr("ارتجاع شيك","Returned")
+  };
+  const openOtherReceipt=(path:string)=>{
+    const values=getValues();
+    if(!isEdit&&!values.invoiceId&&!values.amount&&!values.notes&&values.paymentMethod==="cash"&&values.status==="draft"&&
+       values.receiptDate===todayQatar()&&!bank&&!serial)markChangesSaved();
+    setLocation(path);
+  };
+  useEffect(()=>{
+    if(!isEdit && !isDirty && !initializedInvoiceId.current && linkedInvoice?.status==="issued" &&
+      !balances.isFetching&&!balances.isError&&linkedChoice.openId&&invoiceIdFromUrlNumber)
+      setLocation(`/receipts/${linkedChoice.openId}/edit`,{replace:true});
+  },[isEdit,isDirty,linkedInvoice?.status,balances.isFetching,balances.isError,linkedChoice.openId,invoiceIdFromUrlNumber,setLocation]);
+  const originalInvoiceId = Number(existing?.invoiceId || 0);
+  const isOriginal = (id:number) => isEdit && id>0 && id===originalInvoiceId;
+  const canCollect = (id:number) => !balances.isError && (byId.get(id)?.remaining ?? 0)>0;
   useEffect(() => {
-    if (isEdit || !invoiceIdFromUrlNumber || !linkedInvoice || initializedInvoiceId.current === invoiceIdFromUrlNumber || isDirty) return;
+    if (isEdit || !invoiceIdFromUrlNumber || !linkedInvoice || linkedInvoice.status!=="issued" || !linkedBalance || linkedBalance<=0 || balances.isFetching || balances.isError || initializedInvoiceId.current === invoiceIdFromUrlNumber || isDirty) return;
     initializedInvoiceId.current = invoiceIdFromUrlNumber;
 
     const linkedClient = (clients ?? []).find(
@@ -202,24 +283,16 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
       "",
       { shouldValidate: true }
     );
-    setValue("amount", (() => {
-      const query = new URLSearchParams(window.location.hash.split("?")[1] ?? window.location.search);
-      const remaining = Number(query.get("remaining"));
-      return Number.isFinite(remaining) && remaining > 0 ? remaining : invoiceReceiptAmount(linkedInvoice);
-    })(), { shouldValidate: true });
-  }, [invoiceIdFromUrlNumber, isEdit, linkedInvoice, clients?.length, setValue, isDirty]);
+    setValue("amount", linkedBalance, { shouldValidate:true });
+  }, [invoiceIdFromUrlNumber,isEdit,linkedInvoice,clients?.length,setValue,isDirty,linkedBalance,balances.isFetching,balances.isError]);
 
   const selectedClientId = watch("clientId");
-
-  // Filter invoices by selected client
-    const effectiveClientId =
-      selectedClientId || watch("clientId") || existing?.clientId;
-
-    const clientInvoices = (invoices ?? []).filter(
-      (inv) =>
-        Number(inv.clientId) === Number(effectiveClientId) &&
-        inv.status !== "cancelled"
-    );
+  const effectiveClientId = selectedClientId || existing?.clientId;
+  const clientInvoices = (invoices ?? []).filter(inv =>
+    Number(inv.clientId) === Number(effectiveClientId) &&
+    ((inv.status === "issued" && canCollect(Number(inv.id))) ||
+      (isOriginal(Number(inv.id)) && (inv.status === "issued" || inv.status === "paid")))
+  );
   useEffect(() => {
     if (!existing || !isEdit || isDirty) return;
 
@@ -272,8 +345,23 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
   }
 
   const onSubmit = async (data: ReceiptFormValues) => {
-    if (!isEdit && data.clientId && !data.invoiceId && data.status === "issued") {
-      allocationRequestId.current ||= crypto.randomUUID();
+    if(data.invoiceId && !isOriginal(Number(data.invoiceId)) &&
+      (balances.isFetching || !canCollect(Number(data.invoiceId)) || !clientInvoices.some(i=>Number(i.id)===Number(data.invoiceId)))) {
+      toast({title:tr("راجع المتبقي على الفاتورة قبل الحفظ","Check the invoice balance before saving"),variant:"destructive"});
+      return;
+    }
+    if(data.invoiceId && !isOriginal(Number(data.invoiceId)) && data.status!=="cancelled" &&
+       Number(data.amount)>receiptChoice(byId.get(Number(data.invoiceId))).amount){
+      toast({title:tr("المبلغ أكبر من المتاح بعد المسودات","Amount exceeds available balance after drafts"),variant:"destructive"});
+      return;
+    }
+    if(blank)data={...data,status:"draft"};
+    if(tracking&&!blank&&(!bank.trim()||!serial.trim()||!due||!data.receiptDate||!data.clientId||(pending&&!deposited))){
+      toast({title:tr("أكمل بيانات الشيك والعميل والتواريخ","Complete cheque, client and date fields"),variant:"destructive"});
+      return;
+    }
+    if (data.clientId && !data.invoiceId && ((tracking&&!blank&&!(original&&keepPlan&&Number(data.clientId)===Number(existing?.clientId)))||(!isEdit&&data.status === "issued"))) {
+      allocationRequestId.current ||= chequeUUID();
       setAllocationSelection([]);
       setAllocationDraft(data);
       return;
@@ -293,8 +381,40 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
           description: tr("اختر عميل الفاتورة أو اربط سند القبض بفاتورة العميل المحدد.", "Select the invoice customer or link a different invoice."), variant: "destructive" });
         return;
       }
+      if(tracking&&(!blank||original)&&data.paymentMethod==="check"){
+        if(original&&chequeState!==original.state&&(blank||original.state==="cleared")&&!window.confirm(tr("سيتم عكس أي قبض سابق وإزالة التوزيع القديم. هل تريد المتابعة؟","Reverse any previous posting and remove the old allocation?")))return;
+        try{
+          if(finalState&&!window.confirm(chequeState==="cleared"?
+            tr("هل تأكدت من تحصيل قيمة الشيك في البنك؟ سيتم احتساب المبلغ الآن.","Has the bank cleared this cheque? This will post the amount."):
+            tr("هل تؤكد تسجيل الشيك كمرتجع؟","Confirm returned cheque?")))return;
+          chequeRef.current ||= chequeUUID();
+          const saved=await chequeRequest<{id:number;receiptId:number}>({action:original?"revise":existing?"registerDraft":"create",revision:original?.revision,asDraft:blank,keepPlan,invoiceId:data.invoiceId?Number(data.invoiceId):null,ref:chequeRef.current,clientId:Number(data.clientId),
+            ...(existing?{draft:{id:existing.id,number:existing.receiptNumber,clientId:Number(existing.clientId),
+              invoiceId:existing.invoiceId??null,amount:Number(existing.amount),method:existing.paymentMethod,
+              date:existing.receiptDate,notes:existing.notes??""}}:{}),
+            amount:Number(data.amount),notes:data.notes,received:data.receiptDate,due,bank,serial,deposited:pending?deposited:null,finish:finalState?chequeState:null,date:finalDate,
+            lines:data.invoiceId?[{invoiceId:Number(data.invoiceId),cents:Math.round(Number(data.amount)*100)}]:lines||[]});
+          setAllocationDraft(null);
+          markChangesSaved();
+          reset(data);
+          void queryClient.invalidateQueries();
+          if(blank){toast({title:tr("تم حفظ المسودة","Draft saved")});setLocation("/receipts");return;}
+          toast({title:tr("تم تسجيل الشيك","Cheque registered")+" CH-"+saved.id});
+          setLocation("/receipts/dashboard/cheques");
+          try {await openPrintPreview("#/receipts/"+saved.receiptId+"/print");}
+          catch {toast({title:tr("تم الحفظ. اطبع السند من سجل الشيكات","Saved. Print from the cheque register.")});}
+        }catch(e){
+          setAllocationDraft(null);
+          toast({title:String(e),variant:"destructive"});
+        }
+        return;
+      }
       if (data.status === "issued" && !(await confirmLinkedAmount(data, isEdit ? `/api/receipts/${receiptId}` : "/api/receipts"))) return;
+      const updateReceiptDate = existing?.status === "draft" && data.status === "issued"
+        ? await paymentDates.ask(data.receiptDate,data.paymentMethod) : false;
+      if(updateReceiptDate === null)return;
       const payload = {
+        updateReceiptDate,
         clientId: Number(data.clientId),
         clientName: data.clientName?.trim() || null,
         invoiceId: data.invoiceId ? Number(data.invoiceId) : null,
@@ -335,13 +455,14 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
       window.dispatchEvent(new Event("ledger-receipt-saved"));
       if (JSON.stringify(getValues()) === submittedReceiptSnapshot) {
         markChangesSaved();
-        reset({ ...submittedReceiptValues, status: saved.status ?? data.status });
+        reset({ ...submittedReceiptValues, receiptDate: saved.receiptDate || data.receiptDate, status: saved.status ?? data.status });
       }
 
       toast({
         title: tr("تم الحفظ", "Saved"),
         description: isEdit ? tr("تم تحديث سند القبض بنجاح", "Receipt updated successfully") : tr("تم إنشاء سند القبض بنجاح", "Receipt created successfully"),
       });
+      if(blank){setLocation("/receipts");return;}
       if (!isEdit && (lines?.length || window.electronAPI?.checkLedgerHealth)) {
         setLocation(`/receipts/${saved.id}/edit`);
       }
@@ -357,6 +478,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
     } catch (err) {
   console.error("Receipt save error:", err);
 
+    if((err as { status?: number })?.status===409)void balances.refetch();
     if (lines?.length && (err as { status?: number })?.status === 409) {
       void available.refetch();
     }
@@ -411,13 +533,18 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
   };
 
   const handleIssue = async () => {
-    if (!isEdit || !receiptId) return;
+    if (tracking || !isEdit || !receiptId) return;
 
     try {
       if (existing && !(await confirmLinkedAmount({
         clientId: Number(existing.clientId), invoiceId: Number(existing.invoiceId), amount: Number(existing.amount),
       }, `/api/receipts/${receiptId}/issue`))) return;
-      const issued = await issueReceipt(receiptId);
+      if (!existing) return;
+      const update = await paymentDates.ask(existing.receiptDate,existing.paymentMethod);
+      if (update === null) return;
+      const issued = await issueReceipt(receiptId,update);
+      if(historyOpen&&selectedId)void events.refetch();
+      void balances.refetch();
       await queryClient.cancelQueries({ queryKey: receiptQueryKey, exact: true });
       queryClient.setQueryData<Receipt>(receiptQueryKey, previous => previous && ({ ...previous, ...issued }));
       void queryClient.invalidateQueries({ queryKey: receiptQueryKey, exact: true });
@@ -451,7 +578,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
 
   const selectedInvoiceNumber =
     watch("invoiceNumber") ||
-    linkedInvoice?.invoiceNumber ||
+    (Number(watch("invoiceId"))===invoiceIdFromUrlNumber ? linkedInvoice?.invoiceNumber : "") ||
     clientInvoices.find(
       (inv) => Number(inv.id) === Number(watch("invoiceId"))
     )?.invoiceNumber ||
@@ -477,6 +604,17 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
     }
   }
 
+  if (!isEdit && invoiceIdFromUrlNumber && !initializedInvoiceId.current &&
+      (!linkedInvoice || linkedInvoice.status!=="issued" || balances.isFetching || !canCollect(invoiceIdFromUrlNumber))) {
+    return <div className="space-y-3 p-4" role="status">
+      <p>{invoiceLoadFailed||balances.isError ? tr("تعذر تحميل رصيد الفاتورة","Could not load invoice balance") :
+        !linkedInvoice||balances.isFetching ? tr("جارٍ التحقق من الرصيد…","Checking balance…") :
+        linkedInvoice.status==="draft" ? tr("يجب إصدار الفاتورة أولًا","Issue the invoice first") :
+        tr("لا يوجد مبلغ مستحق للقبض على هذه الفاتورة","No outstanding amount on this invoice")}</p>
+      <Link className="underline" href="/invoices">{tr("العودة إلى الفواتير","Back to invoices")}</Link>
+    </div>;
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -500,6 +638,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
         </div>
       </div>
 
+      {paymentDates.dialog}
       <Dialog open={allocationDraft !== null} onOpenChange={(open) => {
         if (!open && !allocationBusy) setAllocationDraft(null);
       }}>
@@ -548,7 +687,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
               });
             }
           )}
-          className="space-y-6"
+          className="space-y-6 pb-24"
         >
         <div className="bg-card rounded-2xl border border-border p-6 space-y-5">
           {/* Client */}
@@ -558,18 +697,14 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
               key={watch("clientId") || linkedInvoice?.clientId || "empty-client"}
               value={String(watch("clientId") || linkedInvoice?.clientId || "")}
               onValueChange={(v) => {
-                const selectedClient = (clients ?? []).find((c) => String(c.id) === v);
-
-                setValue("clientId", Number(v), { shouldValidate: true, shouldDirty: true });
-
-                if (!isEdit) {
-                  setValue("clientName", selectedClient?.name || "", { shouldValidate: true, shouldDirty: true });
-                }
-
-                if (!isEdit) {
-                  setValue("invoiceId", null);
-                  setValue("invoiceNumber", "", { shouldDirty: true });
-                }
+                if(!v || Number(v)===Number(effectiveClientId))return;
+                const selectedClient = (clients ?? []).find(c=>String(c.id)===v);
+                if(!selectedClient)return;
+                if(getValues("invoiceId"))setValue("amount",0,{shouldDirty:true});
+                setValue("clientId", Number(v), { shouldValidate:true,shouldDirty:true });
+                setValue("clientName",selectedClient.name||"",{shouldDirty:true});
+                setValue("invoiceId",null,{shouldDirty:true});
+                setValue("invoiceNumber","",{shouldDirty:true});
               }}
             >
               <SelectTrigger>
@@ -593,30 +728,35 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
           <div className="space-y-2">
             <Label>{tr("الفاتورة", "Invoice")} <span className="text-muted-foreground text-xs">{tr("(اختياري - اتركه فارغاً للدفعة المستقلة)", "(optional - leave empty for an independent payment)")}</span></Label>
             <Select
-              key={watch("invoiceId") || linkedInvoice?.id || "none"}
-              value={String(watch("invoiceId") || linkedInvoice?.id || "none")}
+              key={watch("invoiceId") || "none"}
+              value={String(watch("invoiceId") || "none")}
               onValueChange={(v) => {
-                const inv = v === "none" ? null : Number(v);
-
-                setValue("invoiceId", inv, { shouldValidate: true, shouldDirty: true });
-
-                if (!inv) {
-                  setValue("invoiceNumber", "", { shouldDirty: true });
+                if(!v)return;
+                if(v==="none"){
+                  if(getValues("invoiceId"))setValue("amount",0,{shouldDirty:true});
+                  setValue("invoiceId",null,{shouldDirty:true});
+                  setValue("invoiceNumber","",{shouldDirty:true});
                   return;
                 }
-
-                const invoice = (invoices ?? []).find((i) => Number(i.id) === Number(inv));
-
-                if (invoice) {
-                  setValue("invoiceNumber", invoice.invoiceNumber ?? "", { shouldDirty: true });
-                  setValue("clientId", Number(invoice.clientId), { shouldValidate: true, shouldDirty: true });
-                  setValue("clientName", invoice.clientName || watch("clientName") || "", {
-                    shouldValidate: true,
-                  });
-                  setValue("amount", invoiceReceiptAmount(invoice), { shouldValidate: true, shouldDirty: true });
+                const id=Number(v);
+                const invoice=clientInvoices.find(row=>Number(row.id)===id);
+                if(!invoice || id===Number(getValues("invoiceId")))return;
+                const choice=receiptChoice(byId.get(id));
+                if(!isOriginal(id)&&choice.openId){
+                  openOtherReceipt(`/receipts/${choice.openId}/edit`);
+                  return;
                 }
+                if(isEdit&&!isOriginal(id)&&choice.drafts.length&&choice.amount>0){
+                  openOtherReceipt(`/receipts/new?invoice=${id}&remaining=${choice.amount}`);
+                  return;
+                }
+                const amount=isOriginal(id)?Number(existing?.amount):choice.amount;
+                if(amount==null || !Number.isFinite(amount))return;
+                setValue("invoiceId",id,{shouldValidate:true,shouldDirty:true});
+                setValue("invoiceNumber",invoice.invoiceNumber??"",{shouldDirty:true});
+                setValue("amount",amount,{shouldValidate:true,shouldDirty:true});
               }}
-              disabled={!effectiveClientId && !watch("invoiceId")}
+              disabled={!effectiveClientId || balances.isFetching}
             >
               <SelectTrigger>
                 <SelectValue
@@ -633,11 +773,19 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
                 <SelectItem value="none">{tr("بدون فاتورة (دفعة مستقلة)", "No invoice (independent payment)")}</SelectItem>
                 {clientInvoices.map((inv) => (
                   <SelectItem key={inv.id} value={String(inv.id)}>
-                    {inv.invoiceNumber} - {formatCurrency(inv.total, undefined, lang)} ({inv.status === "paid" ? tr("مدفوعة", "Paid") : inv.status === "issued" ? tr("صادرة", "Issued") : tr("مسودة", "Draft")})
+                    {inv.invoiceNumber} · {inv.status==="paid" ? tr("مدفوعة","Paid") :
+                      byId.get(Number(inv.id))?.partiallyPaid ? tr("مسددة جزئيًا","Partially paid") : tr("صادرة","Issued")}
+                    {byId.has(Number(inv.id)) && !balances.isError &&
+                      " · "+tr("المتبقي","Remaining")+" "+formatCurrency(inv.status==="paid"?0:byId.get(Number(inv.id))!.remaining, undefined, lang)}
+                    {byId.get(Number(inv.id))?.receiptDrafts?.map(d=>
+                      <span key={d.id} className="font-medium text-amber-700 dark:text-amber-400"> · {tr("سند مسودة رقم","Draft receipt no.")} <bdi dir="ltr">{d.number}</bdi></span>)}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {balances.isError && <button type="button" className="text-sm text-red-600 underline" onClick={()=>void balances.refetch()}>
+              {tr("تعذر تحميل الأرصدة، اضغط لإعادة المحاولة","Could not load balances. Retry")}
+            </button>}
           </div>
 
           {/* Amount + Date */}
@@ -655,7 +803,7 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
             </div>
 
             <div className="space-y-2">
-              <Label>{tr("تاريخ السند", "Receipt date")} <span className="text-destructive">*</span></Label>
+              <Label>{tracking&&!blank?tr("تاريخ استلام الشيك","Cheque received on"):tr("تاريخ السند", "Receipt date")} <span className="text-destructive">*</span></Label>
               <Input type="date" {...dateInputProps(lang)} {...register("receiptDate")} />
               {errors.receiptDate && <p className="text-destructive text-xs">{errors.receiptDate.message}</p>}
             </div>
@@ -669,7 +817,10 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
                 name="paymentMethod"
                 control={control}
                 render={({ field }) => (
-                  <Select value={field.value} onValueChange={field.onChange}>
+                  <Select disabled={!!original} value={field.value} onValueChange={method=>{
+                    if(method!==field.value)setChequeState("held");
+                    field.onChange(method);
+                  }}>
                     <SelectTrigger id="receipt-paymentMethod" ref={field.ref} onBlur={field.onBlur}>
                       <SelectValue>
                         {PAYMENT_METHOD_LABELS[field.value]?.[lang]}
@@ -688,7 +839,16 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
               />
             </div>
 
-            <div className="space-y-2">
+            {tracking?<div className="space-y-2">
+              <Label htmlFor="cheque-state">{tr("حالة السند","Receipt status")}</Label>
+              <select id="cheque-state" className="w-full rounded-md border bg-background p-2" value={chequeState} onChange={e=>setChequeState(e.target.value)}>
+                <option value="draft">{tr("مسودة","Draft")}</option>
+                <option value="held">{tr("شيك مستلم","Cheque held")}</option>
+                <option value="pending">{tr("تحت التحصيل","Pending clearance")}</option>
+                <option value="cleared">{tr("مقبوض","Cleared")}</option>
+                <option value="returned">{tr("شيك مرتجع","Returned cheque")}</option>
+              </select>
+            </div>:<div className="space-y-2">
               <Label htmlFor="receipt-status">{tr("حالة السند", "Receipt status")} <span className="text-destructive">*</span></Label>
               <Controller
                 name="status"
@@ -711,15 +871,83 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
                   </Select>
                 )}
               />
-            </div>
+            </div>}
           </div>
+          {tracking&&!blank&&<fieldset className="grid gap-3 rounded-xl border border-amber-400 p-4 sm:grid-cols-2">
+            <legend>{tr("بيانات الشيك","Cheque details")}</legend>
+            {original&&!watch("invoiceId")&&Number(selectedClientId)===Number(existing?.clientId)&&<label className="col-span-full flex items-center gap-2">
+              <input type="checkbox" checked={keepPlan} onChange={e=>setKeepPlan(e.target.checked)}/>
+              {tr("الاحتفاظ بالتوزيع الحالي","Keep current allocation")} {original.invoices?.join(" · ")}
+            </label>}
+            <label>{tr("البنك","Bank")}<Input required maxLength={100} value={bank} onChange={e=>setBank(e.target.value)}/></label>
+            <label>{tr("رقم الشيك","Cheque number")}<Input required maxLength={60} value={serial} onChange={e=>setSerial(e.target.value)}/></label>
+            <label>{tr("تاريخ الاستحقاق","Due date")}<Input required type="date" value={due} onChange={e=>setDue(e.target.value)}/></label>
+            {pending&&<label>{tr("تاريخ الإيداع","Deposit date")}<Input required type="date" max={todayQatar()} value={deposited} onChange={e=>setDeposited(e.target.value)}/></label>}
+            {finalState&&<label>{chequeState==="cleared"?tr("تاريخ التحصيل","Clearance date"):tr("تاريخ الارتجاع","Return date")}<Input required type="date" min={pending?deposited:watch("receiptDate")} max={todayQatar()} value={finalDate} onChange={e=>setFinalDate(e.target.value)}/></label>}
+            <p className="col-span-full text-sm">{tr("يتبع تاريخ السند آخر حركة للشيك. يُحتسب المبلغ عند تأكيد التحصيل فقط.","The voucher date follows the latest cheque movement. Only confirmed clearance posts payment.")}</p>
+          </fieldset>}
 
+          {isEdit&&!tracking&&selectedMethod==="check"&&<p className="text-amber-700">{tr("هذا السند مقبوض أو ملغى. حالات الشيك متاحة عند إنشاء سند أو تعديل مسودة.","For cheque tracking, use a new receipt or a draft.")}</p>}
           {/* Notes */}
           <div className="space-y-2">
             <Label>{tr("ملاحظات", "Notes")}</Label>
             <Textarea placeholder={tr("أي ملاحظات إضافية...", "Any additional notes...")} rows={3} {...register("notes")} />
           </div>
         </div>
+
+        {selectedId>0 && (
+          <section className="overflow-hidden rounded-2xl border border-border bg-card text-card-foreground shadow-sm">
+            <button type="button" aria-expanded={historyOpen} aria-controls="receipt-history-content"
+              onClick={()=>setHistoryOpen(open=>!open)}
+              className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-4 text-start hover:bg-muted/40 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2">
+              <span className="flex flex-wrap items-center gap-2 font-semibold">
+                {tr("سجل أحداث الفاتورة والسندات","Invoice and receipt history")}
+                <bdi dir="ltr" className="rounded-md bg-muted px-2 py-1 text-xs font-medium">{selectedInvoiceNumber}</bdi>
+              </span>
+              <span className="flex items-center gap-2 text-sm font-medium text-primary">
+                {historyOpen?tr("طي السجل","Collapse"):tr("عرض السجل","Expand")}
+                <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8"
+                  className={`h-4 w-4 transition-transform ${historyOpen?"rotate-180":""}`}>
+                  <path d="m5 8 5 5 5-5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+            </button>
+            {!balances.isError && byId.has(selectedId) && (
+              <dl className="mx-5 mb-4 grid gap-2 rounded-xl bg-muted/40 p-3 text-sm sm:grid-cols-3">
+                {[
+                  {label:tr("المتبقي على الفاتورة","Outstanding"),value:byId.get(selectedId)!.remaining,color:"text-foreground"},
+                  {label:tr("إجمالي المسودات","Draft total"),value:selectedChoice.drafts.reduce((n,d)=>n+d.cents,0)/100,color:"text-amber-700 dark:text-amber-400"},
+                  {label:tr("المتاح لسند جديد","Available for a new receipt"),value:selectedChoice.amount,color:"text-blue-700 dark:text-blue-400"}
+                ].map(item=><div key={item.label} className="flex flex-wrap items-center justify-between gap-1 px-2 sm:flex-col sm:items-start">
+                  <dt className="text-xs text-muted-foreground">{item.label}</dt>
+                  <dd className={`font-semibold tabular-nums ${item.color}`}><bdi dir="ltr">{formatCurrency(item.value,undefined,lang)}</bdi></dd>
+                </div>)}
+              </dl>
+            )}
+            <div hidden={!historyOpen} id="receipt-history-content" className="space-y-3 border-t px-5 py-4">
+              {selectedChoice.drafts.map(d=><div key={d.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span>{tr("سند مسودة رقم","Draft receipt no.")} <bdi dir="ltr" className="font-medium">{d.number}</bdi> · <bdi dir="ltr">{formatCurrency(d.cents/100,undefined,lang)}</bdi></span>
+                {d.id===receiptId?<span className="text-muted-foreground">{tr("السند الحالي","Current receipt")}</span>:
+                <button type="button" className="rounded-lg border px-3 py-1 text-blue-700 dark:text-blue-300" onClick={()=>openOtherReceipt(`/receipts/${d.id}/edit`)}>{tr("فتح المسودة","Open draft")}</button>}
+              </div>)}
+              {isEdit&&selectedChoice.drafts.length>0&&selectedChoice.amount>0&&!balances.isError&&<button type="button" className="rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground" onClick={()=>openOtherReceipt(`/receipts/new?invoice=${selectedId}&remaining=${selectedChoice.amount}`)}>
+                {tr("سند جديد بالباقي","New receipt for balance")}
+              </button>}
+              {events.isError?<button type="button" className="text-sm text-red-600" onClick={()=>void events.refetch()}>{tr("تعذر تحميل الأحداث، اضغط للمحاولة","History unavailable. Retry")}</button>:
+              events.data?.length?<div className="max-h-48 overflow-auto rounded-lg border">
+                <table className="w-full text-start text-xs">
+                  <thead className="sticky top-0 bg-muted"><tr>{[tr("التاريخ","Date"),tr("الحدث","Event"),tr("رقم السند","Receipt"),tr("المبلغ","Amount")].map(h=><th className="p-2 text-start" key={h}>{h}</th>)}</tr></thead>
+                  <tbody>{events.data.map((e,index)=><tr className="border-t" key={index}>
+                    <td className="whitespace-nowrap p-2"><bdi dir="ltr">{new Date(e.date).toLocaleDateString("en-GB",{timeZone:"Asia/Qatar"})}</bdi></td>
+                    <td className={`p-2 font-medium ${["cancel","cancelledRecord","returned","trash"].includes(e.kind)?"text-red-600":["paid","cleared","apply"].includes(e.kind)?"text-green-700 dark:text-green-400":""}`}>{eventNames[e.kind]||e.kind}</td>
+                    <td className="p-2"><bdi dir="ltr">{e.receiptNumber}</bdi></td>
+                    <td className="whitespace-nowrap p-2"><bdi dir="ltr">{e.beforeCents!=null&&e.beforeCents!==e.cents?formatCurrency(e.beforeCents/100,undefined,lang)+" → ":""}{formatCurrency(e.cents/100,undefined,lang)}</bdi></td>
+                  </tr>)}</tbody>
+                </table>
+              </div>:<p className="text-sm text-muted-foreground">{events.isFetching?tr("جارٍ التحميل…","Loading…"):tr("لا توجد حركات سندات سابقة","No earlier receipt events")}</p>}
+            </div>
+          </section>
+        )}
 
         {/* Action bar */}
         <div className="fixed bottom-6 right-6 left-6 md:right-[18rem] flex gap-3 justify-end z-10">
@@ -734,9 +962,9 @@ function ReceiptEditor({ existing }: { existing?: Receipt }) {
             className="gap-2 shadow-lg shadow-primary/20"
           >
             <Save className="w-4 h-4" />
-            {isSubmitting ? tr("جارٍ الحفظ...", "Saving...") : isEdit ? tr("تحديث السند", "Update receipt") : tr("حفظ وطباعة", "Save and print")}
+            {isSubmitting ? tr("جارٍ الحفظ...", "Saving...") : blank ? tr("حفظ المسودة","Save draft") : tracking ? tr("حفظ السند وطباعته","Save and print receipt") : isEdit ? tr("تحديث السند", "Update receipt") : tr("حفظ وطباعة", "Save and print")}
           </Button>
-          {isEdit && watch("status") === "draft" && (
+          {isEdit && !tracking && watch("status") === "draft" && (
             <Button
               type="button"
               disabled={isSubmitting}

@@ -1,3 +1,4 @@
+import { ChequeSummary } from "@/pages/receipts/cheques";
 import { PrintStampSizeCounter, usePrintLogoAdjustment } from "@/components/print-logo-adjustment";
 import { usePrintStampSize } from "@/lib/use-print-stamp-size";
 import { getPrintBrandingAccess } from "@/lib/print-branding-access";
@@ -360,7 +361,7 @@ export default function ClientStatement() {
               {client.email && <p className="text-sm text-gray-500">{client.email}</p>}
               {client.phone && <p className="text-sm text-gray-500">☎ {client.phone}</p>}
 
-              <InvoiceStatusCaption value={invoiceStatus} />
+              {!asOf && <InvoiceStatusCaption value={invoiceStatus} />}
               {asOf && (
                 <p className="mt-2 text-xs text-gray-600">
                   {isAR ? "حتى تاريخ" : "Through date"} <bdi dir="ltr">{formatPrintDate(asOf)}</bdi>
@@ -429,6 +430,7 @@ export default function ClientStatement() {
          
         {/* ══ TRANSACTIONS TABLE ══════════════════════════════════════════ */}
         <div className="px-6 pt-4" style={{ position: "relative", zIndex: 1 }}>
+          {!asOf && <ChequeSummary clientId={clientId} balance={!fromDate&&!toDate&&!search&&(!invoiceStatus||invoiceStatus==="issued")?filteredBalance:undefined}/>}
           <table className="w-full table-auto text-sm border-collapse">
             <thead>
               <tr className="border-y-2 border-gray-700 bg-gray-100">
@@ -509,20 +511,6 @@ export default function ClientStatement() {
                   </tr>
                 ))
               )}
-              {/* Filler rows */}
-              {rows.length < 8 &&
-                Array.from({ length: Math.max(0, 8 - rows.length) }).map((_, i) => (
-                  <tr key={`empty-${i}`} className="border-b border-dashed border-gray-200">
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                    <td className="py-3 px-2" />
-                  </tr>
-                ))}
             </tbody>
           </table>
         </div>
