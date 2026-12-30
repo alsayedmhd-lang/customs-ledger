@@ -525,13 +525,9 @@ export default function InvoicesList() {
         <div className="flex flex-wrap items-center gap-2">
           <TableExport storageKey="invoices" title={t("invoices")} filters={exportFilters}
             rows={filtered} columns={exportColumns} lang={lang} fromDate={fromDate} toDate={toDate} showAmounts={showAmounts} />
-          <button
+          <button data-ledger-action="amount"
             onClick={() => setShowAmounts((value) => !value)}
-            className={`flex items-center gap-1.5 px-3 py-2.5 rounded-xl border text-xs font-medium transition-all ${
-              showAmounts
-                ? "bg-card border-border text-muted-foreground hover:bg-muted/40"
-                : "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-400"
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${showAmounts ? "bg-white/90 dark:bg-white/10 border-border text-slate-700 dark:text-white hover:bg-white dark:hover:bg-white/20" : "bg-amber-100 dark:bg-white/10 border-amber-200 dark:border-border text-amber-800 dark:text-white hover:bg-amber-200 dark:hover:bg-white/20"}`}
           >
             {showAmounts ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
             {showAmounts ? tr("إخفاء الأرقام", "Hide numbers") : tr("إظهار الأرقام", "Show numbers")}
@@ -548,12 +544,12 @@ export default function InvoicesList() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      <div data-ledger-grid="invoice" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {invoiceStatusStats.map((stat) => {
           const Icon = stat.icon;
 
           return (
-            <motion.div
+            <motion.div data-ledger-tile="invoice" data-ledger-tone={stat.status==="paid"?"green":stat.status==="cancelled"?"red":stat.status==="draft"?"slate":"blue"}
               key={stat.status}
               initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}

@@ -1,3 +1,4 @@
+import { CornerDownLeft, FilePenLine, CircleX } from "lucide-react";
 import { MultiFilter } from "@/components/MultiFilter";
 import { matchesFilter } from "@/lib/multi-filter";
 import { useSessionTableFilter } from "@/lib/session-table-filters";
@@ -161,7 +162,8 @@ export default function ReceiptsList() {
   const [toDate, setToDate] = useSessionTableFilter(filterScope, "toDate", () => showUnallocated||chequeView ? "" : getDefaultDateRange().to);
   
   const [paymentMethodFilter, setPaymentMethodFilter] = useSessionTableFilter(filterScope, "paymentMethodFilter", chequeView?"check":"");
-  const [statusFilter, setStatusFilter] = useSessionTableFilter(filterScope, "statusFilter", "");
+  const [storedStatus, setStatusFilter] = useSessionTableFilter(filterScope, "statusFilter", "");
+  const statusFilter=Array.from(new Set((storedStatus||"").split(",").map(x=>x==="pending"?"held":x))).join(",");
   const [deleteId, setDeleteId] = useState<number | null>(null);
   const [showAmounts, setShowAmounts] = useState(false);
   const hidden = <span className="tracking-widest opacity-35 font-mono">••••••</span>;
@@ -178,17 +180,18 @@ const paymentMethodLabel: Record<string, string> = {
 };
 
 function voucherState(r:any):string {
+  if(r.cheque?.state==="pending")return "held";
   return r.cheque&&r.cheque.state!=="cleared"?r.cheque.state:r.status||"draft";
 }
 const receiptStatusLabel: Record<string, string> = {
-  held:tr("شيك مستلم","Cheque held"),pending:tr("تحت التحصيل","Pending clearance"),returned:tr("شيك مرتجع","Returned cheque"),
+  held:tr("شيك مستلم","Cheque held"),returned:tr("شيك مرتجع","Returned cheque"),
   draft: tr("مسودة", "Draft"),
   issued: tr("مقبوض", "Received"),
   cancelled: tr("ملغى", "Cancelled"),
 };
 
 const receiptStatusClass: Record<string, string> = {
-  held:"text-blue-700 border-blue-300 bg-blue-50",pending:"text-amber-800 border-amber-300 bg-amber-50",returned:"text-red-700 border-red-300 bg-red-50",
+  held:"text-blue-700 border-blue-300 bg-blue-50",returned:"text-red-700 border-red-300 bg-red-50",
   cancelled: "bg-rose-500/10 text-rose-600 border-rose-500/30",
   draft: "bg-muted/30 text-muted-foreground border-border",
   issued: "bg-emerald-500/10 text-emerald-400 border-emerald-500/30",
@@ -197,7 +200,7 @@ const receiptStatusClass: Record<string, string> = {
 const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
   receiptPartyName(receipt, clients ?? [], partyColumn);
 
-  const filtered = (receipts ?? []).filter((r) => {
+  const cardRows = (receipts ?? []).filter((r) => {
     if (unallocated && !walletByReceipt.has(r.id)) return false;
     const q = search.toLowerCase();
     const receiptDate = String((r as any).receiptDate || (r as any).receivedAt || "").slice(0, 10);
@@ -209,24 +212,24 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
         (r.notes?.toLowerCase().includes(q) ?? false)) &&
       (!fromDate || receiptDate >= fromDate) &&
       (!toDate || receiptDate <= toDate) &&
-      matchesFilter(paymentMethodFilter, r.paymentMethod) &&
-      matchesFilter(statusFilter, voucherState(r))
+      matchesFilter(paymentMethodFilter, r.paymentMethod)
     );
   });
 
+  const filtered=cardRows.filter(r=>matchesFilter(statusFilter,voucherState(r)));
+  const todayQatarDate=new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Qatar"});
   const displayAmount = (receipt: (typeof receipts)[number]) => unallocated
     ? (walletByReceipt.get(receipt.id) ?? 0) / 100
     : Number(receipt.amount) || 0;
 
   const receiptStatusTotals = [
     {status:"issued",label:tr("المقبوض","Received"),color:"text-emerald-700 dark:text-emerald-400",dot:"bg-emerald-500"},
-    {status:"held",label:tr("شيكات مستلمة","Held cheques"),color:"text-blue-700 dark:text-blue-400",dot:"bg-blue-500"},
-    {status:"pending",label:tr("تحت التحصيل","Pending clearance"),color:"text-amber-700 dark:text-amber-400",dot:"bg-amber-500"},
-    {status:"returned",label:tr("شيكات مرتجعة","Returned cheques"),color:"text-red-700 dark:text-red-400",dot:"bg-red-500"},
+    {status:"held",label:tr("شيكات مستلمة","Received cheques"),color:"text-blue-700 dark:text-blue-400",dot:"bg-blue-500"},
+    {status:"returned",label:tr("شيكات مرتجعة","Returned cheques"),color:"text-amber-700 dark:text-amber-400",dot:"bg-red-500"},
     {status:"draft",label:tr("المسودات","Drafts"),color:"text-slate-600 dark:text-slate-300",dot:"bg-slate-400"},
     {status:"cancelled",label:tr("الملغى","Cancelled"),color:"text-rose-700 dark:text-rose-400",dot:"bg-rose-500"},
   ].map(entry=>{
-    const rows=filtered.filter(receipt=>voucherState(receipt)===entry.status);
+    const rows=cardRows.filter(receipt=>voucherState(receipt)===entry.status);
     return {...entry,count:rows.length,total:rows.reduce((sum,row)=>sum+Math.round(displayAmount(row)*100),0)/100};
   });
 
@@ -290,13 +293,9 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
         </div>
 
         <div className="flex items-center gap-2">
-          <button
+          <button data-ledger-action="amount"
             onClick={() => setShowAmounts((v) => !v)}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${
-              showAmounts
-                ? "bg-card border-border text-muted-foreground hover:bg-muted/40"
-                : "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-400"
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${showAmounts ? "bg-white/90 dark:bg-white/10 border-border text-slate-700 dark:text-white hover:bg-white dark:hover:bg-white/20" : "bg-amber-100 dark:bg-white/10 border-amber-200 dark:border-border text-amber-800 dark:text-white hover:bg-amber-200 dark:hover:bg-white/20"}`}
           >
             {showAmounts ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
             {showAmounts ? tr("إخفاء الأرقام", "Hide") : tr("إظهار الأرقام", "Show")}
@@ -311,61 +310,32 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
         </div>
       </div>
 
-      <motion.div
+      <motion.div data-ledger-grid="receipts"
         initial={{ opacity: 0, y: -8 }}
         animate={{ opacity: 1, y: 0 }}
-        className="receipt-summary rounded-2xl border border-border bg-card shadow-sm overflow-hidden"
+        className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3"
+        dir={isAR?"rtl":"ltr"}
       >
-        <style>{`
-          .receipt-summary { container-type:inline-size; }
-          .receipt-summary-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1px; }
-          .receipt-summary-count { grid-column:1/-1; }
-          .receipt-summary-value { font-size:clamp(14px,1.36cqi,20px); overflow-wrap:anywhere; }
-          @container (min-width: 540px) {
-            .receipt-summary-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
-          }
-          @container (min-width: 920px) {
-            .receipt-summary-grid { grid-template-columns: .85fr repeat(6,minmax(0,1fr)); }
-            .receipt-summary-count { grid-column:auto; }
-          }
-        `}</style>
-        <div className="receipt-summary-grid bg-border" dir={isAR?"rtl":"ltr"}>
-          <div role="button" tabIndex={0} onClick={() => setStatusFilter("")}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  event.currentTarget.click();
-                }
-              }}
-              className="cursor-pointer hover:bg-muted/50 focus-visible:outline focus-visible:-outline-offset-2 receipt-summary-count flex flex-col items-center justify-center gap-1.5 bg-card px-2 py-3">
-            <span className="flex items-center justify-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <ReceiptText className="h-4 w-4 text-primary" />{t("receiptCount")}
+        {[
+          {status:"",label:t("receiptCount"),color:"text-primary",count:cardRows.length,total:0,dot:"bg-primary"},
+          ...receiptStatusTotals
+        ].map(({status,label,color,count,total})=>{
+          const selected=statusFilter===status;
+          const Icon=({issued:Banknote,held:FileCheck,returned:CornerDownLeft,draft:FilePenLine,cancelled:CircleX} as Record<string,typeof ReceiptText>)[status]??ReceiptText;
+          const tint=({issued:"bg-emerald-500/10",held:"bg-blue-500/10",returned:"bg-amber-500/10",draft:"bg-slate-500/10",cancelled:"bg-rose-500/10"} as Record<string,string>)[status]??"bg-primary/5";
+          return <button data-ledger-tile="receipts" key={status||"all"} type="button" data-ledger-filter-card="status"
+            aria-pressed={selected} onClick={()=>setStatusFilter(selected?"":status)}
+            className={`${tint} rounded-2xl border border-border/60 p-3 min-w-0 flex flex-col gap-1 text-start transition-shadow hover:ring-1 hover:ring-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${selected?"ring-2 ring-primary":""}`}>
+            <span className={`flex w-full items-center justify-between ${color}`}>
+              <Icon className="h-5 w-5" aria-hidden="true"/>
+              {status&&<span className="rounded-md bg-background/80 px-2 text-xs font-semibold tabular-nums">{count}</span>}
             </span>
-            <strong className="receipt-summary-value tabular-nums text-foreground">{filtered.length}</strong>
-          </div>
-          {receiptStatusTotals.map(({status,label,color,dot,count,total})=>(
-            <div key={status} className="flex min-w-0 flex-col items-center justify-center gap-1.5 bg-card px-1.5 py-3 text-center cursor-pointer hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary aria-pressed:ring-2 aria-pressed:ring-inset aria-pressed:ring-primary aria-pressed:bg-primary/5"
-              data-ledger-filter-card="status"
-              role="button" tabIndex={0}
-              aria-pressed={statusFilter === status}
-              onClick={() => setStatusFilter(statusFilter === status ? "" : status)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  if (!event.repeat) event.currentTarget.click();
-                }
-              }}>
-              <div className="flex items-center justify-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${dot}`}/>
-                <span>{label}</span>
-                <span className="rounded-md bg-muted px-1.5 text-[11px] font-semibold tabular-nums">{count}</span>
-              </div>
-              <strong className={`receipt-summary-value max-w-full tabular-nums ${color}`}>
-                {showAmounts ? formatCurrency(total,undefined,lang) : hidden}
-              </strong>
-            </div>
-          ))}
-        </div>
+            <strong className={`max-w-full text-lg font-bold tabular-nums [overflow-wrap:anywhere] ${color}`}>
+              {!status?count:showAmounts?formatCurrency(total,undefined,lang):hidden}
+            </strong>
+            <span className="text-xs font-medium">{label}</span>
+          </button>
+        })}
       </motion.div>
 
       {unallocated && (
@@ -394,7 +364,7 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
               options={[{ value: "cash", label: t("cash") }, { value: "transfer", label: t("transfer") }, { value: "check", label: t("check") }]} />
         <MultiFilter value={statusFilter} onChange={setStatusFilter}
               className="h-10 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]" label={tr("كل الحالات", "All statuses")}
-              options={[...["held","pending","returned"].map(value=>({value,label:receiptStatusLabel[value]})),{ value: "issued", label: receiptStatusLabel.issued }, { value: "draft", label: receiptStatusLabel.draft }, { value: "cancelled", label: receiptStatusLabel.cancelled }]} />
+              options={[...["held","returned"].map(value=>({value,label:receiptStatusLabel[value]})),{ value: "issued", label: receiptStatusLabel.issued }, { value: "draft", label: receiptStatusLabel.draft }, { value: "cancelled", label: receiptStatusLabel.cancelled }]} />
       </div>
 
       {isLoading ? (
@@ -519,6 +489,8 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
                       >
                         {receiptStatusLabel[voucherState(receipt)] || receiptStatusLabel.draft}
                       </span>
+                      {voucherState(receipt)==="held"&&(receipt as any).cheque?.due&&(receipt as any).cheque.due<=todayQatarDate&&
+                        <span className="block w-fit rounded-md bg-amber-100 text-amber-900 px-2 py-0.5 mt-1 text-xs font-semibold">{tr("حل الاستحقاق","Due")} · <bdi>{(receipt as any).cheque.due}</bdi></span>}
                     </td>
                     <td className="px-4 py-3 text-center">
                       <span className="px-2 py-1 rounded bg-blue-50 text-blue-700 text-xs font-semibold">

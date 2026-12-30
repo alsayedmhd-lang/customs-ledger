@@ -1486,13 +1486,22 @@ router.get("/invoices/:id/payment-history", requireAuth, (req, res) => {
       const events:{kind:string;date:string|number|Date;receiptNumber:string;cents:number;beforeCents?:number;receiptId:number}[]=[];
       const direct=db.prepare("SELECT id,receipt_number AS number,status,amount,created_at AS created,receipt_date AS day,deleted_at AS removed FROM receipts WHERE invoice_id=? AND client_id=?")
         .all(invoiceId,invoice.clientId) as {id:number;number:string;status:string;amount:number;created:number;day:string;removed:number|null}[];
-      const tracked=new Set<number>();
       for(const log of logs){
         let detail;
         try{detail=JSON.parse(log.changesJson||"{}").receiptEvent}catch{continue}
-        if(detail&&log.createdAt && direct.some(r=>r.id===detail.receiptId)){
+        if(detail&&log.createdAt&&(detail.kind==="paid"||detail.financial===true)&&direct.some(r=>r.id===detail.receiptId))
           events.push({...detail,date:log.createdAt});
-          if(detail.kind==="draft"||detail.kind==="cancel")tracked.add(detail.receiptId);
+      }
+      const archived=new Set<number>();
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheque_history'").get()){
+        const history=db.prepare("SELECT receipt_id,reason,changed_at,snapshot FROM ledger_cheque_history WHERE reason IN ('voidChequePart','creditChequePart') AND json_extract(snapshot,'$.h.clientId')=?").all(invoice.clientId) as any[];
+        for(const v of history){
+          const {h,r,allocations}=JSON.parse(v.snapshot);
+          const cents=r.invoice_id===invoiceId?h.cents:allocations.find((x:any)=>x.invoice_id===invoiceId)?.amount_cents;
+          if(!cents||!h.cleared)continue;
+          archived.add(v.receipt_id);
+          const item={receiptId:v.receipt_id,receiptNumber:r.receipt_number+" / "+h.serial,cents};
+          events.push({...item,kind:"cleared",date:h.cleared},{...item,kind:v.reason==="creditChequePart"?"release":"cancel",date:v.changed_at});
         }
       }
       const cheques=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheques'").get()
@@ -1503,22 +1512,17 @@ router.get("/invoices/:id/payment-history", requireAuth, (req, res) => {
         if(h.linked!==invoiceId&&!planned)continue;
         if(h.cleared&&!activePaymentRows.some(x=>x.receiptId===h.id))continue;
         chequeIds.add(h.id);
-        for(const kind of ["received","deposited","cleared","returned"]){
+        for(const kind of ["cleared"]){
           if(h[kind])events.push({kind,date:h[kind],receiptNumber:h.number,cents:planned?.cents??h.cents,receiptId:h.id});
         }
       }
       for(const row of direct){
         const base={receiptId:row.id,receiptNumber:row.number,cents:Math.round(row.amount*100)};
-        if(row.removed)events.push({...base,date:row.removed,kind:"trash"});
-        else if(!chequeIds.has(row.id)){
-          if(row.status==="draft"&&!tracked.has(row.id))events.push({...base,date:row.created||row.day,kind:"draft"});
-          if(row.status==="cancelled"&&!tracked.has(row.id))events.push({...base,date:row.day,kind:"cancelledRecord"});
-          if(row.status==="issued"&&!events.some(e=>e.kind==="paid"&&e.receiptId===row.id))
-            events.push({...base,date:row.day,kind:"paid"});
-        }
+        if(!row.removed&&row.status==="issued"&&!chequeIds.has(row.id)&&!events.some(e=>e.kind==="paid"&&e.receiptId===row.id))
+          events.push({...base,date:row.day,kind:"paid"});
       }
       for(const item of [...movements,...[...historical,...linkedHistory].map(x=>({...x,kind:"apply"}))]){
-        if(item.date&&!chequeIds.has(item.receiptId)&&!direct.some(r=>r.id===item.receiptId))events.push(item);
+        if(item.date&&!archived.has(item.receiptId)&&!chequeIds.has(item.receiptId)&&!direct.some(r=>r.id===item.receiptId))events.push(item);
       }
       const stamp=(date:string|number|Date)=>typeof date==="string"&&date.length===10?
         Date.parse(date+"T23:59:59+03:00"):new Date(date).getTime();

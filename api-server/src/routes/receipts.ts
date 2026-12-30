@@ -205,14 +205,6 @@ function enqueueReceiptSyncChangeIfNeeded(input: {
   receipt: typeof receiptsTable.$inferSelect;
   userId?: number | string | null;
 }) {
-  if(input.operation==="create" && input.receipt.status==="draft" && input.receipt.invoiceId){
-    const r=input.receipt;
-    getLocalDb().insert(invoiceAuditLogsTableSqlite).values({invoiceId:input.receipt.invoiceId,action:"updated",
-      userId:Number(input.userId)||null,createdAt:new Date(),changesJson:JSON.stringify({
-        receiptEvent:{kind:"draft",receiptId:r.id,receiptNumber:r.receiptNumber,cents:Math.round(Number(r.amount)*100)},
-        changes:[{field:"receipt",messageAr:"إنشاء مسودة سند "+r.receiptNumber,messageEn:"Draft receipt created "+r.receiptNumber}]
-      })}).run();
-  }
   const existing = getLocalDb()
     .select({ id: syncQueueTable.id })
     .from(syncQueueTable)
@@ -559,6 +551,7 @@ router.post("/receipts", requireAuth, async (req, res) => {
       return res.status(400).json({ error: "A valid clientId is required" });
     }
 
+    if(receiptStatus==="issued"&&req.body.paymentMethod==="check")return res.status(409).json({error:"يجب تأكيد تحصيل الشيك من بيانات الشيك أولًا",errorEn:"Confirm cheque clearance first."});
     if (req.body.allocation !== undefined) {
       if (!sqlite || internalConnectionEnabled()) return res.status(409).json({
         error: "التوزيع من السند متاح عند استخدام قاعدة ليدجر المحلية.", errorEn: "Receipt allocation requires the local Ledger database.",
@@ -773,6 +766,7 @@ router.put("/receipts/:id", requireAuth, async (req, res) => {
       normalizeReceiptStatus(oldReceipt.status, "draft"),
     );
 
+    if(targetStatus==="issued"&&oldReceipt.status!=="issued"&&(req.body.paymentMethod??oldReceipt.paymentMethod)==="check")return res.status(409).json({error:"يجب تأكيد تحصيل الشيك من بيانات الشيك أولًا",errorEn:"Confirm cheque clearance first."});
     const targetClientId = req.body.clientId === undefined && req.body.invoiceId === undefined
       ? oldReceipt.clientId : req.body.clientId === undefined && invoiceId === null ? oldReceipt.clientId : clientId;
     if (oldReceipt.status === "cancelled" && targetStatus === "issued") {
@@ -821,12 +815,12 @@ router.put("/receipts/:id", requireAuth, async (req, res) => {
       const saved = getLocalDb().update(receiptsTable).set(patchData)
         .where(eq(receiptsTable.id, id)).returning().get();
       if (!saved) throw new Error("Receipt update failed");
-      if(saved.invoiceId && (Number(current.amount)!==Number(saved.amount)||current.status!==saved.status||current.invoiceId!==saved.invoiceId)){
-        const kind=current.invoiceId!==saved.invoiceId?"link":current.status!==saved.status?
+      if((current.status==="issued"||saved.status==="issued") && saved.invoiceId && (Number(current.amount)!==Number(saved.amount)||current.status!==saved.status||current.invoiceId!==saved.invoiceId)){
+        const kind=current.status==="issued"&&saved.status!=="issued"?"cancel":current.invoiceId!==saved.invoiceId?"link":current.status!==saved.status?
           (saved.status==="draft"?"draft":saved.status==="issued"?"paid":"cancel"): "amount";
         getLocalDb().insert(invoiceAuditLogsTableSqlite).values({
           invoiceId:saved.invoiceId,action:"updated",userId:req.user!.userId,createdAt:new Date(),
-          changesJson:JSON.stringify({receiptEvent:{kind,receiptId:saved.id,receiptNumber:saved.receiptNumber,
+          changesJson:JSON.stringify({receiptEvent:{kind,financial:true,receiptId:saved.id,receiptNumber:saved.receiptNumber,
             beforeCents:Math.round(Number(current.amount)*100),cents:Math.round(Number(saved.amount)*100)},
             changes:[{field:"receipt",messageAr:"تعديل سند "+saved.receiptNumber,messageEn:"Receipt updated "+saved.receiptNumber}]})
         }).run();
@@ -940,6 +934,7 @@ router.post("/receipts/:id/issue", requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Receipt not found" });
     }
 
+    if(receipt.status==="draft"&&receipt.paymentMethod==="check")return res.status(409).json({error:"يجب تأكيد تحصيل الشيك من بيانات الشيك أولًا",errorEn:"Confirm cheque clearance first."});
     if (receipt.status !== "issued" && sqlite && hasManagedAdvanceAllocation(sqlite, "receipt", id)) {
       return res.status(409).json({
         error: "أُزيل أثر هذا السند عند عكس التوزيع. سجّل توزيعًا جديدًا لإعادة القبض.",
@@ -1251,11 +1246,11 @@ export default router;
 // Number the voucher on handover. Only bank clearance posts a ledger credit.
 function chequeDetails(receiptId:number) {
   if(!sqlite || internalConnectionEnabled() || !sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheques'").get()) return null;
-  const row=sqlite.prepare("SELECT state,bank,serial,received,due,deposited,cleared,returned,plan FROM ledger_cheques WHERE receiptId=?").get(receiptId) as
+  const row=sqlite.prepare("SELECT * FROM ledger_cheques WHERE receiptId=?").get(receiptId) as
     {state:string;bank:string;serial:string;received:string;due:string;deposited:string|null;cleared:string|null;returned:string|null;plan:string}|undefined;
   if(!row)return null;
   const {plan,...detail}=row;
-  return {...detail,revision:JSON.stringify(row),invoices:(JSON.parse(plan) as HoldLine[]).map(l=>l.number)};
+  return {state:detail.state,bank:detail.bank,serial:detail.serial,received:detail.received,due:detail.due,deposited:detail.deposited,cleared:detail.cleared,returned:detail.returned,totalCents:(row as any).totalCents??(row as any).cents,revision:JSON.stringify(row),invoices:(JSON.parse(plan) as HoldLine[]).map(l=>l.number)};
 }
 function numberCheque(db:NonNullable<typeof sqlite>,id:number){
   const h=db.prepare("SELECT * FROM ledger_cheques WHERE id=?").get(id) as HeldCheque;
@@ -1290,6 +1285,20 @@ function chequeDB() {
     state TEXT NOT NULL CHECK(state IN ('held','pending','cleared','returned')),
     receiptId INTEGER UNIQUE, creator INTEGER NOT NULL, depositor INTEGER, closer INTEGER,
     UNIQUE(clientId,bank,serial))`);
+  const conn=sqlite;
+  if(!conn.prepare("SELECT 1 FROM pragma_table_info('ledger_cheques') WHERE name='totalCents'").get()){
+    conn.transaction(()=>{
+      const schema=(conn.prepare("SELECT sql FROM sqlite_master WHERE name='ledger_cheques' AND type='table'").get() as any).sql;
+      const next=schema.replace(/UNIQUE\s*\(clientId,\s*bank,\s*serial\)/i,"totalCents INTEGER NOT NULL CHECK(totalCents>=cents)");
+      if(next===schema||conn.prepare("SELECT 1 FROM sqlite_master WHERE tbl_name='ledger_cheques' AND type IN ('index','trigger') AND sql IS NOT NULL").get())
+        throw Error("Unexpected cheque schema");
+      conn.exec(next.replace("ledger_cheques","ledger_cheques_new"));
+      conn.exec(`INSERT INTO ledger_cheques_new SELECT *, cents FROM ledger_cheques;
+        DROP TABLE ledger_cheques;
+        ALTER TABLE ledger_cheques_new RENAME TO ledger_cheques;
+        CREATE INDEX ledger_cheque_group ON ledger_cheques(clientId,bank,serial)`);
+    }).immediate();
+  }
   migrateCheques(sqlite);
   return sqlite;
 }
@@ -1330,12 +1339,16 @@ function detachCheque(db:NonNullable<typeof sqlite>,id:number,userId:number,reas
   const r=db.prepare("SELECT * FROM receipts WHERE id=? AND deleted_at IS NULL AND payment_method='check'").get(id) as any;
   if(!h||!r||r.client_id!==h.clientId||Math.round(r.amount*100)!==h.cents||
     r.status!==(h.state==="cleared"?"issued":h.state==="returned"?"cancelled":"draft"))chequeFail("تغير السند. أعد فتحه");
+  if(!["voidChequePart","creditChequePart"].includes(reason)&&db.prepare("SELECT 1 FROM ledger_cheques WHERE clientId=? AND bank=? AND serial=? AND id<>?").get(h.clientId,h.bank,h.serial,h.id))
+    chequeFail("شيك مشترك. استخدم سجل الشيكات لتغيير حالة جميع السندات معًا");
   const conversion=db.prepare("SELECT * FROM advance_receipt_conversions WHERE receipt_id=?").get(id) as any;
   const allocations=db.prepare("SELECT * FROM advance_receipt_allocations WHERE receipt_id=?").all(id) as any[];
   if(conversion && conversion.request_id!=="multi:"+h.ref || !conversion && allocations.length)
     chequeFail("راجع توزيع الدفعة المرتبط بالسند");
+  if(h.state==="cleared"||!["voidChequePart","creditChequePart"].includes(reason)){
   db.exec("CREATE TABLE IF NOT EXISTS ledger_cheque_history (receipt_id INTEGER, changed_at INTEGER, actor INTEGER, reason TEXT, snapshot TEXT)");
   db.prepare("INSERT INTO ledger_cheque_history VALUES(?,?,?,?,?)").run(id,Date.now(),userId,reason,JSON.stringify({h,r,conversion,allocations}));
+  }
   db.prepare("DELETE FROM ledger_cheques WHERE id=?").run(h.id);
   db.prepare("DELETE FROM advance_receipt_allocations WHERE receipt_id=?").run(id);
   db.prepare("DELETE FROM advance_receipt_conversions WHERE receipt_id=?").run(id);
@@ -1355,8 +1368,40 @@ router.post("/cheques",requireAuth,(req,res)=>{
     ensureAdvanceAllocationTables(db);
     ensureSyncQueueTable();
     const result=db.transaction(()=>{
+      if(b.action==="cancelVoucher"){
+        const id=b.receiptId;
+        if(!Number.isSafeInteger(id)||id<=0||!b.revision||chequeDetails(id)?.revision!==b.revision)
+          chequeFail("تغير الشيك. أعد فتح السند");
+        const keep=b.decision==="credit";
+        if(!keep&&b.decision!=="reverse"&&b.decision!=="draft")chequeFail("اختر طريقة الإلغاء");
+        const {h,r}=detachCheque(db,id,user.userId,keep?"creditChequePart":"voidChequePart");
+        if(h.state==="returned"||(h.state==="cleared")!==(b.decision!=="draft")||
+          r.receipt_number!==b.number||r.client_id!==b.clientId||h.cents!==b.cents)
+          chequeFail("تغيرت حالة السند أو قيمته. أعد فتحه");
+        const ref="شيك رقم "+h.serial+" - "+h.bank;
+        db.prepare("UPDATE receipts SET status='draft',invoice_id=?,receipt_date=? WHERE id=?").run(r.invoice_id,h.received,id);
+        enqueueSyncChangeInTransaction({entityType:"receipt",entityId:id,action:"update",userId:user.userId});
+        let creditNumber:string|null=null;
+        if(keep){
+          const day=h.cleared!;
+          chequeDay(day,h.received);
+          creditNumber=nextLocalReceiptNumber(db,Number(day.slice(0,4)));
+          const result=db.prepare(`INSERT INTO receipts
+            (receipt_number,client_id,invoice_id,amount,payment_method,status,notes,receipt_date,created_by,created_at)
+            VALUES(?,?,NULL,?,'check','issued',?,?,?,?)`).run(creditNumber,h.clientId,h.cents/100,
+            "رصيد غير مخصص من "+ref+" بدل السند "+r.receipt_number,day,user.userId,Date.now());
+          const creditId=Number(result.lastInsertRowid);
+          const replacement=local.select().from(receiptsTable).where(eq(receiptsTable.id,creditId)).get();
+          if(!replacement)chequeFail("تعذر حفظ الرصيد");
+          syncIssuedReceiptLedgerEntry(replacement);
+          enqueueSyncChangeInTransaction({entityType:"receipt",entityId:creditId,action:"create",userId:user.userId});
+        }
+        const last=!db.prepare("SELECT 1 FROM ledger_cheques WHERE clientId=? AND bank=? AND serial=?").get(h.clientId,h.bank,h.serial);
+        return {receiptId:id,last,creditNumber};
+      }
       let previous:HeldCheque|undefined;
       if(b.action==="revise"){
+        if(b.asDraft===true)chequeFail("استخدم زر إعادة السند إلى مسودة");
         const d=b.draft;
         if(!Number.isSafeInteger(d?.id)||!b.revision||chequeDetails(d.id)?.revision!==b.revision)
           chequeFail("تغير الشيك. أعد فتح السند");
@@ -1365,20 +1410,6 @@ router.post("/cheques",requireAuth,(req,res)=>{
         if(d.number!==r.receipt_number||d.clientId!==r.client_id||d.date!==(h.cleared||h.returned||h.deposited||h.received)||
           d.invoiceId!==r.invoice_id||d.notes!==(r.notes??"")||Math.round(d.amount*100)!==h.cents)
           chequeFail("تغير السند. أعد فتحه");
-        if(b.asDraft===true){
-          const link=b.invoiceId??null;
-          const cents=Math.round(b.amount*100);
-          if(!Number.isSafeInteger(cents)||cents<=0||Math.abs(cents-b.amount*100)>0.000001||
-            !Number.isSafeInteger(b.clientId)||!db.prepare("SELECT id FROM clients WHERE id=?").get(b.clientId))
-            chequeFail("راجع العميل والمبلغ");
-          chequeDay(b.received,"1900-01-01");
-          if(link!==null&&(!Number.isSafeInteger(link)||!db.prepare("SELECT id FROM invoices WHERE id=? AND client_id=? AND deleted_at IS NULL AND status IN ('issued','paid')").get(link,b.clientId)||
-            cents+draftReserved(link,d.id)>(availableReceiptInvoices(b.clientId).find(row=>row.id===link)?.remainingCents??0)))
-            chequeFail("راجع الفاتورة والمسودات المرتبطة بها");
-          const saved=local.update(receiptsTable).set({clientId:b.clientId,invoiceId:link,amount:cents/100,receiptDate:b.received,notes:String(b.notes||"")||null}).where(eq(receiptsTable.id,d.id)).returning().get();
-          enqueueReceiptSyncChangeIfNeeded({operation:"update",receipt:saved,userId:user.userId});
-          return {id:h.id,receiptId:d.id};
-        }
         if(b.keepPlan&&b.clientId===h.clientId&&!b.invoiceId&&!d.invoiceId){
           b.lines=h.state==="cleared"?allocations.map(l=>({invoiceId:l.invoice_id,cents:l.amount_cents})):JSON.parse(h.plan);
           if(b.lines.length===1&&b.lines[0].cents===h.cents)b.lines[0].cents=Math.round(b.amount*100);
@@ -1394,8 +1425,34 @@ router.post("/cheques",requireAuth,(req,res)=>{
           typeof ref!=="string"||!/^[a-f0-9-]{36}$/i.test(ref)) chequeFail("راجع البنك ورقم الشيك والعميل والقيمة والاستحقاق");
         chequeDay(received,"1900-01-01");
         if(b.deposited) chequeDay(b.deposited,received);
-        if(db.prepare("SELECT id FROM ledger_cheques WHERE ref=? OR (clientId=? AND bank=? AND serial=?)").get(ref,clientId,bank,serial))
-          chequeFail("الشيك مسجل بالفعل. راجع سجل الشيكات");
+        const rawTotal=Number(b.chequeTotal??b.amount)*100;
+        const totalCents=Math.round(rawTotal);
+        if(!Number.isSafeInteger(totalCents)||totalCents<cents||Math.abs(rawTotal-totalCents)>0.000001)
+          chequeFail("القيمة الإجمالية للشيك يجب أن تغطي مبلغ السند");
+        if(db.prepare("SELECT id FROM ledger_cheques WHERE ref=?").get(ref))chequeFail("سبق حفظ العملية");
+        const peers=db.prepare("SELECT * FROM ledger_cheques WHERE clientId=? AND bank=? AND serial=?").all(clientId,bank,serial) as any[];
+        if(!peers.length&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_cheque_history'").get()&&
+           db.prepare(`SELECT 1 FROM ledger_cheque_history v
+             WHERE v.reason='creditChequePart' AND json_extract(v.snapshot,'$.h.clientId')=?
+             AND json_extract(v.snapshot,'$.h.bank')=? COLLATE NOCASE AND json_extract(v.snapshot,'$.h.serial')=? COLLATE NOCASE`).get(clientId,bank,serial))
+          chequeFail("سبق تحويل قيمة من هذا الشيك إلى رصيد العميل");
+        if(peers.some(x=>!["held","pending"].includes(x.state)||x.due!==due||x.received!==received||
+          (x.deposited||null)!==(b.deposited||null))||(peers.length&&b.finish))
+          chequeFail("راجع حالة الشيك وتواريخ الاستلام والاستحقاق والإيداع");
+        if(b.confirmSharedReceipt){
+          const prior=peers[0];
+          if(previous||b.action!=="registerDraft"||peers.length!==1||prior.receiptId!==b.confirmSharedReceipt||
+            prior.totalCents!==prior.cents||prior.cents!==b.priorCents||totalCents!==prior.cents+cents||
+            !db.prepare("SELECT 1 FROM receipts WHERE id=? AND client_id=? AND status='draft' AND deleted_at IS NULL AND payment_method='check' AND ROUND(amount*100)=?").get(prior.receiptId,clientId,prior.cents))
+            chequeFail("تغير السند السابق. أعد فتح السند وتحقق من إجمالي الشيك");
+          db.prepare("UPDATE ledger_cheques SET totalCents=? WHERE id=?").run(totalCents,prior.id);
+          prior.totalCents=totalCents;
+        }
+        if(peers.some(x=>x.totalCents!==totalCents))
+          chequeFail("راجع إجمالي الشيك في السند الأول: "+(peers[0].totalCents/100).toFixed(2));
+        const free=totalCents-peers.reduce((n,x)=>n+x.cents,0);
+        if(cents>free)chequeFail("المتاح من قيمة الشيك: "+(free/100).toFixed(2));
+        if(totalCents>cents&&b.finish)chequeFail("أكمل التوزيع ثم أكد الحركة من سجل الشيكات");
         const lines=checkPlan(clientId,b.lines,cents);
         const availableById=new Map(availableReceiptInvoices(clientId).map(row=>[row.id,row.remainingCents]));
         for(const line of lines){
@@ -1404,9 +1461,9 @@ router.post("/cheques",requireAuth,(req,res)=>{
             chequeFail("راجع المبلغ المحجوز في مسودات السندات");
         }
         let id=db.prepare(`INSERT INTO ledger_cheques
-          (ref,clientId,bank,serial,cents,received,due,deposited,state,notes,plan,creator,depositor)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(ref,clientId,bank,serial,cents,received,due,b.deposited||null,
-          b.deposited?"pending":"held",String(b.notes||""),JSON.stringify(lines),user.userId,b.deposited?user.userId:null).lastInsertRowid;
+          (ref,clientId,bank,serial,cents,received,due,deposited,state,notes,plan,creator,depositor,totalCents)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(ref,clientId,bank,serial,cents,received,due,b.deposited||null,
+          "held",String(b.notes||""),JSON.stringify(lines),user.userId,b.deposited?user.userId:null,totalCents).lastInsertRowid;
         if(previous){
           db.prepare("UPDATE ledger_cheques SET id=?,creator=? WHERE id=?").run(previous.id,previous.creator,id);
           id=previous.id;
@@ -1437,10 +1494,20 @@ router.post("/cheques",requireAuth,(req,res)=>{
         }
         if(!b.finish)return {id:Number(id),receiptId};
         if(!["cleared","returned"].includes(b.finish))chequeFail("حالة غير صالحة");
-        b={action:b.finish==="cleared"?"clear":"return",id:Number(id),date:b.date,expected:b.deposited?"pending":"held"};
+        b={action:b.finish==="cleared"?"clear":"return",id:Number(id),date:b.date,expected:"held"};
       }
       const h=db.prepare("SELECT * FROM ledger_cheques WHERE id=?").get(Number(b.id)) as HeldCheque|undefined;
       if(!h||!["held","pending"].includes(h.state)||b.expected!==h.state) chequeFail("تغيّرت حالة الشيك. حدّث القائمة");
+      const group=db.prepare("SELECT * FROM ledger_cheques WHERE clientId=? AND bank=? AND serial=? ORDER BY id").all(h.clientId,h.bank,h.serial) as (HeldCheque & {totalCents:number})[];
+      if(group.some(x=>!["held","pending"].includes(x.state)||x.totalCents!==group[0].totalCents)||(b.action==="clear"&&group.reduce((n,x)=>n+x.cents,0)!==group[0].totalCents))
+        chequeFail("أكمل توزيع إجمالي الشيك على السندات أولًا");
+      if(b.registerSnapshot!==undefined){
+        const current=[...group].sort((a,b)=>b.id-a.id).map(p=>[p.id,p.receiptId,p.state,p.cents,p.totalCents,p.received,p.due,p.deposited,p.ref,p.serial,p.bank,p.clientId]);
+        if(JSON.stringify(current)!==JSON.stringify(b.registerSnapshot))
+          chequeFail("تغيرت بيانات الشيك أو توزيع السندات. أغلق النافذة وحدّث السجل");
+      }
+      if(group.length>1&&b.creditOnly)chequeFail("اختر التحصيل حسب توزيع السندات");
+      const results=group.map(h=>{
       const planned=JSON.parse(h.plan) as HoldLine[];
       const linkedId=planned.length===1&&planned[0].cents===h.cents?planned[0].invoiceId:null;
       const voucher=db.prepare(`SELECT id,receipt_number AS number FROM receipts WHERE id=? AND payment_method='check'
@@ -1449,9 +1516,9 @@ router.post("/cheques",requireAuth,(req,res)=>{
       if(!voucher)chequeFail("تغيّر السند المرتبط بالشيك. راجع السجل");
       const date=b.date;
       chequeDay(date,h.deposited||h.received);
-      if(b.action==="deposit"&&h.state==="held"){
+      if(b.action==="deposit"&&!h.deposited){
         db.prepare("UPDATE receipts SET receipt_date=? WHERE id=? AND status='draft'").run(date,voucher.id);
-        db.prepare("UPDATE ledger_cheques SET deposited=?,depositor=?,state='pending' WHERE id=?").run(date,user.userId,h.id);
+        db.prepare("UPDATE ledger_cheques SET deposited=?,depositor=?,state='held' WHERE id=?").run(date,user.userId,h.id);
         return {id:h.id};
       }
       if(b.action==="return"){
@@ -1463,7 +1530,7 @@ router.post("/cheques",requireAuth,(req,res)=>{
         }
         return {id:h.id,receiptId:voucher.id};
       }
-      if(b.action!=="clear"||h.state!=="pending") chequeFail("يجب تسجيل الإيداع أولًا");
+      if(b.action!=="clear") chequeFail("حركة شيك غير صالحة");
       const clientId=h.clientId, amountCents=h.cents, method="check";
       if(!db.prepare("SELECT id FROM clients WHERE id=?").get(clientId)) chequeFail("العميل غير موجود");
       const normalizedLines=checkPlan(clientId,b.creditOnly===true?[]:JSON.parse(h.plan),amountCents,h.id);
@@ -1504,6 +1571,8 @@ router.post("/cheques",requireAuth,(req,res)=>{
       enqueueSyncChangeInTransaction({entityType:"receipt",entityId:receipt.id,action:previous?"update":"create",userId:user.userId});
       db.prepare("UPDATE ledger_cheques SET cleared=?,closer=?,state='cleared',receiptId=? WHERE id=?").run(date,user.userId,receipt.id,h.id);
       return {id:h.id,receiptId:receipt.id};
+      });
+      return results.find(x=>x.id===h.id)!;
     }).immediate();
     return res.json(result);
   } catch(err:any) {

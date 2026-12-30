@@ -842,6 +842,13 @@ export default function AccountingPage() {
     () => filtered.reduce((s, r) => s + p(getEdit(r).payments), 0),
     [filtered, getEdit],
   );
+  const accountingColumnTotals = useMemo(() => filtered.reduce((sum, row) => {
+    const edit = getEdit(row);
+    sum.transportation += Math.round(p(String(edit.transportation)) * 100);
+    sum.labor += Math.round(p(String(edit.labor)) * 100);
+    sum.other += Math.round(p(String(edit.otherExpenses)) * 100);
+    return sum;
+  }, { transportation: 0, labor: 0, other: 0 }), [filtered, getEdit]);
   const outstanding = useMemo(() => filtered.reduce((sum, row) => {
     const costs = unpaidCosts(getEdit(row));
     sum.transportation += costs.transportation;
@@ -1065,16 +1072,12 @@ export default function AccountingPage() {
         <div className="flex flex-wrap items-center gap-2">
           <TableExport storageKey="accounting-profit-v2" title={t("accounting")} filters={exportFilters}
             rows={filtered} columns={exportColumns} lang={lang} fromDate={dateFrom} toDate={dateTo} showAmounts={showAmounts} hasUnsavedChanges={anyDirty} />
-          <button
+          <button data-ledger-action="amount"
             onClick={() => {
               setShowAmounts((v) => !v);
               setRowAmountVisibility({});
             }}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl border font-medium text-sm transition-all ${
-              showAmounts
-                ? "bg-card border-border text-muted-foreground hover:bg-muted/40"
-                : "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-400"
-            }`}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${showAmounts ? "bg-white/90 dark:bg-white/10 border-border text-slate-700 dark:text-white hover:bg-white dark:hover:bg-white/20" : "bg-amber-100 dark:bg-white/10 border-amber-200 dark:border-border text-amber-800 dark:text-white hover:bg-amber-200 dark:hover:bg-white/20"}`}
           >
             {showAmounts ? (
               <EyeOff className="w-4 h-4" />
@@ -1101,9 +1104,9 @@ export default function AccountingPage() {
       </div>
 
       {/* ── Summary Cards ── */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-8 gap-3">
+      <div data-ledger-grid="accounts" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-8 gap-3">
         {summaryCards.map((card) => (
-          <button
+          <button data-ledger-tile="accounts"
             key={card.filter}
             title={card.filter === "operatingExpenses" ? reportText("غير المسدد من النقليات والعمالة والمصروفات الأخرى حسب تاريخ الفاتورة، دون المدفوعات", "Unpaid transport, labor and other expenses by invoice date, excluding payments") : undefined}
             type="button"
@@ -1427,15 +1430,15 @@ export default function AccountingPage() {
                     {tableTotal(totalPayments, t("payments"))}
                   </td>
                   <td className="text-orange-500 border-r border-border/40">
-                    {tableTotal(totalTransportation, t("transportation"))}
+                    {tableTotal(accountingColumnTotals.transportation / 100, t("transportation"))}
                   </td>
                   <td colSpan={3} />
                   <td className="text-purple-500 border-r border-border/40">
-                    {tableTotal(totalLabor, t("labor"))}
+                    {tableTotal(accountingColumnTotals.labor / 100, t("labor"))}
                   </td>
                   <td />
                   <td className="text-red-500 border-r border-border/40">
-                    {tableTotal(totalOther, t("otherExpenses"))}
+                    {tableTotal(accountingColumnTotals.other / 100, t("otherExpenses"))}
                   </td>
                   <td />
                   <td className={totalIncome >= 0 ? "text-green-600" : "text-red-500"}>

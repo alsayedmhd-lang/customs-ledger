@@ -1,3 +1,4 @@
+
 import { accountingAmounts } from "@/lib/accounting-profit";
 import { useCheques, todayQatar } from "@/pages/receipts/cheques";
 import { useEffect, useState } from "react";
@@ -346,7 +347,7 @@ export default function Dashboard() {
   const cheques = useCheques();
   const receipts = useListReceipts();
   const today = todayQatar();
-  const weekEnd = new Date(Date.parse(today) + 7 * 86400000).toISOString().slice(0,10);
+
   const tr = (ar:string,en:string) => isAR ? ar : en;
   const prefKey = "ledger.dashboard.cards.v1." + user?.id;
   type Prefs = { order:number[]; off:number[] };
@@ -369,12 +370,31 @@ export default function Dashboard() {
   const inRange = (day:string) => day >= (from||today) && day <= (to||today);
   type Entry = {label:string; cents:number; href:string; costRow?:AccountingRow};
   const entries:Record<number,Entry[]|undefined> = {};
-  const activeCheques = cheques.isError ? undefined : cheques.data?.filter(c=>c.state==="held" || c.state==="pending");
-  const chequeRows = (match:(c:NonNullable<typeof activeCheques>[number])=>boolean) =>
-    activeCheques?.filter(match).map(c=>({label:[c.client,c.bank,c.serial,c.due].join(" · "),cents:c.cents,href:"/receipts/dashboard/cheques"}));
-  entries[6]=chequeRows(c=>c.state==="pending");
-  entries[7]=chequeRows(c=>!!c.due && c.due<today);
-  entries[8]=chequeRows(c=>c.due>=today && c.due<weekEnd);
+  const ledgerOpenCheques = (() => {
+    if(cheques.isError || !cheques.data)return undefined;
+    const unique=new Map<string,{due:string;entry:Entry;allocated:number}>();
+    for(const row of cheques.data){
+      if(!["held","pending"].includes(row.state)||row.removed!=null)continue;
+      const key=JSON.stringify([row.clientId,row.bank.toLowerCase(),row.serial.toLowerCase()]);
+      const total=row.totalCents??row.cents;
+      if(!Number.isSafeInteger(total)||total<=0||!Number.isSafeInteger(row.cents)||row.cents<=0)return undefined;
+      const current=unique.get(key);
+      if(current){
+        if(current.due!==row.due||current.entry.cents!==total)return undefined;
+        current.allocated+=row.cents;
+      }else{
+        unique.set(key,{due:row.due,allocated:row.cents,entry:{
+          label:[row.client,row.bank,row.serial,row.due].join(" · "),cents:total,href:"/cheque-register"
+        }});
+      }
+    }
+    const all=Array.from(unique.values());
+    if(all.some(g=>g.allocated>g.entry.cents))return undefined;
+    return all.sort((a,b)=>a.due.localeCompare(b.due));
+  })();
+  entries[6]=ledgerOpenCheques?.filter(g=>g.due===today).map(g=>g.entry);
+  entries[7]=ledgerOpenCheques?.filter(g=>!!g.due&&g.due<today).map(g=>g.entry);
+  entries[8]=ledgerOpenCheques?.map(g=>g.entry);
   entries[5]=canViewAccounting && accountReady ? accountingRows.filter(r=>r.status==="draft").map(r=>({
     label:invoices?.find(i=>i.id===r.id)?.invoiceNumber || "#"+r.id, cents:accountingAmounts(r,r).expected,href:"/invoices/"+r.id+"/edit"
   })) : undefined;
@@ -387,7 +407,7 @@ export default function Dashboard() {
   const amountText = (n:number)=>formatCurrency(n/100,currencySymbol,lang);
   function extra(id:number,title:string,icon:typeof FileText,bg:string,iconColor:string,color:string) {
     const rows=entries[id];
-    return {title,icon,bg,iconColor,color,border:"border-border",href:undefined,
+    return {title,icon,bg,iconColor,color,border:"border-border",href:id===8?"/cheque-register":undefined,
       value:rows ? amountText(rows.reduce((n,r)=>n+r.cents,0)) : "—",
       detail:rows ? tr("العدد ","Count ")+arabicNums(rows.length,lang):undefined};
   }
@@ -395,9 +415,9 @@ export default function Dashboard() {
   const cards=[
     ...stats.slice(0,5),
     extra(5,tr("المستحقات المتوقعة","Expected receivables"),TrendingUp,"bg-indigo-500/10","text-indigo-500","bg-indigo-500"),
-    extra(6,tr("شيكات تحت التحصيل","Pending cheques"),Wallet,"bg-amber-500/10","text-amber-600","bg-amber-500"),
+    extra(6,tr("شيكات مستحقة اليوم","Cheques due today"),Wallet,"bg-amber-500/10","text-amber-600","bg-amber-500"),
     extra(7,tr("شيكات متأخرة","Overdue cheques"),AlertCircle,entries[7]?.length?"bg-red-500/15":"bg-muted","text-red-500",entries[7]?.length?"bg-red-500":"bg-muted"),
-    extra(8,tr("شيكات مستحقة خلال ٧ أيام","Due within 7 days"),Clock,"bg-yellow-500/10","text-yellow-600","bg-yellow-500"),
+    extra(8,tr("شيكات مستلمة غير محصّلة","Uncollected cheques"),Clock,"bg-yellow-500/10","text-yellow-600","bg-yellow-500"),
     ...stats.slice(5,8),
     extra(12,period?tr("تحصيلات الفترة","Period collections"):tr("تحصيلات اليوم","Today's collections"),DollarSign,"bg-emerald-500/10","text-emerald-600","bg-emerald-500"),
     extra(13,period?tr("فواتير الفترة","Period invoices"):tr("فواتير اليوم","Today's invoices"),FileText,"bg-blue-500/10","text-blue-500","bg-blue-500"),
@@ -683,10 +703,27 @@ export default function Dashboard() {
             </div>
             <div className="mt-2 h-1 rounded-full bg-emerald-500/70" />
           </motion.div>
-          <motion.div style={{order:prefs.order.indexOf(17),display:visible(17)?undefined:"none"}} variants={item} className="stat-card bg-card border border-border rounded-2xl p-2 shadow-sm">
-            <div className="bg-sky-50 dark:bg-sky-950/30 rounded-xl p-1.5 min-h-[58px]">
+          <motion.div data-ledger-sync-card={syncTargets.length>1||Boolean(syncMessage?.trim())?"wide":"single"} style={{order:prefs.order.indexOf(17),display:visible(17)?undefined:"none"}} variants={item} className="stat-card bg-card border border-border rounded-2xl p-2 shadow-sm">
+            <div data-ledger-sync-panel>
+            <style>{`
+[data-ledger-sync-card]{min-width:0}
+@media (min-width:40rem){
+  [data-ledger-sync-card="wide"]{grid-column:span 2 / span 2}
+}
+[data-ledger-sync-panel]{container-type:inline-size;min-height:58px;display:flex;flex-direction:column;justify-content:center;min-width:0}
+[data-ledger-sync-list]{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);align-items:center}
+[data-ledger-sync-row]{min-height:38px;padding-inline:3px}
+[data-ledger-sync-row]+[data-ledger-sync-row]{border-inline-start:1px solid rgb(14 165 233 / .26)}
+[data-ledger-sync-row] button{width:30px;height:30px;display:grid;place-items:center;padding:3px}
+[data-ledger-sync-panel] [role="status"]{line-height:14px;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin:0}
+@container (max-width:296px){
+ [data-ledger-sync-list]{grid-auto-flow:row;grid-template-columns:minmax(0,1fr)}
+ [data-ledger-sync-row]+[data-ledger-sync-row]{border-inline-start:none;border-top:1px solid rgb(14 165 233 / .26)}
+}
+`}</style>
+            <div className="bg-sky-50 dark:bg-sky-950/30 rounded-xl px-1.5 py-0.5">
               <div className="text-center">{detailsButton(17)}</div>
-              <div className="flex gap-2">
+              <div data-ledger-sync-list>
                 {syncTargets.map(target => {
                   const status = liveSync?.[target];
                   const running = status?.status === "running" || (manualSync.isPending && manualSync.variables === target);
@@ -696,30 +733,37 @@ export default function Dashboard() {
                   const nextLabel = syncStatusError || !status ? "—" : running ? (isAR ? "جارٍ التنفيذ" : "Running")
                     : waiting ? (isAR ? "الزر متاح خلال" : "Button available in")
                     : (isAR ? "مزامنة يدوية" : "Manual sync");
-                  return <div key={target} className="min-w-0 flex-1 text-center">
-                    <p className="text-[11px] font-medium text-muted-foreground">{label}</p>
+                  return <div key={target} data-ledger-sync-row dir={isAR?"rtl":"ltr"}
+                    style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) 30px minmax(0,1fr)",alignItems:"center",columnGap:3,lineHeight:"13px",fontSize:10,textAlign:"center",minWidth:0}}>
+                    <div style={{minWidth:0}}>
+                      <div className="truncate font-semibold" title={label}>{target==="online"?"Online":isAR?"داخلي":"Internal"}</div>
+                      <div className="truncate text-muted-foreground" title={nextLabel}>
+                        {!syncStatusError && waiting && status && !running ? <bdi dir="ltr" className="font-semibold tabular-nums text-sky-700 dark:text-sky-400">{formatCountdown(status)}</bdi> : nextLabel}
+                      </div>
+                    </div>
                     <button type="button" onClick={() => manualSync.mutate(target)} disabled={!permitted || syncRunning || waiting || syncStatusError}
                       aria-label={`${isAR ? "مزامنة الآن: " : "Sync now: "}${label}`}
                       title={!permitted ? (isAR ? "تحتاج صلاحية المزامنة من المدير" : "Sync permission from an administrator is required") : waiting ? (isAR ? "انتظر انتهاء العدّ التنازلي" : "Wait for the countdown to finish") : (isAR ? "مزامنة الآن" : "Sync now")}
-                      className="rounded-lg p-2 text-sky-600 hover:bg-sky-100 dark:hover:bg-sky-900 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600">
-                      <RefreshCw className={`w-5 h-5 ${running ? "animate-spin" : ""}`} />
+                      className="rounded-lg p-1 text-sky-600 hover:bg-sky-100 dark:hover:bg-sky-900 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600">
+                      <RefreshCw className={`w-5 h-5 mx-auto ${running ? "animate-spin" : ""}`} />
                     </button>
-                    <p className="text-[9px] text-muted-foreground">{nextLabel}</p>
-                    {!syncStatusError && waiting && status && !running && <p dir="ltr" className="text-[11px] font-semibold tabular-nums text-sky-700 dark:text-sky-400">{formatCountdown(status)}</p>}
-                    {!syncStatusError && status && <p className="text-[9px] text-muted-foreground">
-                      {isAR ? "معلّق" : "Pending"} {arabicNums(status.pending, lang)}
-                      {target === "online" && ` · ${isAR ? "فشل" : "Failed"} ${arabicNums(liveSync!.online.failed, lang)}`}
-                    </p>}
-                    {!syncStatusError && status?.status === "failed" && <p className="text-[9px] text-rose-600">{isAR ? "توجد أخطاء" : "Errors"}</p>}
-                    {!syncStatusError && status?.lastSync && <p className="text-[9px] text-muted-foreground" title={new Date(status.lastSync).toLocaleString(isAR ? "ar-QA" : "en-US")}>
-                      {isAR ? "آخر مزامنة " : "Last sync "}{new Date(status.lastSync).toLocaleTimeString(isAR ? "ar-QA" : "en-US", { hour: "2-digit", minute: "2-digit" })}
-                    </p>}
+                    <div style={{minWidth:0}} className="text-muted-foreground">
+                      {syncStatusError||!status?<div className="truncate text-rose-600">{isAR?"غير متاح":"Unavailable"}</div>:<>
+                        <div className="truncate" title={isAR?"العمليات المعلقة":"Pending operations"}>{isAR?"معلّق":"Pending"} {arabicNums(status.pending,lang)}</div>
+                        {target==="online"&&<div className={liveSync!.online.failed?"truncate text-rose-600":"truncate"}>{isAR?"فشل":"Failed"} {arabicNums(liveSync!.online.failed,lang)}</div>}
+                        {status.status==="failed"?<div className="truncate text-rose-600" title={status.lastSync?new Date(status.lastSync).toLocaleString():undefined}>{isAR?"توجد أخطاء":"Errors"}</div>:
+                          status.lastSync&&<div className="truncate tabular-nums" title={(isAR?"آخر مزامنة ":"Last sync ")+new Date(status.lastSync).toLocaleString(isAR?"ar-QA":"en-US")}>
+                            {new Date(status.lastSync).toLocaleTimeString(isAR?"ar-QA":"en-US",{hour:"2-digit",minute:"2-digit"})}
+                          </div>}
+                      </>}
+                    </div>
                   </div>;
                 })}
               </div>
-              {syncTargets.length === 0 && <p className="text-xs text-muted-foreground text-center py-3">{isAR ? "المزامنة غير مفعّلة" : "Sync is disabled"}</p>}
+              {syncTargets.length === 0 && <p className="text-xs text-muted-foreground text-center py-1">{isAR ? "المزامنة غير مفعّلة" : "Sync is disabled"}</p>}
             </div>
-            {syncMessage && <p role="status" className={`mt-1 text-[10px] break-words ${manualSync.isError ? "text-rose-600" : "text-emerald-700 dark:text-emerald-400"}`}>{syncMessage}</p>}
+            {syncMessage && <p role="status" title={syncMessage} className={`m-0 text-[10px] truncate text-center ${manualSync.isError ? "text-rose-600" : "text-emerald-700 dark:text-emerald-400"}`}>{syncMessage}</p>}
+            </div>
             <div className="mt-2 h-1 rounded-full bg-sky-500/70" />
           </motion.div>
         </div>

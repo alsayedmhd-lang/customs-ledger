@@ -116,6 +116,18 @@ export default function ReceiptForm() {
   return <ReceiptEditor key={id ?? "new"} existing={id ? receipt : undefined} />;
 }
 
+type SavedChequePart={deposited?:string|null;clientId:number;receiptId:number;receiptNumber:string;bank:string;serial:string;received:string;due:string;state:string;cents:number;totalCents:number};
+function findSavedCheque(rows:SavedChequePart[],client:number,serial:string,bank:string,current:number,amount:number){
+  const key=(v:string)=>v.trim().toLowerCase();
+  const matches=rows.filter(r=>client>0&&r.clientId===client&&r.receiptId!==current&&key(serial)!==""&&key(r.serial)===key(serial));
+  const banks=[...new Set(matches.map(r=>key(r.bank)))];
+  const parts=matches.filter(r=>key(bank)?key(r.bank)===key(bank):banks.length===1);
+  const saved=parts[0];
+  const allocated=parts.reduce((sum,r)=>sum+r.cents,0);
+  const available=saved&&Number.isSafeInteger(saved.totalCents)?saved.totalCents-allocated:0;
+  return {saved,parts,allocated,available,after:available-Math.round((amount||0)*100),ambiguous:!key(bank)&&banks.length>1};
+}
+
 function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;startDraft?:boolean }) {
   const [, setLocation] = useLocation();
   const isEdit = Boolean(existing);
@@ -193,19 +205,77 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
   const selectedMethod=watch("paymentMethod");
   const original=(existing as any)?.cheque;
   const tracking=selectedMethod==="check"&&(!existing||existing.status==="draft"||!!original);
-  const [bank,setBank]=useState<string>(original?.bank??"");
+  const [typedBank,setBank]=useState<string>(original?.bank??"");
+  const [typedTotal,setChequeTotal]=useState<string>(original?.totalCents?String(original.totalCents/100):"");
   const [serial,setSerial]=useState<string>(original?.serial??"");
   const [manualChequeDue,setDue]=useState<string|null>(original?.due ?? null);
-  const due = manualChequeDue ?? defaultDueAfterWeek(watch("receiptDate") || "");
-  const [deposited,setDeposited]=useState<string>(original?.deposited??(original?.returned?original.received:todayQatar()));
-  const [chequeState,setChequeState]=useState<string>(startDraft?"draft":original?.state??(existing?.paymentMethod==="check"?"draft":"held"));
-  const blank=tracking&&chequeState==="draft";
-  const pending=!blank&&chequeState!=="held"&&!(chequeState==="returned"&&original?.returned&&!original.deposited);
+
+  const [manualDeposit,setDeposited]=useState<string>(original?.deposited??"");
+  const [requestedState,setChequeState]=useState<string>(startDraft?"draft":original?.state??(existing?.paymentMethod==="check"?"draft":"held"));
+  const blank=tracking&&requestedState==="draft";
+  const lookupClient=Number(watch("clientId"));
+  const lookupEnabled=!!(tracking&&!blank&&lookupClient&&serial.trim());
+  const savedParts=useQuery({
+    queryKey:["receipt-cheque-lookup",lookupClient],
+    enabled:lookupEnabled,retry:1,staleTime:0,
+    queryFn:async()=> (await chequeRequest<SavedChequePart[]>()).filter(r=>r.clientId===lookupClient)
+  });
+  const {saved,parts,allocated,ambiguous}=findSavedCheque(
+    lookupEnabled?savedParts.data??[]:[],lookupClient,serial,typedBank,Number(existing?.id),Number(watch("amount")));
+  const bank=saved?.bank??typedBank;
+  const rawState=saved&&!original?saved.state:requestedState;
+  const chequeState=rawState==="pending"?"held":rawState;
+  const deposited=saved&&!original?(saved.deposited??""):manualDeposit;
+  const missingTotal=!!saved&&(!Number.isSafeInteger(saved.totalCents)||saved.totalCents<allocated);
+  const receiptCents=Math.round(Number(watch("amount")||0)*100);
+  const canCorrect=!!(saved&&!missingTotal&&!original&&existing?.status==="draft"&&parts.length===1&&
+    saved.totalCents===allocated&&["held","pending"].includes(saved.state)&&receiptCents>0);
+  const [confirmation,setConfirmation]=useState("");
+  const correctionKey=JSON.stringify([lookupClient,saved?.receiptId,saved?.state,allocated,receiptCents]);
+  const correcting=canCorrect&&confirmation===correctionKey;
+  const fullCents=correcting?allocated+receiptCents:saved?.totalCents;
+  const chequeAvailable=fullCents-allocated;
+  const chequeAfter=chequeAvailable-receiptCents;
+  const chequeTotal=saved?(missingTotal?"":String(fullCents/100)):typedTotal;
+  const inputDate=watch("receiptDate");
+  const due=saved?.due??manualChequeDue??defaultDueAfterWeek(inputDate||"");
+  const showMoney=(cents:number)=>formatCurrency(cents/100,undefined,lang);
+  const lookupWarning=!lookupEnabled?"":savedParts.isFetching?tr("جارٍ مراجعة سجل الشيكات","Checking register"):
+    savedParts.isError?tr("تعذر قراءة سجل الشيكات. أعد المحاولة","Cannot read register. Retry"):
+    ambiguous?tr("الرقم مسجل في أكثر من بنك. حدد البنك","Select the bank for this number"):
+    saved&&original?tr("راجع الشيك المشترك في سجل الشيكات","Manage shared cheques in the register"):
+    missingTotal?tr("إجمالي الشيك غير متاح. تحقق من تحديث الخادم","Cheque total unavailable. Check server version"):
+    saved&&!["held","pending"].includes(saved.state)?tr("الشيك محصل أو مرتجع","Cheque already cleared or returned"):
+    canCorrect&&!correcting?tr("القيمة المسجلة تساوي السند السابق فقط. راجع أصل الشيك قبل تأكيد الإجمالي.","Verify the cheque face value before confirming the total") :
+    saved&&chequeAfter<0?tr("مبلغ السند أكبر من المتاح في الشيك","Receipt exceeds available cheque balance"):"";
+
   const finalState=chequeState==="cleared"||chequeState==="returned";
   const [finalDate,setFinalDate]=useState<string>(original?.cleared||original?.returned||todayQatar());
   const [keepPlan,setKeepPlan]=useState(true);
   const chequeRef=useRef("");
   const { markChangesSaved } = useUnsavedChanges(isDirty, isAR);
+
+  const [returnDialog,setReturnDialog]=useState(false);
+  const [returnBusy,setReturnBusy]=useState(false);
+  const mayReturn=!!existing&&!!original&&["held","pending","cleared"].includes(original.state);
+  async function returnToDraft(decision:"draft"|"reverse"|"credit"){
+    if(!existing||!mayReturn||returnBusy)return;
+    setReturnBusy(true);
+    try{
+      const response=await chequeRequest<{last:boolean;creditNumber:string|null}>({
+        action:"cancelVoucher",decision,receiptId:existing.id,number:existing.receiptNumber,
+        clientId:existing.clientId,cents:Math.round(Number(existing.amount)*100),revision:original.revision
+      });
+      setReturnDialog(false);
+      markChangesSaved();
+      toast({title:tr("عاد السند إلى مسودة","Receipt restored to draft"),
+        description:(response.last?tr("أزيل الشيك من السجل النشط.","Cheque removed from active register."):tr("بقيت السندات الأخرى كما هي.","Other receipts unchanged."))+
+          (response.creditNumber?tr(" سند الرصيد: "," Credit receipt: ")+response.creditNumber:"")});
+      setLocation("/receipts");
+      void queryClient.invalidateQueries();
+    }catch(error){toast({title:String(error),variant:"destructive"});}
+    finally{setReturnBusy(false);}
+  }
 
   async function issueReceipt(receiptId: number, updateReceiptDate: boolean) {
     return customFetch<{
@@ -355,8 +425,11 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
       toast({title:tr("المبلغ أكبر من المتاح بعد المسودات","Amount exceeds available balance after drafts"),variant:"destructive"});
       return;
     }
+    if(mayReturn&&blank){setReturnDialog(true);return;}
+    if(lookupWarning){toast({title:lookupWarning,variant:"destructive"});return;}
+    if(saved)data={...data,receiptDate:saved.received};
     if(blank)data={...data,status:"draft"};
-    if(tracking&&!blank&&(!bank.trim()||!serial.trim()||!due||!data.receiptDate||!data.clientId||(pending&&!deposited))){
+    if(tracking&&!blank&&(!bank.trim()||!serial.trim()||!due||!data.receiptDate||!data.clientId)){
       toast({title:tr("أكمل بيانات الشيك والعميل والتواريخ","Complete cheque, client and date fields"),variant:"destructive"});
       return;
     }
@@ -388,20 +461,20 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
             tr("هل تأكدت من تحصيل قيمة الشيك في البنك؟ سيتم احتساب المبلغ الآن.","Has the bank cleared this cheque? This will post the amount."):
             tr("هل تؤكد تسجيل الشيك كمرتجع؟","Confirm returned cheque?")))return;
           chequeRef.current ||= chequeUUID();
-          const saved=await chequeRequest<{id:number;receiptId:number}>({action:original?"revise":existing?"registerDraft":"create",revision:original?.revision,asDraft:blank,keepPlan,invoiceId:data.invoiceId?Number(data.invoiceId):null,ref:chequeRef.current,clientId:Number(data.clientId),
+          const chequeResult=await chequeRequest<{id:number;receiptId:number}>({action:original?"revise":existing?"registerDraft":"create",revision:original?.revision,asDraft:blank,keepPlan,invoiceId:data.invoiceId?Number(data.invoiceId):null,ref:chequeRef.current,clientId:Number(data.clientId),
             ...(existing?{draft:{id:existing.id,number:existing.receiptNumber,clientId:Number(existing.clientId),
               invoiceId:existing.invoiceId??null,amount:Number(existing.amount),method:existing.paymentMethod,
               date:existing.receiptDate,notes:existing.notes??""}}:{}),
-            amount:Number(data.amount),notes:data.notes,received:data.receiptDate,due,bank,serial,deposited:pending?deposited:null,finish:finalState?chequeState:null,date:finalDate,
+            amount:Number(data.amount),notes:data.notes,received:data.receiptDate,due,bank,serial,...(correcting?{confirmSharedReceipt:saved.receiptId,priorCents:allocated}:{}),chequeTotal:chequeTotal===""?Number(data.amount):Number(chequeTotal),deposited:deposited||null,finish:finalState?chequeState:null,date:finalDate,
             lines:data.invoiceId?[{invoiceId:Number(data.invoiceId),cents:Math.round(Number(data.amount)*100)}]:lines||[]});
           setAllocationDraft(null);
           markChangesSaved();
           reset(data);
           void queryClient.invalidateQueries();
           if(blank){toast({title:tr("تم حفظ المسودة","Draft saved")});setLocation("/receipts");return;}
-          toast({title:tr("تم تسجيل الشيك","Cheque registered")+" CH-"+saved.id});
-          setLocation("/receipts/dashboard/cheques");
-          try {await openPrintPreview("#/receipts/"+saved.receiptId+"/print");}
+          toast({title:tr("تم تسجيل الشيك","Cheque registered")+" CH-"+chequeResult.id});
+          setLocation("/cheque-register");
+          try {await openPrintPreview("#/receipts/"+chequeResult.receiptId+"/print");}
           catch {toast({title:tr("تم الحفظ. اطبع السند من سجل الشيكات","Saved. Print from the cheque register.")});}
         }catch(e){
           setAllocationDraft(null);
@@ -426,22 +499,22 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
         ...(lines?.length ? { allocation: { requestId: allocationRequestId.current, lines } } : {}),
       };
 
-      let saved;
+      let postedReceipt;
 
       if (isEdit) {
-        saved = await updateMutation.mutateAsync({ id: receiptId, data: payload });
+        postedReceipt = await updateMutation.mutateAsync({ id: receiptId, data: payload });
       } else {
-        saved = await createMutation.mutateAsync({ data: payload });
+        postedReceipt = await createMutation.mutateAsync({ data: payload });
       }
 
-      const savedReceiptKey = getGetReceiptQueryKey(saved.id);
+      const savedReceiptKey = getGetReceiptQueryKey(postedReceipt.id);
       await queryClient.cancelQueries({ queryKey: savedReceiptKey, exact: true });
       queryClient.setQueryData<Receipt>(savedReceiptKey, previous => ({
         ...previous,
-        ...saved,
-        status: saved.status ?? data.status,
-        clientName: saved.clientName || data.clientName || "",
-        invoiceNumber: saved.invoiceNumber || data.invoiceNumber || null,
+        ...postedReceipt,
+        status: postedReceipt.status ?? data.status,
+        clientName: postedReceipt.clientName || data.clientName || "",
+        invoiceNumber: postedReceipt.invoiceNumber || data.invoiceNumber || null,
       }));
 
       allocationRequestId.current = "";
@@ -455,7 +528,7 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
       window.dispatchEvent(new Event("ledger-receipt-saved"));
       if (JSON.stringify(getValues()) === submittedReceiptSnapshot) {
         markChangesSaved();
-        reset({ ...submittedReceiptValues, receiptDate: saved.receiptDate || data.receiptDate, status: saved.status ?? data.status });
+        reset({ ...submittedReceiptValues, receiptDate: postedReceipt.receiptDate || data.receiptDate, status: postedReceipt.status ?? data.status });
       }
 
       toast({
@@ -464,11 +537,11 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
       });
       if(blank){setLocation("/receipts");return;}
       if (!isEdit && (lines?.length || window.electronAPI?.checkLedgerHealth)) {
-        setLocation(`/receipts/${saved.id}/edit`);
+        setLocation(`/receipts/${postedReceipt.id}/edit`);
       }
       if (window.electronAPI?.openExternalPrintWindow) {
         try {
-          await openPrintPreview(`#/receipts/${saved.id}/print`);
+          await openPrintPreview(`#/receipts/${postedReceipt.id}/print`);
         } catch (printError) {
           reportLedgerHealth("print-preview", "print");
           console.error("Receipt print preview error:", printError);
@@ -639,6 +712,28 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
       </div>
 
       {paymentDates.dialog}
+      {mayReturn&&<Dialog open={returnDialog} onOpenChange={v=>{if(!returnBusy)setReturnDialog(v)}}>
+        <DialogContent dir={isAR?"rtl":"ltr"} className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{tr("إعادة السند إلى مسودة","Restore receipt to draft")}</DialogTitle>
+            <DialogDescription>{tr("سيعود السند المحفوظ بنفس رقمه ومبلغه. لن تُحفظ التعديلات الحالية. يُزال الشيك من السجل النشط عند فصل آخر سند.","Restore the saved number and amount. Unsaved edits will be discarded. The last removal closes the cheque.")}</DialogDescription>
+          </DialogHeader>
+          <div className="rounded-lg bg-muted p-3 text-sm">
+            <bdi>{existing?.receiptNumber}</bdi> · {tr("شيك رقم ","Cheque ")}<bdi>{original.serial}</bdi>
+            <div className="mt-2 text-lg font-bold">{formatCurrency(Number(existing?.amount),undefined,lang)}</div>
+          </div>
+          {original.state==="cleared"?<>
+            <b>{tr("هل تريد إلغاء المبلغ من حساب العميل؟","Reverse this amount in the client account?")}</b>
+            <p className="text-sm">{tr("في الحالتين يُفصل المبلغ عن الفاتورة. الاحتفاظ بالرصيد ينشئ سندًا مستقلًا غير مرتبط بفاتورة بدل القبض السابق.","Both choices release the invoice. Keeping credit replaces the payment with a separate unallocated receipt.")}</p>
+            <Button type="button" disabled={returnBusy} variant="destructive" onClick={()=>void returnToDraft("reverse")}>{tr("نعم، عكس القبض","Yes, reverse payment")}</Button>
+            <Button type="button" disabled={returnBusy} onClick={()=>void returnToDraft("credit")}>{tr("لا، الاحتفاظ بالمبلغ كرصيد للعميل","No, keep client credit")}</Button>
+          </>:<>
+            <p>{tr("لم يُحصّل الشيك. لن يتغير رصيد العميل.","Cheque not collected. Client balance stays unchanged.")}</p>
+            <Button type="button" disabled={returnBusy} onClick={()=>void returnToDraft("draft")}>{tr("تأكيد الإعادة إلى مسودة","Confirm return to draft")}</Button>
+          </>}
+          <Button type="button" disabled={returnBusy} variant="outline" onClick={()=>setReturnDialog(false)}>{tr("تراجع","Back")}</Button>
+        </DialogContent>
+      </Dialog>}
       <Dialog open={allocationDraft !== null} onOpenChange={(open) => {
         if (!open && !allocationBusy) setAllocationDraft(null);
       }}>
@@ -804,7 +899,7 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
 
             <div className="space-y-2">
               <Label>{tracking&&!blank?tr("تاريخ استلام الشيك","Cheque received on"):tr("تاريخ السند", "Receipt date")} <span className="text-destructive">*</span></Label>
-              <Input type="date" {...dateInputProps(lang)} {...register("receiptDate")} />
+              {saved?<Input type="date" {...dateInputProps(lang)} readOnly value={saved.received}/>:<Input type="date" {...dateInputProps(lang)} {...register("receiptDate")} />}
               {errors.receiptDate && <p className="text-destructive text-xs">{errors.receiptDate.message}</p>}
             </div>
           </div>
@@ -841,10 +936,9 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
 
             {tracking?<div className="space-y-2">
               <Label htmlFor="cheque-state">{tr("حالة السند","Receipt status")}</Label>
-              <select id="cheque-state" className="w-full rounded-md border bg-background p-2" value={chequeState} onChange={e=>setChequeState(e.target.value)}>
+              <select id="cheque-state" disabled={!!saved&&!original} className="w-full rounded-md border bg-background p-2" value={chequeState} onChange={e=>{if(mayReturn&&e.target.value==="draft"){setReturnDialog(true);return;}setChequeState(e.target.value)}}>
                 <option value="draft">{tr("مسودة","Draft")}</option>
                 <option value="held">{tr("شيك مستلم","Cheque held")}</option>
-                <option value="pending">{tr("تحت التحصيل","Pending clearance")}</option>
                 <option value="cleared">{tr("مقبوض","Cleared")}</option>
                 <option value="returned">{tr("شيك مرتجع","Returned cheque")}</option>
               </select>
@@ -879,11 +973,36 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
               <input type="checkbox" checked={keepPlan} onChange={e=>setKeepPlan(e.target.checked)}/>
               {tr("الاحتفاظ بالتوزيع الحالي","Keep current allocation")} {original.invoices?.join(" · ")}
             </label>}
-            <label>{tr("البنك","Bank")}<Input required maxLength={100} value={bank} onChange={e=>setBank(e.target.value)}/></label>
+            <label>{tr("البنك","Bank")}<Input required={!saved} maxLength={100} value={bank} onChange={e=>setBank(e.target.value)}/></label>
             <label>{tr("رقم الشيك","Cheque number")}<Input required maxLength={60} value={serial} onChange={e=>setSerial(e.target.value)}/></label>
-            <label>{tr("تاريخ الاستحقاق","Due date")}<Input required type="date" value={due} onChange={e=>setDue(e.target.value)}/></label>
-            {pending&&<label>{tr("تاريخ الإيداع","Deposit date")}<Input required type="date" max={todayQatar()} value={deposited} onChange={e=>setDeposited(e.target.value)}/></label>}
-            {finalState&&<label>{chequeState==="cleared"?tr("تاريخ التحصيل","Clearance date"):tr("تاريخ الارتجاع","Return date")}<Input required type="date" min={pending?deposited:watch("receiptDate")} max={todayQatar()} value={finalDate} onChange={e=>setFinalDate(e.target.value)}/></label>}
+            <label>{tr("القيمة الإجمالية للشيك (ر.ق)","Total cheque value (QAR)")}
+              <Input dir="ltr" type="number" step="0.01" min={Number(watch("amount"))||0.01} placeholder={saved?"":String(watch("amount")||"")} readOnly={!!saved} value={chequeTotal} onChange={e=>setChequeTotal(e.target.value)}/>
+              <small>{correcting?tr("الإجمالي المؤكد عند الحفظ","Confirmed on save"):saved?tr("من سجل الشيكات","From register"):tr("أدخل إجمالي الشيك مرة واحدة، أو اتركه فارغًا لسند واحد.","Enter the full amount once. Leave blank for one receipt.")}</small>
+            </label>
+            <label>{tr("تاريخ الاستحقاق","Due date")}<Input required type="date" readOnly={!!saved} value={due} onChange={e=>setDue(e.target.value)}/></label>
+            <label>{tr("تاريخ الإيداع (اختياري)","Deposit date (optional)")}<Input type="date" min={saved?.received||watch("receiptDate")} max={todayQatar()} readOnly={!!saved&&!original} value={deposited} onChange={e=>setDeposited(e.target.value)}/></label>
+            {finalState&&<label>{chequeState==="cleared"?tr("تاريخ التحصيل","Clearance date"):tr("تاريخ الارتجاع","Return date")}<Input required type="date" min={deposited||watch("receiptDate")} max={todayQatar()} value={finalDate} onChange={e=>setFinalDate(e.target.value)}/></label>}
+            {saved&&!missingTotal&&<div aria-live="polite" className="col-span-full rounded-lg border border-teal-500/40 bg-teal-500/5 p-3">
+              <div className="flex flex-wrap justify-between gap-2 text-sm font-semibold">
+                <span>{saved.bank} · <bdi>{saved.serial}</bdi></span>
+                <span>{tr("السندات السابقة","Prior receipts")} {parts.map(r=>r.receiptNumber).join(" · ")}</span>
+              </div>
+              <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {([ [tr("إجمالي الشيك","Cheque total"),fullCents],
+                    [tr("المخصوم لسندات سابقة","Already allocated"),allocated],
+                    [tr("المتاح لهذا السند","Available"),chequeAvailable],
+                    [tr("المتبقي بعد هذا السند","Remaining after receipt"),chequeAfter] ] as [string,number][]).map(([label,value])=>
+                  <div key={label} className="rounded-md bg-background p-2 text-center"><dt className="text-xs text-muted-foreground">{label}</dt>
+                  <dd dir="ltr" className={value<0?"font-bold text-destructive":"font-bold tabular-nums"}>{value<0?"—":showMoney(value)}</dd></div>)}
+              </dl>
+              {canCorrect&&<label className="mt-3 flex items-center gap-2 font-semibold">
+                <input type="checkbox" checked={correcting} onChange={e=>setConfirmation(e.target.checked?correctionKey:"")}/>
+                {tr("أؤكد أن الشيك نفسه يغطي السندين وأن قيمته المطبوعة هي ","I confirm the same cheque covers both receipts and its face value is ")}
+                <bdi>{showMoney(allocated+receiptCents)}</bdi>
+              </label>}
+            </div>}
+            {lookupWarning&&<div role="status" className="col-span-full text-sm font-semibold text-amber-700">{lookupWarning}
+              {savedParts.isError&&<button type="button" className="mx-2 underline" onClick={()=>void savedParts.refetch()}>{tr("إعادة المحاولة","Retry")}</button>}</div>}
             <p className="col-span-full text-sm">{tr("يتبع تاريخ السند آخر حركة للشيك. يُحتسب المبلغ عند تأكيد التحصيل فقط.","The voucher date follows the latest cheque movement. Only confirmed clearance posts payment.")}</p>
           </fieldset>}
 
@@ -951,6 +1070,7 @@ function ReceiptEditor({ existing,startDraft=false }: { existing?: Receipt;start
 
         {/* Action bar */}
         <div className="fixed bottom-6 right-6 left-6 md:right-[18rem] flex gap-3 justify-end z-10">
+          {mayReturn&&<Button type="button" variant="outline" disabled={returnBusy||isSubmitting} className="bg-background text-red-600 shadow-lg" onClick={()=>setReturnDialog(true)}>{tr("إعادة السند إلى مسودة","Restore to draft")}</Button>}
           <Link href="/receipts">
             <Button type="button" variant="outline" className="bg-background shadow-lg">
               {tr("إلغاء", "Cancel")}

@@ -247,7 +247,7 @@ export default function ReceiptPrint() {
   const allocations = (receipt as { allocations?: { invoiceNumber: string }[] }).allocations ?? [];
   const cheque=(receipt as {cheque?:{state:string;serial:string;bank:string;received:string;due:string;deposited?:string;returned?:string;cleared?:string;invoices:string[]}}).cheque;
   const chequeLabel=cheque?({
-    held:isAR?"شيك مستلم":"Cheque received",pending:isAR?"تحت التحصيل":"Pending clearance",
+    held:isAR?"شيك مستلم":"Cheque received",pending:isAR?"شيك مستلم":"Cheque received",
     returned:isAR?"شيك مرتجع":"Returned cheque",cleared:isAR?"مقبوض":"Cleared",
   } as Record<string,string>)[cheque.state]:undefined;
   const conditional=cheque?.state==="held"||cheque?.state==="pending";
@@ -261,8 +261,7 @@ export default function ReceiptPrint() {
   const previewStatus = String(receipt.status ?? "draft");
 
   const previewStatusColor =
-    cheque?.state==="held"?"bg-blue-100 border-blue-300 text-blue-800"
-    : cheque?.state==="pending"?"bg-amber-100 border-amber-300 text-amber-900"
+    conditional?"bg-blue-100 border-blue-300 text-blue-800"
     : previewStatus === "cancelled"
       ? "bg-red-100 border-red-300 text-red-800"
     : previewPartial

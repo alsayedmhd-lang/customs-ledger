@@ -27,6 +27,7 @@ const InvoiceForm = lazy(() => import("./pages/invoices/form"));
 const InvoiceReceipt = lazy(() => import("./pages/invoices/receipt"));
 const TemplatesList = lazy(() => import("./pages/templates/index"));
 const StatementsIndex = lazy(() => import("./pages/statements/index"));
+const ChequeRegister = lazy(() => import("./pages/receipts/register"));
 const ReceiptsList = lazy(() => import("./pages/receipts/index"));
 const ReceiptForm = lazy(() => import("./pages/receipts/form"));
 const ReceiptPrint = lazy(() => import("./pages/receipts/print"));
@@ -170,6 +171,7 @@ function ProtectedRouter() {
         <Route path="/invoices/:id/receipt" component={InvoiceReceipt} />
         <Route path="/statements" component={StatementsIndex} />
         <Route path="/receipts" component={ReceiptsList} />
+        <Route path="/cheque-register" component={ChequeRegister} />
         <Route path="/receipts/dashboard/:filter" component={ReceiptsList} />
         <Route path="/receipts/new" component={ReceiptForm} />
         <Route path="/receipts/:id/edit" component={ReceiptForm} />

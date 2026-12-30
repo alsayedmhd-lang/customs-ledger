@@ -233,10 +233,10 @@ return (
     </div>
 
     <div className="flex items-center gap-2">
-      <button
+      <button data-ledger-action="amount"
         type="button"
         onClick={() => setShowAmounts(v => !v)}
-        className="h-[36px] px-3 rounded-xl border border-yellow-400 bg-yellow-50 text-yellow-700 hover:bg-yellow-100 transition flex items-center gap-1.5 text-[11px] font-medium shadow-sm"
+        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${showAmounts ? "bg-white/90 dark:bg-white/10 border-border text-slate-700 dark:text-white hover:bg-white dark:hover:bg-white/20" : "bg-amber-100 dark:bg-white/10 border-amber-200 dark:border-border text-amber-800 dark:text-white hover:bg-amber-200 dark:hover:bg-white/20"}`}
       >
         {showAmounts ? (
           <EyeOff className="w-4 h-4" />
@@ -371,8 +371,8 @@ return (
       </div>
 
      {/* Summary */}
-      <div className="order-2 grid grid-cols-1 md:grid-cols-4 gap-4">
-        <div className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
+      <div data-ledger-grid="summary" className="order-2 grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div data-ledger-tile="summary" data-ledger-tone="violet" className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
           <div>
             <div className="text-sm text-muted-foreground">{tr("العميل", "Client")}</div>
 
@@ -388,7 +388,7 @@ return (
           </div>
         </div>
 
-        <div className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
+        <div data-ledger-tile="summary" data-ledger-tone="red" className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
           <div>
             <div className="text-sm text-muted-foreground">
               {tr("إجمالي المدين", "Total debit")}
@@ -404,7 +404,7 @@ return (
           </div>
         </div>
 
-        <div className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
+        <div data-ledger-tile="summary" data-ledger-tone="green" className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
           <div>
             <div className="text-sm text-muted-foreground">
               {tr("إجمالي الدائن", "Total credit")}
@@ -420,7 +420,7 @@ return (
           </div>
         </div>
 
-        <div className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
+        <div data-ledger-tile="summary" data-ledger-tone={finalBalance>0?"red":finalBalance<0?"green":"blue"} className="bg-card border border-border rounded-2xl p-4 shadow-sm flex items-center justify-between">
           <div>
             <div className="text-sm text-muted-foreground">
               {tr("الرصيد", "Balance")}

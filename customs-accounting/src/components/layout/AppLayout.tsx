@@ -1,3 +1,4 @@
+import { Landmark as ChequeRegisterIcon } from "lucide-react";
 import { useCallback, useState, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
@@ -198,6 +199,8 @@ export default function AppLayout({ children }: AppLayoutProps) {
     { name: t("dashboard"), href: "/", icon: LayoutDashboard, color: "text-blue-200" },
     { name: t("invoices"), href: "/invoices", icon: FileText, color: "text-emerald-200" },
     { name: t("receipts"), href: "/receipts", icon: ReceiptText, color: "text-cyan-200" },
+    ...(!isClient&&(user?.role==="admin"||(user?.permissions?.canEditInvoices&&user?.permissions?.canEditReceipts))
+      ? [{name:isAR?"سجل الشيكات":"Cheque register",href:"/cheque-register",icon:ChequeRegisterIcon,color:"text-amber-200"}] : []),
     ...(!isClient || clientCanViewSummary
       ? [{ name: isClient ? (isAR ? "ملخص العميل المالي" : "Customer Financial Summary") : "customerLedger", href: "/customer-ledger", icon: FileText, color: "text-violet-200" }]
       : []),
@@ -217,6 +220,18 @@ export default function AppLayout({ children }: AppLayoutProps) {
       : []),
     { name: t("trash"), href: "/trash", icon: Trash2, color: "text-rose-200" },
   ]).filter((item) => !isClient || clientAllowedHrefs.has(item.href));
+  const ledgerNavGroups: string[][] = [["/"],["/invoices","/receipts","/cheque-register","/accounting"],["/customer-ledger","/statements","/clients"],["/templates","/users","/settings"],["/trash"]];
+  const ledgerNavOrder = ledgerNavGroups.flat();
+  const navRank = (href:string) => {
+    const rank = ledgerNavOrder.indexOf(href);
+    return rank < 0 ? ledgerNavOrder.length - 1.5 : rank;
+  };
+  const sidebarLinks = isDeveloperSupportMode ? navItems :
+    [...navItems].sort((a,b)=>navRank(a.href)-navRank(b.href));
+  const navSection = (href:string) => ledgerNavGroups.findIndex(group=>group.includes(href));
+  const needsDivider = (index:number) => !isDeveloperSupportMode && index>0 &&
+    navSection(sidebarLinks[index-1].href)!==navSection(sidebarLinks[index].href);
+
 
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const resolvedName = (isAR ? user?.displayNameAr : user?.displayNameEn) || user?.displayName || "";
@@ -295,13 +310,15 @@ export default function AppLayout({ children }: AppLayoutProps) {
 
       {/* Nav */}
       <nav className={cn("flex-1 space-y-0.5 overflow-y-auto transition-all duration-200", collapsed ? "p-2" : "p-3")}>
-        {navItems.map((item) => {
+        {sidebarLinks.map((item,index) => {
           const isActive =
             location === item.href ||
             (item.href !== "/" && location.startsWith(item.href));
           const label = t(item.name as any) || item.name;
           return (
-            <Link key={item.href} href={item.href} onClick={() => setMobileOpen(false)}>
+            <div key={item.href}>
+              {needsDivider(index)&&<div aria-hidden="true" style={{height:1,margin:collapsed?"5px 7px":"5px 12px",backgroundColor:"var(--sb-border)",pointerEvents:"none"}}/>}
+              <Link href={item.href} onClick={() => setMobileOpen(false)}>
               <div
                 className={cn(
                   "rounded-xl font-medium transition-all duration-200 cursor-pointer group",
@@ -378,6 +395,7 @@ export default function AppLayout({ children }: AppLayoutProps) {
                 </div>
               </div>
             </Link>
+            </div>
           );
         })}
       </nav>

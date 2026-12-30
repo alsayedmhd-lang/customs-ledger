@@ -110,13 +110,9 @@ export default function StatementsIndex() {
           <h1 className="text-2xl font-bold text-foreground">{t("statements")}</h1>
           <p className="text-muted-foreground text-sm mt-0.5">{lang === "ar" ? "ملخص أرصدة جميع العملاء" : "Summary of all client balances"} {describeDatePeriod(fromDate, toDate, lang)}</p>
         </div>
-        <button
+        <button data-ledger-action="amount"
           onClick={() => { setShowAmounts(v => !v); setRowAmountVisibility({}); }}
-          className={`self-start sm:self-auto flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${
-            showAmounts
-              ? "bg-card border-border text-muted-foreground hover:bg-muted/40"
-              : "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-400"
-          }`}
+          className={`self-start sm:self-auto flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-all ${showAmounts ? "bg-white/90 dark:bg-white/10 border-border text-slate-700 dark:text-white hover:bg-white dark:hover:bg-white/20" : "bg-amber-100 dark:bg-white/10 border-amber-200 dark:border-border text-amber-800 dark:text-white hover:bg-amber-200 dark:hover:bg-white/20"}`}
         >
           {showAmounts ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
           {showAmounts ? (isAR ? "إخفاء الأرقام" : "Hide Numbers") : (isAR ? "إظهار الأرقام" : "Show Numbers")}
@@ -124,8 +120,8 @@ export default function StatementsIndex() {
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm flex items-center gap-4">
+      <div data-ledger-grid="summary" className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div data-ledger-tile="summary" data-ledger-tone="blue" className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm flex items-center gap-4">
           <div className="p-3 bg-primary/10 rounded-xl text-primary flex-shrink-0">
             <User className="w-5 h-5" />
           </div>
@@ -134,7 +130,7 @@ export default function StatementsIndex() {
             <p className="text-2xl font-black mt-0.5">{clientSummaries.length}</p>
           </div>
         </div>
-        <div className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm flex items-center gap-4">
+        <div data-ledger-tile="summary" data-ledger-tone="green" className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm flex items-center gap-4">
           <div className="p-3 bg-emerald-100 dark:bg-emerald-900/30 rounded-xl text-emerald-600 dark:text-emerald-400 flex-shrink-0">
             <TrendingUp className="w-5 h-5" />
           </div>
@@ -143,7 +139,7 @@ export default function StatementsIndex() {
             <p className="text-2xl font-black font-mono mt-0.5">{showAmounts ? formatCurrency(totalReceived, currencySymbol, lang) : hidden}</p>
           </div>
         </div>
-        <div className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm flex items-center gap-4">
+        <div data-ledger-tile="summary" data-ledger-tone="red" className="bg-card border border-border/50 rounded-2xl p-5 shadow-sm flex items-center gap-4">
           <div className="p-3 bg-red-100 dark:bg-red-900/30 rounded-xl text-red-500 dark:text-red-400 flex-shrink-0">
             <TrendingDown className="w-5 h-5" />
           </div>
