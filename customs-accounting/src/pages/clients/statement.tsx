@@ -351,7 +351,7 @@ export default function ClientStatement() {
 
         {/* ══ CLIENT INFO + SUMMARY ════════════════════════════════════════ */}
         <div className="px-6 py-3 border-b border-gray-300" style={{ position: "relative", zIndex: 1 }}>
-          <div className="grid grid-cols-2 gap-6">
+          <div data-lgr-pair="yes" className="grid grid-cols-2 gap-6">
             {/* Client details */}
             <div>
               <p className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">بيانات العميل / Client Details</p>
@@ -390,39 +390,25 @@ export default function ClientStatement() {
             </div>
 
             {/* Summary box */}
-            <div className="border-2 border-gray-700 rounded text-sm">
-              <div className="bg-gray-800 text-white text-center py-1 font-bold text-xs uppercase tracking-widest">
-                ملخص الحساب / Account Summary
-              </div>
+            <div data-lgr-panel="yes" className="border-2 border-gray-700 rounded text-sm">
+              <div className="bg-gray-800 text-white text-center py-1 font-bold text-xs uppercase tracking-widest" data-lgr-grid="title"><span>ACCOUNT SUMMARY</span><span>ملخص الحساب</span><style>{"\n[data-lgr-grid] {display:grid!important;grid-template-columns:minmax(max-content,1fr) max-content minmax(max-content,1fr)!important;gap:0 4px!important;direction:ltr!important;align-items:center!important;padding-inline:8px!important;break-inside:avoid}\n[data-lgr-grid] > :is(span,div,strong,b) {white-space:nowrap!important;width:auto!important;min-width:0!important;max-width:none!important;padding-inline:0!important;margin-inline:0!important;letter-spacing:normal!important;line-height:1.35!important;text-align:left!important;direction:ltr!important}\n[data-lgr-grid] > :nth-child(3) {text-align:right!important;direction:rtl!important;}\n[data-lgr-grid] > :nth-child(2),[data-lgr-grid] > :nth-child(2) * {text-align:center!important;direction:ltr!important;font-variant-numeric:tabular-nums;font-weight:700!important;letter-spacing:0!important}\n[data-lgr-grid=\"due\"] > * {font-weight:800!important}\n[data-lgr-grid=\"title\"] {grid-template-columns:55fr 45fr!important;}\n[data-lgr-grid=\"title\"] > span:nth-child(2) {direction:rtl!important;text-align:right!important;}\n\n[data-lgr-grid] > *,[data-lgr-grid] > * * {font-family:inherit!important;font-size:inherit!important}\n[data-lgr-grid]:not([data-lgr-grid=\"title\"]) {font-size:inherit!important;font-family:inherit!important}\n[data-lgr-grid=\"title\"] {font-family:inherit!important;letter-spacing:normal!important}\n\n[data-lgr-pair] {display:flex!important;flex-wrap:nowrap!important;column-gap:3%!important;align-items:stretch!important;min-width:0!important}\n[data-lgr-pair] > * {box-sizing:border-box!important;width:auto!important;min-width:0!important;max-width:none!important;flex:1 1 0%!important}\n[data-lgr-pair] > [data-lgr-panel] {flex:0 0 max-content!important;min-width:52.38%!important;max-width:55.775%!important}\n[data-lgr-panel] [data-lgr-grid] {container-type:normal!important;box-sizing:border-box!important}\n"}</style></div>
 
               <div className="divide-y divide-gray-200">
-                <div className="flex justify-between px-4 py-1.5">
-                  <span className="text-gray-600">إجمالي الفواتير / Total Invoiced</span>
-                  <span className="font-mono font-bold text-gray-800">
+                <div className="flex justify-between px-4 py-1.5" data-lgr-grid="line"><span className="text-gray-600">Total Invoiced</span><span className="font-mono font-bold text-gray-800">
                     {formatCurrency(filteredTotalDue, currencySymbol, lang)}
-                  </span>
-                </div>
+                  </span><span className="text-gray-600">إجمالي الفواتير</span></div>
 
-                <div className="flex justify-between px-4 py-1.5">
-                  <span className="text-gray-600">إجمالي المدفوع / Total Paid</span>
-                  <span className="font-mono font-bold text-green-700">
+                <div className="flex justify-between px-4 py-1.5" data-lgr-grid="line"><span className="text-gray-600">Total Paid</span><span className="font-mono font-bold text-green-700">
                     {formatCurrency(filteredTotalPaid, currencySymbol, lang)}
-                  </span>
-                </div>
+                  </span><span className="text-gray-600">إجمالي المدفوع</span></div>
 
-                <div className="flex justify-between px-4 py-2 bg-gray-50">
-                  <span className="font-black text-gray-900">
-                    الرصيد المستحق / Balance Due
-                  </span>
-
-                  <span
+                <div className="flex justify-between px-4 py-2 bg-gray-50" data-lgr-grid="due"><span className="font-black text-gray-900">Balance Due</span><span
                     className={`font-mono font-black text-base ${
                       filteredBalance > 0 ? "text-red-700" : "text-green-700"
                     }`}
                   >
                     {formatCurrency(filteredBalance, currencySymbol, lang)}
-                  </span>
-                </div>
+                  </span><span className="font-black text-gray-900">الرصيد المستحق</span></div>
               </div>
             </div>
            </div>
