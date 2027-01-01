@@ -28,7 +28,7 @@ export async function persistPendingInvoiceAttachments(
   },
   change: (key: string, entry: PendingInvoiceAttachment | null) => void,
 ): Promise<boolean> {
-  if (!Number.isSafeInteger(context.invoiceId) || context.invoiceId <= 0 || !/^[a-zA-Z0-9]{14}$/.test(context.declarationBaseNumber)) {
+  if (!Number.isSafeInteger(context.invoiceId) || context.invoiceId <= 0 || !/^[a-zA-Z0-9]{1,14}$/.test(context.declarationBaseNumber)) {
     throw new Error("Invalid saved invoice or declaration number");
   }
   let complete = true;

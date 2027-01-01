@@ -1080,7 +1080,7 @@ router.get("/invoices/duplicate-check", requireAuth, async (req, res) => {
     const shipmentBase = getDuplicateShipmentBase(typeof req.query.shipmentRef === "string" ? req.query.shipmentRef : "");
     const bill = typeof req.query.billOfLading === "string" ? req.query.billOfLading.trim().toUpperCase() : "";
     const excludeId = Number(req.query.excludeInvoiceId) || 0;
-    const checkShipment = shipmentBase.length === 14;
+    const checkShipment = shipmentBase.length > 0;
     const checkBill = Boolean(bill);
     if (!checkShipment && !checkBill) return res.json({ shipmentMatches: [], billMatches: [] });
 
@@ -2163,10 +2163,11 @@ export function formatItem(item: typeof invoiceItemsTable.$inferSelect) {
 }
 
 function getShipmentBase(value: unknown) {
-  return String(value ?? "")
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .trim()
-    .slice(0, 14);
+  return String(value ?? "").trim()
+    .replace(/^\(\d+\)\s*/, "")
+    .replace(/(?:\s*\(\s*\d+\s*\))+$/, "")
+    .replace(/\s*[-/]\s*\d+$/, "")
+    .replace(/[^a-zA-Z0-9]/g, "");
 }
 
 function normalizeShipmentFullNumber(value: string | null | undefined) {
@@ -2206,7 +2207,7 @@ async function generateNextDeclarationNumber(
   const requested = String(requestedDeclarationNumber ?? "").trim();
   const declarationBaseNumber = getShipmentBase(requested);
 
-  if (!requested || declarationBaseNumber.length < 14) {
+  if (!requested || !declarationBaseNumber) {
     return requested || null;
   }
 

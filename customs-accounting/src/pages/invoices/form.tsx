@@ -239,12 +239,17 @@ type AttachmentSelectResult = {
   error?: string;
 };
 
-function isValidDeclarationNumber(value: string | null | undefined) {
-  const number = String(value ?? "").trim()
+function declarationKey(value: string | null | undefined) {
+  return String(value ?? "").trim()
     .replace(/^\(\d+\)\s*/, "")
     .replace(/(?:\s*\(\s*\d+\s*\))+$/, "")
-    .replace(/\s*[-/]\s*\d+$/, "");
-  return /^[a-zA-Z0-9]{14}$/.test(number) && /[0-9]/.test(number);
+    .replace(/\s*[-/]\s*\d+$/, "")
+    .replace(/\s+/g, "");
+}
+
+function isValidDeclarationNumber(value: string | null | undefined) {
+  const number = declarationKey(value);
+  return /^[a-zA-Z0-9]+$/.test(number) && /[0-9]/.test(number);
 }
 
 function getDeclarationBaseNumber(value: string | null | undefined) {
@@ -1388,7 +1393,9 @@ export default function InvoiceForm() {
   useEffect(() => {
     if (!focusCopiedShipment) return;
     const frame = window.requestAnimationFrame(() => {
-      setFocus("shipmentRef");
+      if (document.activeElement === document.body) {
+        setFocus("shipmentRef", { shouldSelect: true });
+      }
       setFocusCopiedShipment(false);
     });
     return () => window.cancelAnimationFrame(frame);
@@ -1434,10 +1441,8 @@ export default function InvoiceForm() {
   const declarationBaseNumber = getDeclarationBaseNumber(shipmentRefWatch);
   const [duplicateField, setDuplicateField] = useState<"shipment" | "bill" | null>(null);
   const billOfLadingWatch = watch("billOfLading");
-  const duplicateDeclarationBase = getDeclarationBaseNumber(
-    String(shipmentRefWatch ?? "").replace(/^\s*\(\d+\)\s*/, "")
-  );
-  const duplicateShipmentBase = duplicateField === "shipment" && duplicateDeclarationBase.length === 14 ? duplicateDeclarationBase : "";
+  const duplicateDeclarationBase = isValidDeclarationNumber(shipmentRefWatch) ? declarationKey(shipmentRefWatch) : "";
+  const duplicateShipmentBase = duplicateField === "shipment" ? duplicateDeclarationBase : "";
   const normalizedDuplicateBill = String(billOfLadingWatch ?? "").trim().toUpperCase();
   const duplicateBill = duplicateField === "bill" && normalizedDuplicateBill.length > 0 ? normalizedDuplicateBill : "";
   const duplicateExcludeId = isEdit ? invoiceId : 0;
@@ -1518,7 +1523,7 @@ export default function InvoiceForm() {
   const warnInvalidDeclaration = () => {
     toast({
       title: isAR ? "رقم البيان غير صحيح" : "Invalid declaration number",
-      description: isAR ? "أدخل رقم بيان أساسيًا من 14 حرفًا أو رقمًا يتضمن أرقامًا. يمكنك إضافة لاحقة مثل ‎-1 أو ‎/1 أو (1)." : "Enter a 14-character alphanumeric declaration containing digits. You can add a suffix such as -1, /1, or (1).",
+      description: isAR ? "أدخل رقمًا واحدًا على الأقل. يمكن إضافة حروف إنجليزية ومسافات ولاحقة مثل ‎-1 أو ‎/1 أو (1)." : "Include at least one digit. English letters, spaces and suffixes like -1, /1 or (1) are allowed.",
       variant: "destructive",
       duration: 5000,
     });
@@ -1534,20 +1539,20 @@ export default function InvoiceForm() {
       setFocus("shipmentRef");
       return;
     }
-    const shipmentRef = getDeclarationBaseNumber(String(data.shipmentRef ?? "").replace(/^\s*\(\d+\)\s*/, ""));
+    const shipmentRef = declarationKey(data.shipmentRef);
     const bill = String(data.billOfLading ?? "").trim().toUpperCase();
     const referencesChanged = !isEdit || isCopyMode ||
       data.shipmentRef !== (existingInvoice?.shipmentRef ?? "") ||
       data.billOfLading !== (existingInvoice?.billOfLading ?? "");
     if (isDesktop && referencesChanged && !advanceAllocation && !receiptCorrection && data.status !== "cancelled" &&
-        (shipmentRef.length === 14 || bill)) {
+        (shipmentRef.length > 0 || bill)) {
       if (checkingReferencesBeforeSave.current) return;
       checkingReferencesBeforeSave.current = true;
       if (closingPayment) setCheckingClosingReferences(true);
       const before = JSON.stringify(getValues());
       try {
         const params = new URLSearchParams();
-        if (shipmentRef.length === 14) params.set("shipmentRef", shipmentRef);
+        if (shipmentRef.length > 0) params.set("shipmentRef", shipmentRef);
         if (bill) params.set("billOfLading", bill);
         if (isEdit && !isCopyMode) params.set("excludeInvoiceId", String(invoiceId));
         const response = await fetch(`${import.meta.env.VITE_API_BASE_URL}/api/invoices/duplicate-check?${params}`, {
@@ -1590,8 +1595,8 @@ export default function InvoiceForm() {
     }
     if (pendingAttachmentsRef.current.length > 0) {
       const base = attachmentDeclarationBase(String(data.shipmentRef || ""));
-      if (base.length !== 14) {
-        toast({ title: isAR ? "أدخل رقم بيان صحيحًا من 14 حرفًا أو رقمًا أولًا" : "Enter a valid 14-character declaration number first", variant: "destructive" });
+      if (!base) {
+        toast({ title: isAR ? "أدخل رقم بيان صحيحًا أولًا" : "Enter a valid declaration number first", variant: "destructive" });
         setFocus("shipmentRef");
         return;
       }
@@ -3059,11 +3064,10 @@ export default function InvoiceForm() {
               </label>
               <input
                 {...register("shipmentRef")}
-                onFocus={() => setDuplicateField("shipment")}
+                onInput={() => setDuplicateField("shipment")}
                 onBlur={(event) => {
                   void register("shipmentRef").onBlur(event);
                   setDuplicateField(null);
-                  if (event.target.value.trim() && !isValidDeclarationNumber(event.target.value)) warnInvalidDeclaration();
                 }}
                 placeholder={isAR ? "رقم البيان " : "Declaration Number"}
                 className={inputCls}
