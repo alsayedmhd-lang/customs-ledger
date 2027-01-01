@@ -7,7 +7,7 @@ import { receiptPartyName, readReceiptPartyColumn, RECEIPT_PARTY_STORAGE_KEY, ty
 import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } from "@/components/layout/TableRowNumber";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "wouter";
 import { walletBalancesQuery } from "@/lib/dashboard-balances";
 import { motion } from "framer-motion";
@@ -157,7 +157,7 @@ export default function ReceiptsList() {
 
   const [unallocated, setUnallocated] = useSessionTableFilter(filterScope, "unallocated", showUnallocated);
   const wallet = useQuery({ ...walletBalancesQuery(user?.id), enabled: unallocated && !!user });
-  const walletByReceipt = new Map(wallet.data?.receipts.map(receipt => [receipt.id, receipt.availableCents]));
+  const walletByReceipt = useMemo(() => new Map(wallet.data?.receipts.map(receipt => [receipt.id, receipt.availableCents])), [wallet.data]);
   const [fromDate, setFromDate] = useSessionTableFilter(filterScope, "fromDate", () => showUnallocated||chequeView ? "" : getDefaultDateRange().from);
   const [toDate, setToDate] = useSessionTableFilter(filterScope, "toDate", () => showUnallocated||chequeView ? "" : getDefaultDateRange().to);
   
@@ -200,9 +200,9 @@ const receiptStatusClass: Record<string, string> = {
 const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
   receiptPartyName(receipt, clients ?? [], partyColumn);
 
-  const cardRows = (receipts ?? []).filter((r) => {
+  const q = search.toLowerCase();
+  const cardRows = useMemo(() => (receipts ?? []).filter((r) => {
     if (unallocated && !walletByReceipt.has(r.id)) return false;
-    const q = search.toLowerCase();
     const receiptDate = String((r as any).receiptDate || (r as any).receivedAt || "").slice(0, 10);
     return (
       ((r as any).cheque?.serial?.toLowerCase().includes(q) || (r.receiptNumber ?? "").toLowerCase().includes(q) ||
@@ -214,13 +214,25 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
       (!toDate || receiptDate <= toDate) &&
       matchesFilter(paymentMethodFilter, r.paymentMethod)
     );
-  });
+  }), [receipts, clients, unallocated, walletByReceipt, q, fromDate, toDate, paymentMethodFilter]);
 
-  const filtered=cardRows.filter(r=>matchesFilter(statusFilter,voucherState(r)));
+  const filtered = useMemo(() => cardRows.filter(r => matchesFilter(statusFilter, voucherState(r))), [cardRows, statusFilter]);
   const todayQatarDate=new Date().toLocaleDateString("sv-SE",{timeZone:"Asia/Qatar"});
   const displayAmount = (receipt: (typeof receipts)[number]) => unallocated
     ? (walletByReceipt.get(receipt.id) ?? 0) / 100
     : Number(receipt.amount) || 0;
+
+  const statusSums = useMemo(() => {
+    const sums = new Map<string, { count: number; cents: number }>();
+    for (const row of cardRows) {
+      const status = voucherState(row);
+      const sum = sums.get(status) ?? { count: 0, cents: 0 };
+      sum.count++;
+      sum.cents += Math.round(displayAmount(row) * 100);
+      sums.set(status, sum);
+    }
+    return sums;
+  }, [cardRows, unallocated, walletByReceipt]);
 
   const receiptStatusTotals = [
     {status:"issued",label:tr("المقبوض","Received"),color:"text-emerald-700 dark:text-emerald-400",dot:"bg-emerald-500"},
@@ -229,8 +241,8 @@ const getPartyName = (receipt: Parameters<typeof receiptPartyName>[0]) =>
     {status:"draft",label:tr("المسودات","Drafts"),color:"text-slate-600 dark:text-slate-300",dot:"bg-slate-400"},
     {status:"cancelled",label:tr("الملغى","Cancelled"),color:"text-rose-700 dark:text-rose-400",dot:"bg-rose-500"},
   ].map(entry=>{
-    const rows=cardRows.filter(receipt=>voucherState(receipt)===entry.status);
-    return {...entry,count:rows.length,total:rows.reduce((sum,row)=>sum+Math.round(displayAmount(row)*100),0)/100};
+    const sum = statusSums.get(entry.status);
+    return { ...entry, count: sum?.count ?? 0, total: (sum?.cents ?? 0) / 100 };
   });
 
   const deleteAllocations = receiptAllocations(receipts?.find((receipt) => receipt.id === deleteId));

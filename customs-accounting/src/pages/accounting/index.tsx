@@ -8,7 +8,7 @@ import { RowNumberHead, RowNumberCell, RowNumberCol, useNumberedTableLayout } fr
 import { useListInvoices } from "@workspace/api-client-react";
 import { describeDatePeriod } from "@/lib/date-period-description";
 import ResizableScrollArea from "@/components/layout/ResizableScrollArea";
-import { useState, useRef, useMemo, useEffect, useCallback, useSyncExternalStore } from "react";
+import { memo, useState, useRef, useMemo, useEffect, useCallback, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -168,8 +168,10 @@ function PaidToggle({
 }) {
   return (
     <button
+      type="button"
+      aria-pressed={checked}
       onClick={onChange}
-      className={`w-6 h-6 rounded-md border-2 flex items-center justify-center mx-auto transition-all ${
+      className={`w-6 h-6 rounded-md border-2 flex items-center justify-center mx-auto transition-none ${
         checked
           ? `${color} text-white shadow-sm`
           : "border-border bg-background text-transparent hover:opacity-70"
@@ -384,6 +386,226 @@ function readAccountingInvoiceLink() {
   return new URLSearchParams(query).get("invoice") ?? "";
 }
 
+// Keep unaffected rows mounted and skip their render on individual edits.
+const AccountingTableRow = memo(function AccountingTableRow({
+  row, idx, edit, partyName, referenceColumn, shipmentRef, rowAmountsVisible,
+  isSaving, isSaved, isHighlighted, highlightRef, drivers, locations,
+  setField, saveRow, toggleRowAmounts,
+}: {
+  row: AccountingRow;
+  idx: number;
+  edit?: RowEdit;
+  partyName: string;
+  referenceColumn: "invoiceNumber" | "shipmentRef";
+  shipmentRef?: string | null;
+  rowAmountsVisible: boolean;
+  isSaving: boolean;
+  isSaved: boolean;
+  isHighlighted: boolean;
+  highlightRef: React.RefObject<HTMLTableRowElement | null>;
+  drivers: string[];
+  locations: string[];
+  setField: (row: AccountingRow, field: keyof RowEdit, value: string | boolean) => void;
+  saveRow: (row: AccountingRow, edit: RowEdit) => Promise<void>;
+  toggleRowAmounts: (id: number) => void;
+}) {
+  const { t, lang, currencySymbol } = useLanguage();
+  const e = edit ?? rowToEdit(row);
+  const income = calcIncome(row, e);
+  const dirty = isDirty(row, e);
+  const invoiceStatus = invoiceStatuses.find(({ value }) => value === row.status);
+  const rowColor = idx % 2 === 0 ? "hover:bg-muted/20" : "bg-muted/10 hover:bg-muted/25";
+
+  return (
+    <tr
+      key={row.id}
+      ref={isHighlighted ? highlightRef : undefined}
+      className={`border-b border-border/40 transition-colors group ${rowColor} ${
+        isHighlighted ? "ring-2 ring-inset ring-primary/40"
+          : dirty ? "ring-1 ring-inset ring-amber-400/50" : ""
+      }`}
+    >
+      <RowNumberCell value={idx + 1} />
+      {/* invoiceNumber رقم الفاتورة – sticky */}
+      <td className="px-3 py-1.5 whitespace-nowrap">
+        <Link href={`/invoices/${row.id}/edit`}>
+          <span
+            title={invoiceStatus ? t(invoiceStatus.value) : undefined}
+            className={`inline-block max-w-full truncate rounded-full px-1.5 py-0.5 align-middle font-mono font-semibold hover:underline cursor-pointer text-xs ${invoiceStatus?.badgeClass ?? "text-primary"}`}
+          >
+            {referenceColumn === "invoiceNumber" ? row.invoiceNumber : (String(shipmentRef ?? "").trim() || "—")}
+          </span>
+        </Link>
+      </td>
+      <td className="px-3 py-1.5 whitespace-nowrap font-semibold text-foreground">
+        {rowAmountsVisible ? formatCurrency(row.total, currencySymbol, lang) : "••••••"}
+      </td>
+      <td className="px-3 py-1.5">
+        <div
+          className="w-full min-w-0 whitespace-normal [overflow-wrap:anywhere] leading-relaxed"
+          dir="auto"
+          title={partyName}
+          aria-label={partyName}
+        >
+          {partyName}
+        </div>
+      </td>
+      <td className="px-3 py-1.5 whitespace-nowrap text-muted-foreground">
+        <bdi dir={dateDirection(lang)}>{formatDate(row.issueDate, lang, { year: "numeric", month: "numeric", day: "numeric" })}</bdi>
+      </td>
+
+      {/* payments المدفوعات */}
+      <td className="px-1.5 py-1.5 border-r border-border/40">
+        <div className="flex min-w-0 items-center justify-center gap-0.5">
+          <div className="min-w-0 flex-1">
+            <NumInput
+              visible={rowAmountsVisible}
+              value={e.payments}
+              onChange={(v) => setField(row, "payments", v)}
+            />
+          </div>
+          <FeePaymentsReview
+            invoiceId={row.id}
+            invoiceNumber={row.invoiceNumber}
+            currentPayments={e.payments}
+            disabled={!!isSaving}
+            onApply={(amount) => setField(row, "payments", amount)}
+          />
+        </div>
+      </td>
+
+      {/* transportation النقليات */}
+      <td className="px-1.5 py-1.5 border-r border-border/40">
+        <NumInput
+          visible={rowAmountsVisible}
+          value={e.transportation}
+          onChange={(v) =>
+            setField(row, "transportation", v)
+          }
+          paid={e.transportationPaid}
+        />
+      </td>
+      <td className="px-1.5 py-1.5 text-center">
+        <PaidToggle
+          checked={e.transportationPaid}
+          onChange={() =>
+            setField(row,
+              "transportationPaid",
+              !e.transportationPaid,
+            )
+          }
+          color="bg-orange-500 border-orange-500"
+        />
+      </td>
+      <td className="px-1.5 py-1.5">
+        <TxtInput
+          value={e.driverName}
+          fullWidth
+          suggestions={drivers}
+          onChange={(v) => setField(row, "driverName", v)}
+          placeholder={t("driver")}
+        />
+      </td>
+      <td className="px-1.5 py-1.5">
+        <TxtInput
+          value={e.Notes}
+          fullWidth
+          suggestions={locations}
+          onChange={(v) =>
+            setField(row, "Notes", v)
+          }
+          placeholder={t("Location")}
+        />
+      </td>
+
+      {/* labor العمال */}
+      <td className="px-1.5 py-1.5 border-r border-border/40">
+        <NumInput
+          visible={rowAmountsVisible}
+          value={e.labor}
+          onChange={(v) => setField(row, "labor", v)}
+          paid={e.laborPaid}
+        />
+      </td>
+      <td className="px-1.5 py-1.5 text-center">
+        <PaidToggle
+          checked={e.laborPaid}
+          onChange={() =>
+            setField(row, "laborPaid", !e.laborPaid)
+          }
+          color="bg-purple-500 border-purple-500"
+        />
+      </td>
+
+      {/* otherExpenses مصاريف أخرى */}
+      <td className="px-1.5 py-1.5 border-r border-border/40">
+        <NumInput
+          visible={rowAmountsVisible}
+          value={e.otherExpenses}
+          onChange={(v) => setField(row, "otherExpenses", v)}
+          paid={e.otherExpensesPaid}
+        />
+      </td>
+      <td className="px-1.5 py-1.5 text-center">
+        <PaidToggle
+          checked={e.otherExpensesPaid}
+          onChange={() =>
+            setField(row,
+              "otherExpensesPaid",
+              !e.otherExpensesPaid,
+            )
+          }
+          color="bg-red-500 border-red-500"
+        />
+      </td>
+
+      {/* income الدخل */}
+      <td
+        className={`px-3 py-1.5 whitespace-nowrap font-bold border-r border-border/40 ${income >= 0 ? "text-green-600" : "text-red-500"}`}
+      >
+        {row.status === "draft" && <span className="block text-[10px] text-amber-600">{lang === "ar" ? "متوقع" : "Expected"}</span>}
+        {rowAmountsVisible ? formatCurrency(income, currencySymbol, lang) : "••••••"}
+      </td>
+
+      {/* save  حفظ */}
+      <td className="px-2 py-1.5 text-center">
+        <button
+          onClick={() => saveRow(row, e)}
+          disabled={isSaving || (!dirty && !isSaved)}
+          title={t("save")}
+          className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all ${
+            isSaved
+              ? "bg-green-100 text-green-600 dark:bg-green-900/30"
+              : dirty
+                ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm"
+                : "bg-transparent text-muted-foreground/40 cursor-not-allowed"
+          }`}
+        >
+          {isSaving ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : isSaved ? (
+            <Check className="w-3.5 h-3.5" />
+          ) : (
+            <Save className="w-3.5 h-3.5" />
+          )}
+        </button>
+      </td>
+      <td className="px-2 py-1.5 text-center">
+        <button
+          type="button"
+          onClick={() => toggleRowAmounts(row.id)}
+          aria-pressed={rowAmountsVisible}
+          aria-label={`${rowAmountsVisible ? t("hideAmounts") : t("showAmounts")} — ${row.invoiceNumber}`}
+          title={rowAmountsVisible ? t("hideAmounts") : t("showAmounts")}
+          className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-muted-foreground hover:bg-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          {rowAmountsVisible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+        </button>
+      </td>
+    </tr>
+  );
+});
+
 export default function AccountingPage() {
   const { t, lang, currencySymbol } = useLanguage();
 
@@ -545,12 +767,12 @@ export default function AccountingPage() {
   const [filtersOpen, setFiltersOpen] = useSessionTableFilter(filterScope, "filtersOpen", false);
   const [showAmounts, setShowAmounts] = useState(false);
   const [rowAmountVisibility, setRowAmountVisibility] = useState<Record<number, boolean>>({});
-  const toggleRowAmounts = (id: number) => {
+  const toggleRowAmounts = useCallback((id: number) => {
     setRowAmountVisibility((prev) => ({
       ...prev,
       [id]: !(prev[id] ?? showAmounts),
     }));
-  };
+  }, [showAmounts]);
 
   const [edits, setEdits] = useState<Record<number, RowEdit>>({});
   // Track only checks added by the header, separately for each column.
@@ -615,7 +837,7 @@ export default function AccountingPage() {
     [edits],
   );
 
-  const setField = (
+  const setField = useCallback((
     row: AccountingRow,
     field: keyof RowEdit,
     value: string | boolean,
@@ -632,11 +854,10 @@ export default function AccountingPage() {
       },
     }));
     setSaved((prev) => ({ ...prev, [row.id]: false }));
-  };
+  }, []);
 
   const saveRow = useCallback(
-    async (row: AccountingRow) => {
-      const e = edits[row.id] ?? rowToEdit(row);
+    async (row: AccountingRow, e: RowEdit) => {
       setSaving((prev) => ({ ...prev, [row.id]: true }));
       try {
         await patchAccounting(row.id, {
@@ -672,7 +893,7 @@ export default function AccountingPage() {
         setSaving((prev) => ({ ...prev, [row.id]: false }));
       }
     },
-    [edits, queryClient, toast],
+    [queryClient, toast, t],
   );
 
   const saveAll = useCallback(async () => {
@@ -680,11 +901,11 @@ export default function AccountingPage() {
       isDirty(r, edits[r.id] ?? rowToEdit(r)),
     );
     if (!dirtyRows.length) return;
-    await Promise.all(dirtyRows.map(saveRow));
+    await Promise.all(dirtyRows.map(row => saveRow(row, getEdit(row))));
     toast({
       title: `${t("savedRowsSuccess")} ${dirtyRows.length}`,
     });
-  }, [rows, edits, saveRow, toast]);
+  }, [rows, edits, saveRow, toast, getEdit, t]);
 
   const clients = useMemo(
     () => uniqueTextOptions(rows.map((r) => r.clientName)),
@@ -1453,205 +1674,17 @@ export default function AccountingPage() {
                   const partyName = partyColumn === "client"
                     ? row.clientName
                     : invoiceParty?.importerExporterName?.trim() || "—";
-                  const e = getEdit(row);
-                  const rowAmountsVisible = rowAmountVisibility[row.id] ?? showAmounts;
-                  const income = calcIncome(row, e);
-                  const dirty = isDirty(row, e);
-                  const isSaving = saving[row.id];
-                  const isSaved = saved[row.id];
-                  const isHighlighted =
-                    linkedInvoice && row.invoiceNumber === linkedInvoice;
-
-                  const invoiceStatus = invoiceStatuses.find(({ value }) => value === row.status);
-                  const rowColor = idx % 2 === 0 ? "hover:bg-muted/20" : "bg-muted/10 hover:bg-muted/25";
-
                   return (
-                    <tr
-                      key={row.id}
-                      ref={isHighlighted ? highlightRef : undefined}
-                      className={`border-b border-border/40 transition-colors group ${rowColor} ${
-                        isHighlighted ? "ring-2 ring-inset ring-primary/40"
-                          : dirty ? "ring-1 ring-inset ring-amber-400/50" : ""
-                      }`}
-                    >
-                      <RowNumberCell value={idx + 1} />
-                      {/* invoiceNumber رقم الفاتورة – sticky */}
-                      <td className="px-3 py-1.5 whitespace-nowrap">
-                        <Link href={`/invoices/${row.id}/edit`}>
-                          <span
-                            title={invoiceStatus ? t(invoiceStatus.value) : undefined}
-                            className={`inline-block max-w-full truncate rounded-full px-1.5 py-0.5 align-middle font-mono font-semibold hover:underline cursor-pointer text-xs ${invoiceStatus?.badgeClass ?? "text-primary"}`}
-                          >
-                            {referenceColumn === "invoiceNumber" ? row.invoiceNumber : (String(invoiceSearchFields.get(row.id)?.shipmentRef ?? "").trim() || "—")}
-                          </span>
-                        </Link>
-                      </td>
-                      <td className="px-3 py-1.5 whitespace-nowrap font-semibold text-foreground">
-                        {rowAmountsVisible ? formatCurrency(row.total, currencySymbol, lang) : "••••••"}
-                      </td>
-                      <td className="px-3 py-1.5">
-                        <div
-                          className="w-full min-w-0 whitespace-normal [overflow-wrap:anywhere] leading-relaxed"
-                          dir="auto"
-                          title={partyName}
-                          aria-label={partyName}
-                        >
-                          {partyName}
-                        </div>
-                      </td>
-                      <td className="px-3 py-1.5 whitespace-nowrap text-muted-foreground">
-                        <bdi dir={dateDirection(lang)}>{formatDate(row.issueDate, lang, { year: "numeric", month: "numeric", day: "numeric" })}</bdi>
-                      </td>
-
-                      {/* payments المدفوعات */}
-                      <td className="px-1.5 py-1.5 border-r border-border/40">
-                        <div className="flex min-w-0 items-center justify-center gap-0.5">
-                          <div className="min-w-0 flex-1">
-                            <NumInput
-                              visible={rowAmountsVisible}
-                              value={e.payments}
-                              onChange={(v) => setField(row, "payments", v)}
-                            />
-                          </div>
-                          <FeePaymentsReview
-                            invoiceId={row.id}
-                            invoiceNumber={row.invoiceNumber}
-                            currentPayments={e.payments}
-                            disabled={!!isSaving}
-                            onApply={(amount) => setField(row, "payments", amount)}
-                          />
-                        </div>
-                      </td>
-
-                      {/* transportation النقليات */}
-                      <td className="px-1.5 py-1.5 border-r border-border/40">
-                        <NumInput
-                          visible={rowAmountsVisible}
-                          value={e.transportation}
-                          onChange={(v) =>
-                            setField(row, "transportation", v)
-                          }
-                          paid={e.transportationPaid}
-                        />
-                      </td>
-                      <td className="px-1.5 py-1.5 text-center">
-                        <PaidToggle
-                          checked={e.transportationPaid}
-                          onChange={() =>
-                            setField(row,
-                              "transportationPaid",
-                              !e.transportationPaid,
-                            )
-                          }
-                          color="bg-orange-500 border-orange-500"
-                        />
-                      </td>
-                      <td className="px-1.5 py-1.5">
-                        <TxtInput
-                          value={e.driverName}
-                          fullWidth
-                          suggestions={drivers}
-                          onChange={(v) => setField(row, "driverName", v)}
-                          placeholder={t("driver")}
-                        />
-                      </td>
-                      <td className="px-1.5 py-1.5">
-                        <TxtInput
-                          value={e.Notes}
-                          fullWidth
-                          suggestions={locations}
-                          onChange={(v) =>
-                            setField(row, "Notes", v)
-                          }
-                          placeholder={t("Location")}
-                        />
-                      </td>
-
-                      {/* labor العمال */}
-                      <td className="px-1.5 py-1.5 border-r border-border/40">
-                        <NumInput
-                          visible={rowAmountsVisible}
-                          value={e.labor}
-                          onChange={(v) => setField(row, "labor", v)}
-                          paid={e.laborPaid}
-                        />
-                      </td>
-                      <td className="px-1.5 py-1.5 text-center">
-                        <PaidToggle
-                          checked={e.laborPaid}
-                          onChange={() =>
-                            setField(row, "laborPaid", !e.laborPaid)
-                          }
-                          color="bg-purple-500 border-purple-500"
-                        />
-                      </td>
-
-                      {/* otherExpenses مصاريف أخرى */}
-                      <td className="px-1.5 py-1.5 border-r border-border/40">
-                        <NumInput
-                          visible={rowAmountsVisible}
-                          value={e.otherExpenses}
-                          onChange={(v) => setField(row, "otherExpenses", v)}
-                          paid={e.otherExpensesPaid}
-                        />
-                      </td>
-                      <td className="px-1.5 py-1.5 text-center">
-                        <PaidToggle
-                          checked={e.otherExpensesPaid}
-                          onChange={() =>
-                            setField(row,
-                              "otherExpensesPaid",
-                              !e.otherExpensesPaid,
-                            )
-                          }
-                          color="bg-red-500 border-red-500"
-                        />
-                      </td>
-
-                      {/* income الدخل */}
-                      <td
-                        className={`px-3 py-1.5 whitespace-nowrap font-bold border-r border-border/40 ${income >= 0 ? "text-green-600" : "text-red-500"}`}
-                      >
-                        {row.status === "draft" && <span className="block text-[10px] text-amber-600">{reportText("متوقع", "Expected")}</span>}
-                        {rowAmountsVisible ? formatCurrency(income, currencySymbol, lang) : "••••••"}
-                      </td>
-
-                      {/* save  حفظ */}
-                      <td className="px-2 py-1.5 text-center">
-                        <button
-                          onClick={() => saveRow(row)}
-                          disabled={isSaving || (!dirty && !isSaved)}
-                          title={t("save")}
-                          className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all ${
-                            isSaved
-                              ? "bg-green-100 text-green-600 dark:bg-green-900/30"
-                              : dirty
-                                ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm"
-                                : "bg-transparent text-muted-foreground/40 cursor-not-allowed"
-                          }`}
-                        >
-                          {isSaving ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : isSaved ? (
-                            <Check className="w-3.5 h-3.5" />
-                          ) : (
-                            <Save className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </td>
-                      <td className="px-2 py-1.5 text-center">
-                        <button
-                          type="button"
-                          onClick={() => toggleRowAmounts(row.id)}
-                          aria-pressed={rowAmountsVisible}
-                          aria-label={`${rowAmountsVisible ? t("hideAmounts") : t("showAmounts")} — ${row.invoiceNumber}`}
-                          title={rowAmountsVisible ? t("hideAmounts") : t("showAmounts")}
-                          className="inline-flex items-center justify-center w-7 h-7 rounded-lg text-muted-foreground hover:bg-muted hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                        >
-                          {rowAmountsVisible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </td>
-                    </tr>
+                    <AccountingTableRow
+                      key={row.id} row={row} idx={idx} edit={edits[row.id]}
+                      partyName={partyName} referenceColumn={referenceColumn}
+                      shipmentRef={invoiceSearchFields.get(row.id)?.shipmentRef}
+                      rowAmountsVisible={rowAmountVisibility[row.id] ?? showAmounts}
+                      isSaving={!!saving[row.id]} isSaved={!!saved[row.id]}
+                      isHighlighted={!!linkedInvoice && row.invoiceNumber === linkedInvoice}
+                      highlightRef={highlightRef} drivers={drivers} locations={locations}
+                      setField={setField} saveRow={saveRow} toggleRowAmounts={toggleRowAmounts}
+                    />
                   );
                 })}
               </tbody>

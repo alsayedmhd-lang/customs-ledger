@@ -79,6 +79,20 @@ export default function InvoicesList() {
   }, []);
   const { user, can } = useAuth();
   const {data:cheques}=useCheques();
+  const openChequesByInvoice = useMemo(() => {
+    const index = new Map<number, NonNullable<typeof cheques>>();
+    for (const cheque of cheques ?? []) {
+      if (cheque.state !== "held" && cheque.state !== "pending") continue;
+      // Multiple allocations of one cheque still produce one link per invoice.
+      const ids = new Set(cheque.lines.map(line => line.invoiceId));
+      for (const id of ids) {
+        const list = index.get(id);
+        if (list) list.push(cheque);
+        else index.set(id, [cheque]);
+      }
+    }
+    return index;
+  }, [cheques]);
   const isClient = user?.role === "client";
   const { t, lang } = useLanguage();
   const [referenceColumn, setReferenceColumn] = useState<"shipmentRef" | "billOfLading">(() => {
@@ -797,7 +811,7 @@ export default function InvoicesList() {
                           {inv.invoiceNumber}
                         </Link>
                       )}
-                      {cheques?.filter(c=>(c.state==="held"||c.state==="pending")&&c.lines.some(l=>l.invoiceId===inv.id)).map(c=>
+                      {openChequesByInvoice.get(inv.id)?.map(c=>
                         <Link key={c.id} href="/receipts/dashboard/cheques" className="block text-xs text-amber-600">
                           {c.state==="held"?tr("شيك مستلم","Cheque held"):tr("تحت التحصيل","Pending clearance")} · CH-{c.id}
                         </Link>)}

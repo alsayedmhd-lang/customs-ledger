@@ -21,9 +21,17 @@ export function MultiFilter({ value, onChange, options, label, className, id, di
   const all = allSelection ? "all" : "";
   const selected = value === all && allSelection ? allSelection : value;
   const keys = value && value !== all ? value.split(separator) : [];
-  const summary = keys.map(k => options.find(o => o.value === k)?.label ?? k).join(ar ? "، " : ", ")
+  const checkedKeys = new Set(selected.split(separator));
+  const labels = new Map<string, string>();
+  if (keys.length) {
+    for (const option of options) {
+      if (!labels.has(option.value)) labels.set(option.value, option.label);
+    }
+  }
+  const summary = keys.map(k => labels.get(k) ?? k).join(ar ? "، " : ", ")
     || label;
-  const visible = options.filter(o => o.label.toLowerCase().includes(query.trim().toLowerCase()));
+  const needle = query.trim().toLowerCase();
+  const visible = needle ? options.filter(o => o.label.toLowerCase().includes(needle)) : options;
   const row = "flex items-center gap-2 rounded-md px-2 py-1.5 hover:bg-muted cursor-pointer";
   return <Popover onOpenChange={() => setQuery("")}>
     <PopoverTrigger asChild>
@@ -44,7 +52,7 @@ export function MultiFilter({ value, onChange, options, label, className, id, di
       </label>
       <div className="max-h-[35vh] overflow-y-auto border-y py-1">
         {visible.map(o => <label key={o.value} className={row}>
-          <input type="checkbox" checked={selected.split(separator).includes(o.value)}
+          <input type="checkbox" checked={checkedKeys.has(o.value)}
             onChange={() => onChange(toggleFilter(selected, o.value, separator, all))} />
           {o.label}
         </label>)}

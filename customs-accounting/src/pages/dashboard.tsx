@@ -92,6 +92,27 @@ async function requestOnlineSync(target: "online" | "internal"): Promise<void> {
   if (!res.ok || !result.ok) throw new Error(result.message || result.error || "Sync failed");
 }
 
+// Only the sync controls need a one-second update while a cooldown is active.
+function SyncCountdown({ deadline, children }: {
+  deadline: number;
+  children: (seconds: number) => React.ReactElement;
+}) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (deadline <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() >= deadline) window.clearInterval(timer);
+      tick(n => n + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [deadline]);
+  return children(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+}
+
+function formatCountdown(seconds: number) {
+  return `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
+}
+
 export default function Dashboard() {
   const { t, lang, currencySymbol } = useLanguage();
   const isAR = lang === "ar";
@@ -118,7 +139,6 @@ export default function Dashboard() {
     queryKey: ["dashboard-sync-status"], queryFn: fetchSyncStatus,
     enabled: !!user, refetchInterval: 5000,
   });
-  const [clock, setClock] = useState(Date.now());
   const [syncMessage, setSyncMessage] = useState("");
   const manualSync = useMutation({
     mutationFn: requestOnlineSync,
@@ -136,17 +156,6 @@ export default function Dashboard() {
     },
   });
   const syncRunning = manualSync.isPending || liveSync?.online.status === "running" || liveSync?.internal.status === "running";
-  useEffect(() => {
-    if (!liveSync?.online.manualAvailableAt && !liveSync?.internal.manualAvailableAt) return;
-    setClock(Date.now());
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [liveSync?.online.manualAvailableAt, liveSync?.internal.manualAvailableAt]);
-  const formatCountdown = (status: LiveSyncStatus["online"] | LiveSyncStatus["internal"]) => {
-    if (status.manualAvailableAt === null) return "—";
-    const seconds = Math.max(0, Math.ceil((status.manualAvailableAt - status.serverTime - Math.max(0, clock - syncReceivedAt)) / 1000));
-    return `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
-  };
   const enabledConnections = liveSync?.connections ?? systemStatus?.connections;
   const syncTargets = (["online", "internal"] as const).filter(target =>
     target === "online" ? enabledConnections?.onlineEnabled : enabledConnections?.internalEnabled
@@ -727,7 +736,10 @@ export default function Dashboard() {
                 {syncTargets.map(target => {
                   const status = liveSync?.[target];
                   const running = status?.status === "running" || (manualSync.isPending && manualSync.variables === target);
-                  const waiting = Boolean(status?.manualAvailableAt != null && status.manualAvailableAt - status.serverTime - Math.max(0, clock - syncReceivedAt) > 0);
+                  const deadline = status?.manualAvailableAt == null ? 0
+                    : syncReceivedAt + Math.max(0, status.manualAvailableAt - status.serverTime);
+                  return <SyncCountdown key={target} deadline={deadline}>{seconds => {
+                  const waiting = seconds > 0;
                   const permitted = liveSync?.permissions[target] === true;
                   const label = target === "online" ? "Online" : (isAR ? "السيرفر الداخلي" : "Internal server");
                   const nextLabel = syncStatusError || !status ? "—" : running ? (isAR ? "جارٍ التنفيذ" : "Running")
@@ -738,7 +750,7 @@ export default function Dashboard() {
                     <div style={{minWidth:0}}>
                       <div className="truncate font-semibold" title={label}>{target==="online"?"Online":isAR?"داخلي":"Internal"}</div>
                       <div className="truncate text-muted-foreground" title={nextLabel}>
-                        {!syncStatusError && waiting && status && !running ? <bdi dir="ltr" className="font-semibold tabular-nums text-sky-700 dark:text-sky-400">{formatCountdown(status)}</bdi> : nextLabel}
+                        {!syncStatusError && waiting && status && !running ? <bdi dir="ltr" className="font-semibold tabular-nums text-sky-700 dark:text-sky-400">{formatCountdown(seconds)}</bdi> : nextLabel}
                       </div>
                     </div>
                     <button type="button" onClick={() => manualSync.mutate(target)} disabled={!permitted || syncRunning || waiting || syncStatusError}
@@ -758,6 +770,7 @@ export default function Dashboard() {
                       </>}
                     </div>
                   </div>;
+                  }}</SyncCountdown>;
                 })}
               </div>
               {syncTargets.length === 0 && <p className="text-xs text-muted-foreground text-center py-1">{isAR ? "المزامنة غير مفعّلة" : "Sync is disabled"}</p>}
